@@ -12,12 +12,6 @@ function setAllCharacters(checked) {
         .forEach(input => { input.checked = checked; });
 }
 
-function activeCharacterIds() {
-    return [...(modal()?.querySelectorAll('input[name="lobby-time-active"]:checked') || [])]
-        .map(input => Number(input.value))
-        .filter(Number.isFinite);
-}
-
 export async function openLobbyRestModal() {
     if (!window.isGM) return;
     const dialog = modal();
@@ -26,10 +20,10 @@ export async function openLobbyRestModal() {
     dialog.style.display = 'flex';
     list.innerHTML = '<div>Загрузка персонажей...</div>';
     try {
-        const characters = await Server.getLobbyCharacters(window.currentLobbyId);
+        const characters = (await Server.getLobbyCharacters(window.currentLobbyId)).filter(character => character.listed_for_rest);
         list.innerHTML = '';
         if (!characters.length) {
-            list.innerHTML = '<div>В комнате нет персонажей.</div>';
+            list.textContent = 'Нет персонажей для отдыха.';
             return;
         }
         characters.forEach(character => {
@@ -41,30 +35,18 @@ export async function openLobbyRestModal() {
             participant.type = 'checkbox';
             participant.name = 'lobby-rest-character';
             participant.value = character.id;
-            participant.checked = character.time_active !== false;
-            participant.disabled = character.time_active === false;
+            const active = character.world_time_active ?? character.time_active;
+            participant.checked = active !== false;
+            participant.disabled = active === false;
             const name = document.createElement('span');
             name.textContent = character.name || `Персонаж #${character.id}`;
             const sleepMode = character.data?.health?.combatMeta?.sleepMode || 'none';
             const sleepPlace = document.createElement('small');
             sleepPlace.textContent = ` · ${({none:'без удобств',bed:'кровать',tent:'палатка',sleeping_bag:'спальный мешок'})[sleepMode] || 'без удобств'}`;
+            if (participant.disabled) sleepPlace.textContent = ' · время на паузе';
             participantLabel.append(participant, name, sleepPlace);
-
-            const activeLabel = document.createElement('label');
-            activeLabel.className = 'lobby-time-active-toggle';
-            const active = document.createElement('input');
-            active.type = 'checkbox';
-            active.name = 'lobby-time-active';
-            active.value = character.id;
-            active.checked = character.time_active !== false;
-            active.addEventListener('change', () => {
-                participant.disabled = !active.checked;
-                participant.checked = active.checked;
-                row.classList.toggle('time-inactive', !active.checked);
-            });
-            activeLabel.append(active, document.createTextNode('Активен во времени'));
-            row.classList.toggle('time-inactive', !active.checked);
-            row.append(participantLabel, activeLabel);
+            row.classList.toggle('time-inactive', participant.disabled);
+            row.append(participantLabel);
             list.appendChild(row);
         });
     } catch (error) {
@@ -75,21 +57,6 @@ export async function openLobbyRestModal() {
 export function closeLobbyRestModal() {
     const dialog = modal();
     if (dialog && !submitting) dialog.style.display = 'none';
-}
-
-export async function saveLobbyTimeActivity(showSuccess = true) {
-    if (submitting || !window.isGM) return false;
-    try {
-        await Server.updateTimeActiveCharacters(
-            window.currentLobbyId,
-            activeCharacterIds(),
-        );
-        if (showSuccess) showNotification('Активные листы сохранены', 'success');
-        return true;
-    } catch (error) {
-        showNotification(error.message || 'Не удалось сохранить активных персонажей');
-        return false;
-    }
 }
 
 export async function startLobbyRest(type) {
@@ -103,10 +70,6 @@ export async function startLobbyRest(type) {
     }
     submitting = true;
     try {
-        await Server.updateTimeActiveCharacters(
-            window.currentLobbyId,
-            activeCharacterIds(),
-        );
         const result = await Server.startLobbyRest(window.currentLobbyId, type, selected);
         submitting = false;
         closeLobbyRestModal();

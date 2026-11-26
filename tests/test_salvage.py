@@ -50,6 +50,79 @@ def test_actual_start_wait_cancel_and_finish_once(client,salvage_workshop,auth_h
     assert repeated.json['data']['inventory']==finished.json['data']['inventory']
 
 
+def test_salvage_queue_keeps_reservations_and_credits_an_hour_to_both_jobs(
+    client, salvage_workshop, auth_headers, monkeypatch,
+):
+    from app.services.combat import CombatService
+
+    case = salvage_workshop
+    character = case['actor_character']
+    data = deepcopy(character.data)
+    pockets = data['inventory']['pockets']
+    pockets.append({**pockets[4], 'id': 'second-gun', 'name': 'Второй пистолет', 'uses': 4, 'maxUses': 5})
+    character.data = data
+    db.session.commit()
+    weight = CombatService._inventory_weight_details(data)['total_weight']
+
+    def post(operation, operation_id, **payload):
+        return call(client, case, auth_headers, operation, operation_id=operation_id, **payload)
+
+    path = ['inventory', 'pockets', 4]
+    first = post('salvage', 'scrap-first', path=path)
+    second = post('salvage', 'scrap-second', path=path, enqueue=True)
+    assert first.status_code == second.status_code == 200, (first.json, second.json)
+    first_job, second_job = first.json['result'], second.json['result']
+    assert second_job['started_at'] == first_job['ready_at']
+    assert second_job['ready_at'] - first_job['started_at'] == 40 * 60
+    assert second_job['escrow'][0]['item']['uses'] == 4
+    assert not any(item['category'] == 'weapon' for item in character.data['inventory']['pockets'])
+    assert CombatService._inventory_weight_details(character.data)['total_weight'] == weight
+    assert post('finish', 'early-first', job_id=first_job['id']).status_code == 400
+    assert post('finish', 'early-second', job_id=second_job['id']).status_code == 409
+    assert len(character.data['crafting']['queue']) == 1
+
+    case['lobby'].game_time_minutes += 60
+    db.session.commit()
+    snapshot = client.get(f'/lobbies/characters/{character.id}/crafting', headers=auth_headers(case['actor_user']))
+    assert snapshot.json['state']['current']['remaining_seconds'] == 0
+    assert snapshot.json['state']['queue'][0]['remaining_seconds'] == 0
+    dice = Die(70, 100)
+    monkeypatch.setattr('app.services.salvage.resolve', lambda data, job: resolve(data, job, rng=dice))
+    assert post('finish', 'finish-first', job_id=first_job['id']).json['result']['success']
+    assert character.data['crafting']['current']['id'] == second_job['id']
+    assert post('finish', 'finish-second', job_id=second_job['id']).json['result']['success']
+    assert post('finish', 'finish-second', job_id=second_job['id']).json['result']['replayed']
+    assert [job['job_id'] for job in character.data['crafting']['history']] == [first_job['id'], second_job['id']]
+    assert [job['roll'] for job in character.data['crafting']['history']] == [70, 100]
+    assert 'current' not in character.data['crafting'] and 'queue' not in character.data['crafting']
+
+
+def test_cancel_waiting_salvage_returns_item_and_moves_creation_up(client, salvage_workshop, auth_headers):
+    case = salvage_workshop
+    character = case['actor_character']
+    data = deepcopy(character.data)
+    pockets = data['inventory']['pockets']
+    pockets.append({**pockets[4], 'id': 'second-gun', 'name': 'Второй пистолет', 'uses': 4, 'maxUses': 5})
+    character.data = data
+    db.session.commit()
+    path = ['inventory', 'pockets', 4]
+    first = call(client, case, auth_headers, 'salvage', path=path).json['result']
+    second = call(client, case, auth_headers, 'salvage', path=path, enqueue=True,
+        operation_id='salvage-next').json['result']
+    created = call(client, case, auth_headers, 'start', recipe_id='recipe-f4', enqueue=True)
+    assert created.status_code == 200, created.json
+    assert created.json['result']['started_at'] == second['ready_at']
+
+    cancelled = call(client, case, auth_headers, 'cancel', job_id=second['id'])
+    assert cancelled.status_code == 200, cancelled.json
+    returned = next(item for item in character.data['inventory']['pockets'] if item['name'] == 'Второй пистолет')
+    assert (returned['uses'], returned['maxUses'], returned['quantity']) == (4, 5, 1)
+    next_job, = character.data['crafting']['queue']
+    assert next_job['kind'] == 'recipe'
+    assert next_job['started_at'] == first['ready_at']
+    assert next_job['ready_at'] == first['ready_at'] + 20 * 60
+
+
 def test_salvage_without_tool_is_available_with_lower_bonus(client,salvage_workshop,auth_headers):
     case=salvage_workshop
     path=['inventory','pockets',4]

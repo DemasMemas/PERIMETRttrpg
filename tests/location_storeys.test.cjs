@@ -17,15 +17,21 @@ test('прозрачность этажа сохраняет материалы 
     const { createLocationStoreyFade } = await import(url);
     const fade = createLocationStoreyFade();
     let disposed = 0;
-    const original = { opacity: 0.8, userData: { lighting: true }, onBeforeCompile() {},
+    const original = { opacity: 0.8, transparent: true, depthWrite: false, userData: { lighting: true },
+        customProgramCacheKey:()=> 'glass', onBeforeCompile(shader) { shader.lightField = true; },
         clone() { return { ...this, dispose() { disposed++; } }; } };
     const mesh = { isMesh: true, material: original };
     const root = { visible: true, parent: {}, traverseVisible: visit => visit(mesh) };
 
     fade.prepare(root, 0.5);
     const copy = mesh.material;
-    assert.equal(copy.opacity, 0.4);
-    assert.equal(copy.onBeforeCompile, original.onBeforeCompile);
+    assert.equal(copy.opacity, 0.8);
+    assert.equal(copy.transparent, original.transparent);
+    const shader={uniforms:{},fragmentShader:'#include <common>\n#include <clipping_planes_fragment>'};
+    copy.onBeforeCompile(shader);
+    assert.equal(shader.lightField,true);
+    assert.equal(shader.uniforms.locationStoreyCoverage.value,0.5);
+    assert.match(shader.fragmentShader,/storeySample >= locationStoreyCoverage/);
     fade.withOriginals(() => assert.equal(mesh.material, original));
     assert.equal(mesh.material, copy);
     fade.restore();
@@ -33,10 +39,46 @@ test('прозрачность этажа сохраняет материалы 
     fade.restore();
     fade.prepare(root, 0.25);
     assert.equal(mesh.material, copy);
-    assert.equal(copy.opacity, 0.2);
+    assert.equal(shader.uniforms.locationStoreyCoverage.value,0.25);
     root.parent = null;
     fade.restore();
     assert.equal(disposed, 1);
+});
+
+test('подготовка шейдера этажа сохраняет исходный материал до первого затухания', async () => {
+    const url = `data:text/javascript;base64,${Buffer.from(read('locationStoreyFade.js')).toString('base64')}`;
+    const { createLocationStoreyFade } = await import(url);
+    const fade = createLocationStoreyFade(null,4);
+    let clones = 0;
+    const original = {
+        version: 0, opacity: 1, transparent: false, depthWrite: true, userData: {}, onBeforeCompile() {},
+        clone() { clones++; return { ...this, dispose() {} }; },
+    };
+    const mesh = { isMesh: true, geometry: {}, material: original };
+    const root = { visible: true, parent: {}, traverse: visit => visit(mesh), traverseVisible: visit => visit(mesh) };
+    const camera = {}, scene = {};
+    let warmed;
+    await fade.warm({ async compileAsync(group, activeCamera, lightScene) {
+        assert.equal(activeCamera, camera);
+        assert.equal(lightScene, scene);
+        group.traverse(proxy => {
+            assert.equal(mesh.material, original);
+            assert.equal(proxy.geometry, mesh.geometry);
+            warmed = proxy.material;
+        });
+    } }, camera, scene, [root]);
+    assert.equal(warmed.transparent, false);
+    assert.equal(warmed.depthWrite, true);
+    assert.equal(warmed.alphaToCoverage,true);
+    const shader={uniforms:{},fragmentShader:'#include <common>\n#include <clipping_planes_fragment>\n#include <opaque_fragment>'};
+    warmed.onBeforeCompile(shader);
+    assert.match(shader.fragmentShader,/gl_FragColor\.a = locationStoreyCoverage/);
+    fade.prepare(root, 0.5);
+    assert.equal(mesh.material, warmed);
+    assert.equal(clones, 1);
+    fade.restore();
+    assert.equal(mesh.material, original);
+    fade.dispose();
 });
 
 test('signed levels retain legacy zero and copy any storey independently',async()=>{
@@ -146,10 +188,10 @@ test('floor menu uses the actual signed levels with zero as ground',()=>{
 test('stair movement tolerates a RAF timestamp before the event and ends at server height',()=>{
     const vector=(x=0,y=0,z=0)=>({x,y,z,set(x,y,z){Object.assign(this,{x,y,z});},copy(v){this.set(v.x,v.y,v.z);},clone(){return vector(this.x,this.y,this.z);},equals(v){return this.x===v.x&&this.y===v.y&&this.z===v.z;}});
     let shadowInvalidations=0;
-    const callbacks=[],entry={floorLevel:0,model:{position:vector(1.5,1,1.5),rotation:{y:0},traverse(){}},label:{position:vector()}};
+    const callbacks=[],entry={floorLevel:0,model:{userData:{},position:vector(1.5,1,1.5),rotation:{y:0},traverse(){}},label:{position:vector()}};
     const context=createSceneContext({getCharacterModelEntry:()=>entry,THREE:{Vector3:function (x,y,z){return vector(x,y,z);}},characterMovementDirection:()=> 'forward',
         syncPortableLights(){},humanStrideTileMs:new Map([['walk',680]]),STOREY_HEIGHT:2.4,currentLocationData:{objects:[]},
-        queueTrueSightRefresh(){},portableLightRenderer:{dirty(){shadowInvalidations++;}},
+        queueTrueSightRefresh(){},queueFirstPersonLightRefresh(){},portableLightRenderer:{dirty(){shadowInvalidations++;}},
         getTileHeight:()=>1,attachStaticLightFieldToRoot(){},locationStaticLightField:null,
         tintLocationMesh(){},darknessFactorAt:()=>1,characterLabelOffset:()=>1.9,
         invalidateMovementMapCache(){},applyFogOfWar(){},performance:{now:()=>100},document:{hidden:false},
@@ -169,9 +211,9 @@ test('an old manual covering panel cannot protrude through a newly added upper s
     const mesh={userData:{locationObject:roof},position:{y:3.4},traverse:callback=>callback(child)};
     const context=createSceneContext({...architecture,currentLocationData:{objects:[floor,roof]},
         locationObjectMeshes:[mesh],roofMeshes:[],camera:{position:{distanceTo:()=>20}},controls:{target:{}},
-        locationViewLevel:1,locationRoofsVisible:true,editMode:false,getTileHeight:()=>1,FLOOR_SURFACE_OFFSET:.035,
+        locationViewLevel:1,locationRoofMode:'auto',editMode:false,getTileHeight:()=>1,FLOOR_SURFACE_OFFSET:.035,
         updateStoreyTerrainVisibility(){},getLocationBuildingViews:()=>new Map(),locationBuildingViewsDirty:false,
-        roofOpacityForCamera:()=>1});
+        applyFogOfWar(){},updateLocationLampFixtureFloors(){},lampRenderSources:[],roofOpacityForCamera:()=>1});
     vm.runInContext(part('updateRoofVisibility','rebuildLocationRoofs'),context);
     context.updateRoofVisibility();assert.equal(child.visible,false);
     context.currentLocationData.objects=[roof];context.updateRoofVisibility();assert.equal(child.visible,true);
@@ -204,7 +246,7 @@ test('drop is a distinct action for old hatches and lidless openings, never an u
         localStorage:{getItem:()=> 'test-token'},window:{socket:{emit:(name,payload)=>emitted.push({name,payload})}},
         fetch:async()=>({ok:true,json:async()=>({route:{landing:{x:5.1,y:5.2},floor_level:0}})}),
         hideHighlight(){},hideStructureInteraction(){},pendingStructureAction:null,
-        objectInteractions:{},isFireObject:()=>false,findLocationAsset:()=>null});
+        objectInteractions:{},isFireObject:()=>false,findLocationAsset:()=>null,locationStationKind:()=>null});
     vm.runInContext(part('isStructureActionAllowed','updateInteractiveObject').replace(/async\s*$/,''),context);
     vm.runInContext(part('useLocationVerticalAccess','getObjectActions'),context);
     vm.runInContext(part('getObjectActions','getStructureActions'),context);

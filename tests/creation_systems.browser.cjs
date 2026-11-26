@@ -22,25 +22,30 @@ module.exports=async({peer,request,recipient,token,api,read})=>{
         await peer.evaluate("document.querySelector('#character-crafting-open').click();true");
         await peer.until("document.querySelector('[data-crafting-tab=salvage]')",'Открыты вкладки создания');
         await peer.evaluate("document.querySelector('[data-crafting-tab=salvage]').click();true");
-        await peer.until("document.querySelector('.crafting-salvage select')?.getClientRects().length",'Разбор виден в отдельной вкладке');
+        await peer.until("document.querySelector('.crafting-salvage-layout select')?.getClientRects().length",'Разбор виден в отдельной вкладке');
     };
     await open();
     await peer.evaluate(`(async()=>{
         const {Server}=await import('/static/js/api.js'),s=await Server.getCrafting(${recipient.id});
-        const candidates=s.inventory.filter(e=>e.salvage_kind),tools=s.inventory.filter(e=>e.salvage_tool_bonus>0);
-        document.querySelector('.crafting-salvage').open=true;
+        const candidates=s.inventory.filter(e=>e.salvage_kind&&(e.salvage_kind!=='ammo'||Number(e.item.quantity)>=20)),tools=s.inventory.filter(e=>e.salvage_tool_bonus>0);
         const target=document.querySelector('select[aria-label="Предмет для разбора"]');target.value=candidates.findIndex(e=>e.item.id===${JSON.stringify(pistol.id)});target.dispatchEvent(new Event('change'));
-        document.querySelector('select[aria-label="Инструмент для разбора"]').value=tools.findIndex(e=>e.item.id==='salvage-browser-hammer');
-        window.__originalConfirm=window.confirm;window.confirm=()=>true;
-        [...document.querySelectorAll('.crafting-salvage button')].find(b=>b.textContent==='Начать разбор').click();return true;
+        const tool=document.querySelector('select[aria-label="Инструмент для разбора"]');
+        tool.value=tools.findIndex(e=>e.item.id==='salvage-browser-hammer');tool.dispatchEvent(new Event('change'));
+        return true;
     })()`);
+    await peer.until("document.querySelector('.crafting-salvage-start')",'Готов расчёт разбора');
+    await peer.evaluate("document.querySelector('.crafting-salvage-start').click();true");
     await peer.until(`(async()=>{const {Server}=await import('/static/js/api.js');return (await Server.getCrafting(${recipient.id})).state.current?.kind==='salvage'})()`,'Предмет зарезервирован для разбора');
-    await peer.evaluate('window.confirm=window.__originalConfirm;delete window.__originalConfirm;true');
+    const finish="[...document.querySelectorAll('#crafting-modal button')].find(b=>b.textContent==='Завершить · к100')";
+    await peer.until(`${finish}?.dataset.waiting === 'true'`,'Разбор ещё идёт');
+    await peer.evaluate(`${finish}.click();true`);
+    await peer.until("document.querySelector('#crafting-modal [role=alert]:not([hidden])')?.textContent.includes('Осталось 20 мин игрового времени')",
+        'Кнопка объясняет, сколько времени осталось до завершения разбора');
     const job=(await request('/lobbies/characters/'+recipient.id+'/crafting',null,token,'GET')).state.current;
     const ready=job.ready_at/60;
     await request(api+'/time',{game_day:Math.floor(ready/1440),game_time_minutes:ready%1440},token,'PATCH');
     await peer.evaluate("[...document.querySelectorAll('#crafting-modal button')].find(b=>b.textContent==='Обновить').click();true");
-    await peer.until("[...document.querySelectorAll('#crafting-modal button')].some(b=>b.textContent==='Завершить · к100'&&!b.disabled)",'Истёк срок разбора');
+    await peer.until(`${finish}?.dataset.waiting === 'false'`,'Истёк срок разбора');
     await peer.evaluate("[...document.querySelectorAll('#crafting-modal button')].find(b=>b.textContent==='Завершить · к100').click();true");
     await peer.until(`(async()=>{const {Server}=await import('/static/js/api.js');return (await Server.getCrafting(${recipient.id})).state.history.at(-1)?.kind==='salvage'})()`,'Разбор завершён игроком');
     let saved=(await read()).data;

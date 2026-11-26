@@ -25,6 +25,7 @@ export function createWorldTrees(THREE, scene, chunks, material, defaultColor) {
     const tint = new THREE.Color();
     const defaultTints = { tree: new THREE.Color(defaultColor.tree), forest: new THREE.Color(defaultColor.forest) };
     const white = new THREE.Color(0xffffff);
+    const visualCollection = new Map(), shadowCollection = new Map();
 
     function geometry(name, detail) {
         const key = `${name}:${detail}`;
@@ -51,7 +52,9 @@ export function createWorldTrees(THREE, scene, chunks, material, defaultColor) {
         const matrixVersion = source.instanceMatrix.version;
         const colorVersion = source.instanceColor.version;
         const previous = sourceGroups.get(source);
-        if (previous?.matrixVersion === matrixVersion && previous.colorVersion === colorVersion) return previous.groups;
+        if (previous?.matrixVersion === matrixVersion && previous.colorVersion === colorVersion
+            && previous.count === source.count && previous.matrixAttribute === source.instanceMatrix
+            && previous.colorAttribute === source.instanceColor) return previous.groups;
         if (!source.geometry.boundingBox) source.geometry.computeBoundingBox();
 
         // Малые группы ограничивают и площадь отсечения, и число соседних деревьев,
@@ -64,7 +67,7 @@ export function createWorldTrees(THREE, scene, chunks, material, defaultColor) {
             const key = `${Math.floor(x / 2)},${Math.floor(z / 2)}:${name}`;
             let group = groups.get(key);
             if (!group) {
-                group = { source, type, name, indices: [], bounds: new THREE.Box3(), height: 0,
+                group = { source, type, name, indices: [], bounds: new THREE.Box3(), height: 0, batchKeys: {},
                     visualLevel: previous?.groups.get(key)?.visualLevel, shadowLevel: previous?.groups.get(key)?.shadowLevel };
                 groups.set(key, group);
             }
@@ -74,37 +77,42 @@ export function createWorldTrees(THREE, scene, chunks, material, defaultColor) {
             group.height = Math.max(group.height, instanceBox.max.y - instanceBox.min.y);
             group.indices.push(index);
         }
-        sourceGroups.set(source, { matrixVersion, colorVersion, groups });
+        sourceGroups.set(source, { matrixVersion, colorVersion, count: source.count,
+            matrixAttribute: source.instanceMatrix, colorAttribute: source.instanceColor, groups });
         return groups;
     }
 
     function collect(frustum, includeChunk, getLevel, visibleOnly) {
-        const groups = new Map();
+        const groups = visibleOnly ? visualCollection : shadowCollection;
+        for (const batch of groups.values()) { batch.groups.length = 0; batch.count = 0; }
+        function collectSource(source, type) {
+            if (!source?.count || (visibleOnly && !source.visible)) return;
+            for (const group of groupsFor(source, type).values()) {
+                if (!frustum.intersectsBox(group.bounds)) continue;
+                const detail = getLevel(group);
+                const key = group.batchKeys[detail] || (group.batchKeys[detail] = `${group.name}:${detail}`);
+                let batch = groups.get(key);
+                if (!batch) groups.set(key, batch = {name: group.name, detail, groups: [], count: 0});
+                batch.groups.push(group);
+                batch.count += group.indices.length;
+            }
+        }
         for (const chunk of chunks.values()) {
             if (!includeChunk(chunk)) continue;
-            for (const [source, type] of [[chunk.trees, 'tree'], [chunk.landmarks?.forest, 'forest']]) {
-                if (!source?.count || (visibleOnly && !source.visible)) continue;
-                for (const group of groupsFor(source, type).values()) {
-                    if (!frustum.intersectsBox(group.bounds)) continue;
-                    const detail = getLevel(group);
-                    const key = `${group.name}:${detail}`;
-                    if (!groups.has(key)) groups.set(key, { name: group.name, detail, groups: [], count: 0 });
-                    const batch = groups.get(key);
-                    batch.groups.push(group);
-                    batch.count += group.indices.length;
-                }
-            }
+            collectSource(chunk.trees, 'tree');
+            collectSource(chunk.landmarks?.forest, 'forest');
         }
         return groups;
     }
 
     function sync(batches, collected, shadows) {
         for (const [key, batch] of batches) {
-            if (collected.has(key)) continue;
+            if (collected.get(key)?.count) continue;
             batch.mesh.visible = false;
-            batch.groups = [];
+            batch.groups.length = 0;
         }
         for (const [key, { name, detail, groups, count }] of collected) {
+            if (!count) continue;
             let batch = batches.get(key);
             if (!batch || batch.capacity < count) {
                 if (batch) {
@@ -145,7 +153,9 @@ export function createWorldTrees(THREE, scene, chunks, material, defaultColor) {
                     batch.mesh.instanceColor.addUpdateRange(0, count * 3);
                     batch.mesh.instanceColor.needsUpdate = true;
                 }
-                batch.groups = groups;
+                // Коллектор переиспользует свой массив. Предыдущий состав хранится отдельно.
+                batch.groups.length = groups.length;
+                for (let i = 0; i < groups.length; i++) batch.groups[i] = groups[i];
             }
             batch.mesh.visible = true;
         }

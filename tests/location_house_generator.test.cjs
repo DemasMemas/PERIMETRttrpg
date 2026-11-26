@@ -140,14 +140,15 @@ test('shell roof sections use the saved editable building extent for camera cuta
     const context=createSceneContext({...architecture,...roof,currentLocationData:{objects},
         locationBuildingViewsDirty:true,locationBuildingViews:new Map(),roofMeshes:[],camera:null,controls:null,
         getTileHeight:()=>1});
-    vm.runInContext(scene.slice(scene.indexOf('function getLocationBuildingViews('),scene.indexOf('function locationBuildingAt(')),context);
+    const getViews=scene.indexOf('function getLocationBuildingViews(');
+    vm.runInContext(scene.slice(getViews,scene.indexOf('\n}',getViews)+2),context);
     const view=context.getLocationBuildingViews().get('shell');
     assert.equal(view.plan.width,10);assert.equal(view.plan.depth,12);assert.equal(view.plan.eaveY,8.2);
     const object=objects.find(o=>o.type==='roof'), child={isMesh:true,material:{}};
     context.camera={position:{x:11,y:8,z:13,distanceTo:()=>10}};
     context.controls={target:{x:7,y:5,z:8}};
     context.locationObjectMeshes=[{position:{y:8.2},userData:{locationObject:object},traverse:fn=>fn(child)}];
-    Object.assign(context,{locationViewLevel:2,locationRoofsVisible:true,editMode:false,locationObjectPickCache:{key:null},
+    Object.assign(context,{locationViewLevel:2,locationRoofMode:'auto',editMode:false,locationObjectPickCache:{key:null},
         updateStoreyTerrainVisibility(){},applyFogOfWar(){},applyLocationFloorVisibility(){},
         updateLocationLampFixtureFloors(){},lampRenderSources:[]});
     const start=scene.indexOf('function updateRoofVisibility(');

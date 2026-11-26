@@ -1,4 +1,5 @@
-import {modificationTitle,renderModificationMap} from './modificationOptions.js';
+import {modificationTitle,modificationTargetLabel,renderModificationParts,renderModificationMap} from './modificationOptions.js';
+import {renderRepairPreview,gasMaskRepairState,gasMaskRepairUnavailable} from './repairPresentation.js';
 
 const escape = value => String(value ?? '').replace(/[&<>"']/g, char => ({
     '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
@@ -278,6 +279,15 @@ export function renderProfessionalRepairEditor(modal,{entries,balance,onQuote,on
     let quoted=null,operationId=null,busy=false;
     const refresh=()=>{
         const entry=options[Number(itemSelect.value)];
+        const gasMask=gasMaskRepairState(entry?.item);
+        modeSelect.disabled=Boolean(gasMask);
+        modal.querySelector('.repair-check').disabled=Boolean(gasMask);
+        if(gasMask){
+            modeSelect.innerHTML='<option>Противогаз не ремонтируется</option>';
+            quoted=null;operationId=null;confirm.disabled=true;message.textContent='';
+            renderRepairPreview(summary,{before:gasMask,error:gasMaskRepairUnavailable});
+            return;
+        }
         modeSelect.innerHTML=entry?.path[0]==='weapons'||entry?.item?.model||['weapon','melee_weapon'].includes(entry?.item?.category)
             ? '<option value="weapon">Починить оружие</option>'
             : '<option value="armor_stage">Восстановить стадию брони</option><option value="armor_durability">Восстановить прочность текущей стадии</option>'
@@ -296,12 +306,13 @@ export function renderProfessionalRepairEditor(modal,{entries,balance,onQuote,on
             quoted={entry,mode:modeSelect.value,result:await onQuote(entry,modeSelect.value)};
             operationId=crypto.randomUUID();
             const outcome=quoted.result.result;
-            const after=outcome.kind==='protocol_recharge' ? 'Протокол реанимации снова заряжен.' : outcome.kind==='weapon'
-                ? `Прочность после ремонта: ${outcome.after} из ${outcome.maximum_after}.`
-                : `Стадия после ремонта: ${outcome.stage_after}. Прочность: ${outcome.durability_after}.`;
-            summary.textContent=`${quoted.result.item_name}: ${rubles(quoted.result.price)}. ${after}`;
+            renderRepairPreview(summary,{result:outcome});
+            const cost=document.createElement('p');
+            cost.textContent=`${quoted.result.item_name}: стоимость ${rubles(quoted.result.price)}. Ваши деньги: ${rubles(balance)} → ${rubles(balance-quoted.result.price)}.`;
+            summary.append(cost);
+            const skill=document.createElement('p');skill.textContent='Ремонт выполняет механик. Навык Инженерии вашего персонажа и собственные инструменты не требуются.';summary.append(skill);
             confirm.disabled=quoted.result.price>balance;
-            if(quoted.result.price>balance)message.textContent='Не хватает денег.';
+            if(quoted.result.price>balance)message.textContent=`Не хватает ${rubles(quoted.result.price-balance)} на ремонт.`;
         }catch(error){quoted=null;message.textContent=error.message||'Не удалось рассчитать ремонт';}
         finally{busy=false;}
     };
@@ -323,7 +334,8 @@ export function renderProfessionalModificationEditor(modal,{targets,rules,canIns
             <button type="button" class="btn btn-secondary modification-close" aria-label="Закрыть">×</button></div>
         <div class="modification-service-body">
             <label class="modification-target-label">Ваш предмет<select class="form-control modification-item">${options.map((entry,index)=>
-                `<option value="${index}">${escape(entry.item.name||entry.item.model||'Предмет')}</option>`).join('')}</select></label>
+                `<option value="${index}">${escape(modificationTargetLabel(entry))}</option>`).join('')}</select></label>
+            <div class="modification-parts" aria-label="Части шлема" hidden></div>
             <div class="modification-workspace">
             <div class="modification-map"></div>
             <aside class="modification-inspector">
@@ -337,6 +349,7 @@ export function renderProfessionalModificationEditor(modal,{targets,rules,canIns
                     <button type="button" class="btn btn-primary modification-confirm" disabled>Оплатить и установить</button></div>
             </aside></div></div></div>`;
     const itemSelect=modal.querySelector('.modification-item'),map=modal.querySelector('.modification-map');
+    const parts=modal.querySelector('.modification-parts');
     const replaceSelect=modal.querySelector('.modification-replace'),card=modal.querySelector('.modification-item-card');
     const details=modal.querySelector('.modification-rule-details'),price=modal.querySelector('.modification-price-value');
     const error=modal.querySelector('.modification-error'),confirm=modal.querySelector('.modification-confirm');
@@ -373,6 +386,7 @@ export function renderProfessionalModificationEditor(modal,{targets,rules,canIns
     };
     const renderItem=()=>{
         reset();const entry=current();if(!entry)return;
+        renderModificationParts(parts,options,entry,target=>{itemSelect.value=options.indexOf(target);renderItem();});
         const item=entry.item,slots=entry.slots,installed=(item.modifications||[]).filter(value=>value?.ruleId);
         const pda=slots.family==='КПК';
         if(unlock){unlock.hidden=pda;unlock.disabled=pda||slots.available>=slots.maximum;}

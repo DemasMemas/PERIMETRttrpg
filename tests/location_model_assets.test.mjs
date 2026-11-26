@@ -89,7 +89,7 @@ await module.link(specifier => {
 await loaderModule.link(() => {});
 await loaderModule.evaluate();
 await module.evaluate();
-const { mountLocationModel, releaseLocationModel, clearUnusedLocationModels } = module.namespace;
+const { mountLocationModel, releaseLocationModel, clearUnusedLocationModels, whenLocationModelReady } = module.namespace;
 const dimensions = { width: 0.8, depth: 0.8, height: 0.7 };
 const asset = path => ({ dimensions: [0.8, 0.8, 0.7], visual: {
     renderMode: 'glb', modelPath: path, pivot: 'bottom-center', orientation: 0,
@@ -102,11 +102,16 @@ test('two instances share cached geometry but not mutable materials', async () =
     const models = [];
     mountLocationModel(first, asset('/shared.glb'), dimensions, model => models.push(model));
     mountLocationModel(second, asset('/shared.glb'), dimensions, model => models.push(model));
+    let ready = false;
+    const mounted = whenLocationModelReady(first).then(() => { ready = true; assert.equal(models.length, 2); });
     await flush();
+    assert.equal(ready, false, 'ожидание модели не завершается до загрузки GLB');
     assert.equal(requests.length, 1);
     const source = fixture();
     requests.shift().resolve({ scene: source.scene });
     await flush();
+    await mounted;
+    assert.equal(ready, true);
     assert.equal(models.length, 2);
     const a = models[0].children[0].children[0].children[0];
     const b = models[1].children[0].children[0].children[0];
@@ -123,6 +128,7 @@ test('two instances share cached geometry but not mutable materials', async () =
         assert.equal(model.children[0].position.y, 0.008);
     });
     assert.equal(previewReady, true);
+    await whenLocationModelReady(preview);
     assert.equal(requests.length, 0);
     releaseLocationModel(preview);
     releaseLocationModel(first);

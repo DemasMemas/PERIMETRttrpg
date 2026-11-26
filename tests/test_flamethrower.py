@@ -182,7 +182,8 @@ def test_fire_spreads_diagonally_at_fifty_percent_next_round_only(flame_game,mon
 @pytest.mark.parametrize('plant_type',['tree','nature_bush_green','nature_tall_grass_dry'])
 def test_flamethrower_ignites_embedded_tree_and_round_damage_is_saved(client,flame_game,auth_headers,plant_type):
     location=flame_game['location']
-    location.tiles_data[5][7]['objects']=[{'type':plant_type,'properties':{'cover_max_hp':120,'cover_hp':120}}]
+    location.tiles_data[5][7]['objects']=[{'type':plant_type,'properties':{
+        'cover_max_hp':120,'cover_hp':120,'cover_base_physical_protection':40}}]
     flag_modified(location,'tiles_data');db.session.commit()
     response=shoot(client,flame_game,auth_headers)
     assert response.status_code==200,response.json
@@ -192,7 +193,9 @@ def test_flamethrower_ignites_embedded_tree_and_round_damage_is_saved(client,fla
     updates=C._advance_area_effects(state)
     assert {'type':'fire','tile_x':7,'tile_y':5,'object_index':0,'damage':50,'destroyed':False} in updates
     db.session.commit();db.session.expire(location)
-    assert location.tiles_data[5][7]['objects'][0]['properties']['cover_hp']==70
+    damaged = location.tiles_data[5][7]['objects'][0]['properties']
+    assert damaged['cover_hp'] == 70
+    assert damaged['cover_physical_protection'] == 40
 
 
 def test_embedded_and_placed_trees_spread_fire_both_ways(flame_game,monkeypatch):

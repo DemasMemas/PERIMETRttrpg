@@ -1,6 +1,7 @@
 """Надетые артефакты запрещают работу объявленных приборов, а не хранение."""
 from copy import deepcopy
-from types import SimpleNamespace
+import sys
+from types import ModuleType, SimpleNamespace
 import pytest
 from app.services.artifact_effects import device_block_reason,artifact_passive_profile
 from app.services.world_rules import artifact_catalog
@@ -23,6 +24,40 @@ def equipped(name):
 
 def instrument(name,kind=None,category='device'):
     return {'id':'checked-device','name':name,'category':category,'attributes':{'type':kind} if kind else {}}
+
+
+def test_character_routes_allow_lazy_artifact_import_with_cached_old_effects(
+        client, grenade_game, auth_headers, monkeypatch):
+    from app.services import artifact_effects
+
+    cached_effects = ModuleType(artifact_effects.__name__)
+    vars(cached_effects).update(vars(artifact_effects))
+    cached_effects.__dict__.pop('artifact_catalog_name', None)
+
+    character = grenade_game['actor_location'].character
+    character_id = character.id
+    data = deepcopy(character.data)
+    data['inventory']['pockets'].append(instrument('Фонарик'))
+    character.data = data
+    db.session.commit()
+    url = f'/lobbies/characters/{character_id}'
+    headers = auth_headers(grenade_game['actor_user'])
+
+    with monkeypatch.context() as cached_modules:
+        cached_modules.setitem(sys.modules, artifact_effects.__name__, cached_effects)
+        cached_modules.delitem(sys.modules, 'app.services.artifact_jamming', raising=False)
+        cached_modules.delitem(sys.modules, 'app.services.artifact_special', raising=False)
+        lights = client.get(url+'/portable-lights', headers=headers)
+        assert lights.status_code == 200
+        assert any(row['kind'] == 'hand' for row in lights.json['lights'])
+        incoming = character.data_snapshot()
+        incoming.setdefault('basic', {})['description'] = 'Изменение после открытия листа'
+        saved = client.put(url, headers=headers, json={'data': incoming})
+        assert saved.status_code == 200
+        assert saved.json['data']['basic']['description'] == incoming['basic']['description']
+        crafting = client.get(url+'/crafting', headers=headers)
+        assert crafting.status_code == 200
+        assert crafting.json['revision'] == saved.json['data']['_revision']
 
 
 @pytest.mark.parametrize('artifact,compass,radio,detector',[
@@ -147,7 +182,9 @@ def test_player_http_loses_dosimeter_access_and_cannot_register_until_artefact_r
 
 def test_forbidden_timer_cannot_be_reconfigured_but_wire_disarm_remains_available(controller_game):
     from test_item_controllers import install,locate,write
-    case=controller_game;identity=install(case,'timer',seconds=60)['attachment_id']
+    case=controller_game
+    case['actor_character'].data['health']['combatMeta'].pop('heldPda',None)
+    identity=install(case,'timer',seconds=60)['attachment_id']
     character=case['actor_character'];data=deepcopy(character.data);data['equipment']=equipped('Громоотвод')['equipment']
     character.data=data;db.session.commit()
     path,item=next((path,item) for path,item in walk(data,True)

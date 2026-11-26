@@ -12,6 +12,39 @@ from app.extensions import db
 from test_grenade_rules import grenade_game
 
 
+def test_custom_artifact_properties_drive_the_same_runtime_as_catalog_items():
+    from app.schemas.lobby_templates import LobbyItemTemplateSchema
+    from app.services.artifact_effects import damage_backlash, damage_reactions
+
+    def rule(key, **values):
+        return {'key': key, 'values': values}
+
+    prototype = {'name': 'Тестовый артефакт', 'category': 'artifact', 'item_class': 'Прочее',
+                 'attributes': {'artifact_class': '2', 'anomaly_type': 'Термические аномалии',
+                                'artifact_properties': {
+                                    'positive': [rule('awareness', value=4), rule('healing_boost', value=125),
+                                                 rule('accuracy_with_radiation', value=3, radiation=20)],
+                                    'negative': [rule('bleeding', value=2), rule('healing_penalty', value=80),
+                                                 rule('electric_backlash', value=50),
+                                                 rule('bleeding_after_thermal_damage', value=2, rounds=3)],
+                                }}}
+    saved = LobbyItemTemplateSchema().load(prototype)
+    assert saved['item_class'] == '2'
+    assert 'Внимательность +4' in saved['attributes']['positive_effect']
+    assert 'Тяжесть кровотечений +2' in saved['attributes']['negative_effect']
+    actor = {'health': {'radiation': 10}, 'equipment': {'armor': {'containers': [{'item': saved}]}}}
+    profile = artifact_passive_profile(actor)
+    assert profile['skill_awareness'] == 4
+    assert profile['bleeding_severity'] == 2
+    assert profile['healing_multiplier'] == pytest.approx(1.0)
+    assert profile['accuracy'] == 0
+    actor['health']['radiation'] = 20
+    assert artifact_passive_profile(actor)['accuracy'] == 3
+    assert damage_reactions(actor, 5, 'thermal')[0]['remaining_seconds'] == 18
+    assert artifact_passive_profile(actor)['bleeding_severity'] == 4
+    assert damage_backlash(actor, 5, 'physical')[0]['raw_damage'] == 50
+
+
 # Ожидания выписаны из правил, без вызова парсера для их построения.
 # Реакции на урон и активируемые свойства проверяются отдельными сценариями.
 PASSIVES = [
@@ -248,9 +281,9 @@ def test_catalog_radiation_modifier_changes_ambient_protection(name, positive, n
 def test_all_protection_penalty_changes_received_ambient_radiation(name, expected):
     data = character_with_artifact(name)
     data['equipment']['armor']['protection'] = {'radiation': 50}
-    result = CombatService._apply_incoming_radiation(data, 10)
-    assert result['received'] == expected
-    assert data['health']['radiation'] == expected
+    result = CombatService._apply_incoming_radiation(data, 4)
+    assert result['received'] == pytest.approx(expected * .4)
+    assert data['health']['radiation'] == pytest.approx(expected * .4)
     data['equipment']['armor']['protection'] = {'radiation': 2}
     assert CombatService._equipped_radiation_protection(data) == 0
 

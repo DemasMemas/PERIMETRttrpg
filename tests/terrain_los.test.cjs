@@ -39,6 +39,21 @@ if(process.argv.includes('--write-fixture')){
   assert.equal(line.terrainLineHit(c.tiles,...c.rays[0],new Map(),accept),null);
   hatch.properties.is_open=false;assert.ok(line.terrainLineHit(c.tiles,...c.rays[0],new Map(),accept));
  });
+ test('Верхняя граница рельефа пропускает воздух и сохраняет точки попаданий на склонах',async()=>{
+  const [,line]=await modules;
+  for(const {tiles,rays} of cases()){
+   const bounded=line.createTerrainLineCache(tiles),reference=new Map();
+   line.terrainLineHit(tiles,[.2,80,0],[4.8,70,4.8],bounded);
+   assert.equal(bounded.cells.size,0,'луч в воздухе не строит ни одного треугольника');
+   for(let i=0;i<36;i++){
+    const x=(i%6)*.8,z=Math.floor(i/6)*.8;
+    rays.push([[x,20,z],[4.8-x,-1,4.8-z]],[[x,-1,z],[4.8-x,20,4.8-z]]);
+   }
+   for(const [start,end] of rays){
+    assert.deepEqual(line.terrainLineHit(tiles,start,end,bounded),line.terrainLineHit(tiles,start,end,reference));
+   }
+  }
+ });
  test('Невысокий гребень закрывает грудь, оставляя голову видимой',async()=>{
   const [,line]=await modules;
   const tiles=Array.from({length:5},()=>Array.from({length:5},(_,x)=>({terrain:'grass',height:x===2?2.6:1})));

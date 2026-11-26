@@ -4,7 +4,7 @@ from copy import deepcopy
 import pytest
 
 from app.extensions import db
-from app.models import LocationObject,Location,LocationCharacter
+from app.models import LocationObject,Location,LocationCharacter,LocationCombatState
 from app.services.combat import CombatService
 from test_character_interactions import _setup_pair
 
@@ -31,6 +31,34 @@ def run(client,checks,auth_headers,**changes):
                       headers=auth_headers(checks['actor_user']),json=body)
 
 
+def test_skill_check_is_journaled_once_with_dice_location_and_fresh_revision(client,checks,auth_headers):
+    from app.services.action_journal import entries
+    first=run(client,checks,auth_headers,difficulty=12)
+    assert first.status_code==200
+    actor=checks['actor_character']
+    row,=entries(actor)
+    assert row['action']=='skill_check' and row['location_name']==checks['location'].name
+    assert row['checks'][0]['rolls']==[10] and row['checks'][0]['difficulty']==12
+    assert first.json['data']['_revision']==actor.revision
+    second=run(client,checks,auth_headers,difficulty=12)
+    assert second.status_code==200 and second.json['replayed']
+    assert entries(actor)==[row]
+
+
+@pytest.mark.parametrize('path',[path for path in CombatService.NARRATIVE_SKILLS if not path.startswith('skills.social.')])
+def test_every_non_social_sheet_skill_keeps_server_dice_and_location_without_fake_dc(client,checks,auth_headers,path):
+    from app.services.action_journal import entries
+    response=run(client,checks,auth_headers,skill_path=path)
+    assert response.status_code==200,response.json
+    check=response.json['check']
+    assert check['difficulty'] is None and check['success'] is None
+    row=entries(checks['actor_character'])[-1]
+    assert row['location_id']==checks['location'].id
+    assert row['checks'][0]['rolls']==check['rolls'] and row['checks'][0]['total']==check['total']
+    assert 'difficulty' not in row['checks'][0] and 'success' not in row['checks'][0]
+    assert row['action_points']==row['movement_points']==row['free_actions']==0
+
+
 def test_stealth_check_reports_continuous_his_conversation_sound(client,checks,auth_headers):
     data=deepcopy(checks['actor_character'].data)
     data['skills'].setdefault('other',{})['stealth']={'base':10,'bonus':0}
@@ -43,6 +71,22 @@ def test_stealth_check_reports_continuous_his_conversation_sound(client,checks,a
     check=result.json['check']
     assert check['ambient_noise_sources'][0]['kind']=='conversation'
     assert any('ХИС' in line for line in check['rules'])
+
+
+@pytest.mark.parametrize(('posture', 'bonus'), [('standing', 0), ('sitting', 2), ('prone', 4)])
+def test_stealth_uses_the_servers_posture_for_this_placement(client, checks, auth_headers, posture, bonus):
+    data = deepcopy(checks['actor_character'].data)
+    data['skills'].setdefault('other', {})['stealth'] = {'base': 10}
+    checks['actor_character'].data = data
+    checks['actor_location'].posture = posture
+    db.session.commit()
+
+    result = run(client, checks, auth_headers, skill_path='skills.other.stealth')
+    assert result.status_code == 200, result.json
+    check = result.json['check']
+    assert check['posture_modifier'] == bonus
+    assert check['total'] == 10 + bonus
+    assert check['success'] is None
 
 
 @pytest.mark.parametrize('path,equipment,weather',[
@@ -91,7 +135,8 @@ def test_invalid_context_does_not_produce_a_quick_roll(client,checks,auth_header
     before=deepcopy(checks['actor_character'].data)
     response=run(client,checks,auth_headers,**changes)
     assert response.status_code in {400,404},response.json
-    assert checks['actor_character'].data==before
+    from helpers.journal_assertions import assert_same_game_state
+    assert_same_game_state(checks['actor_character'].data,before)
 
 
 def test_explicit_scene_selects_weather_instead_of_another_placement(client,checks,auth_headers):
@@ -186,14 +231,21 @@ def test_illuminated_quick_roll_preserves_portable_light_rules(client,checks,aut
 def test_beam_in_face_blocks_visual_checks_with_nvg_but_not_hearing(client, checks, auth_headers):
     source=checks['target_location']
     observer=checks['actor_location']
+    source.pos_x,source.pos_y=observer.pos_x+4,observer.pos_y
     source.facing_x,source.facing_y=-1,0
     observer.facing_x,observer.facing_y=1,0
     data=deepcopy(source.character.data)
     data['inventory']['pockets']=[{'id':'check-light','name':'Фонарик'}]
     data['health'].setdefault('combatMeta',{})['portableLights']=[{'id':'check-light','mount':'hand','on':True}]
     source.character.data=data
+    state=LocationCombatState.query.filter_by(location_id=observer.location_id).one()
+    state.status='idle'
     db.session.commit()
 
+    outside=run(client,checks,auth_headers,operation_id='outside-combat')
+    assert not outside.json['check']['automatic_failure']
+    state.status='active';state.turn_order=[observer.id,source.id]
+    db.session.commit()
     for name in ['awareness.visual', 'shooting']:
         response=run(client,checks,auth_headers,skill_path='skills.physical.'+name,operation_id=name)
         assert response.status_code==200,response.json

@@ -38,12 +38,13 @@ def weight_band(weight):
     raise ValidationError('Предмет тяжелее 15 кг нельзя метнуть')
 
 
-def prepare(location, actor, data, item_path, item_id, target_x, target_y, target_floor_level=None, attack_type=None):
+def prepare(location, actor, data, item_path, item_id, target_x, target_y, target_floor_level=None):
     from app.services.combat import CombatService
     from app.services.inventory_access import calculate_inventory_access
     from app.services.weapon_grip import held
     if not isinstance(item_path, list) or len(item_path) < 2 or item_path[0] not in {'inventory', 'weapons'}:
         raise ValidationError('Выберите предмет из инвентаря или оружие ближнего боя')
+    attack_type = None
     if item_path[0] == 'weapons':
         if len(item_path) != 2 or type(item_path[1]) is not int or not 0 <= item_path[1] < len(data.get('weapons') or []):
             raise ValidationError('Оружие не найдено')
@@ -53,10 +54,9 @@ def prepare(location, actor, data, item_path, item_id, target_x, target_y, targe
         if item.get('category') != 'melee_weapon':
             raise ValidationError('Метать из списка оружия можно только оружие ближнего боя')
         attrs = CombatService._template_attributes(item)
-        allowed = [str(value).casefold().replace('ё', 'е') for value in attrs.get('allowed_attacks') or []]
-        chosen = str(attack_type or '').casefold().replace('ё', 'е')
-        if not chosen or chosen not in allowed or 'дроб' in chosen or 'круг' in chosen:
-            raise ValidationError('Выберите колющую или режущую атаку метаемого оружия')
+        attacks = {str(value).strip().casefold(): value for value in attrs.get('allowed_attacks') or []}
+        attack_type = next((attacks[name] for name in ('рубящий', 'колющий', 'режущий', 'вспарывающий', 'дробящий')
+                            if name in attacks), None)
         retrieval_cost = 0
     else:
         item = CombatService._inventory_item_at_path(data, item_path)
@@ -110,13 +110,25 @@ def prepare(location, actor, data, item_path, item_id, target_x, target_y, targe
 def execute(location, actor, data, plan, round_number):
     from app.services.combat import CombatService
     from app.services.brigadier_order import boost_roll
+    from app.services.container_transfer import ground_tile, put_on_ground
     rolls, roll, order_bonus = boost_roll(data, [], disadvantage=plan['disadvantage'])
     total = roll + order_bonus + plan['weapon_throw_bonus']
     failure = max(0, plan['difficulty'] - total)
     success = failure == 0
-    x, y = (plan['target_x'], plan['target_y']) if success else CombatService._scatter_point(
-        plan['target_x'], plan['target_y'], failure, location.grid_width, location.grid_height,
-        location=location, floor_level=plan['floor_level'])
+    target_x, target_y = plan['target_x'], plan['target_y']
+    x, y = target_x, target_y
+    if not success:
+        x, y = CombatService._scatter_point(
+            target_x, target_y, min(failure, plan['distance']),
+            location.grid_width, location.grid_height, location=location, floor_level=plan['floor_level'],
+        )
+        target_tile = ground_tile(location, target_x, target_y)
+        landing_tile = ground_tile(location, x, y)
+        if math.dist(target_tile, landing_tile) > plan['distance'] + 1e-9:
+            # Округление до ближайшей клетки может вывести бросок за допустимый радиус.
+            x, y = (x + target_x) / 2, (y + target_y) / 2
+            if math.dist(target_tile, ground_tile(location, x, y)) > plan['distance'] + 1e-9:
+                x, y = target_x, target_y
     path = plan['path']
     if path[0] == 'weapons':
         from app.services.weapon_grip import remove_drawn
@@ -129,19 +141,21 @@ def execute(location, actor, data, plan, round_number):
     item = deepcopy(item)
     if plan['split_stack'] or not item.get('id'):
         item['id'] = str(uuid4())
-    from app.services.container_transfer import put_on_ground
     ground, created = put_on_ground(location, x, y, plan['floor_level'], item)
     tile_x, tile_y = ground.tile_x, ground.tile_y
+    from app.services.character_stealth import emit_sound
+    emit_sound(actor, 5, landing=(tile_x, tile_y, plan['floor_level']))
     target = target_on_tile(actor, x, y, plan['floor_level']) if success else None
     hit = None
     edge_check = None
     if target:
+        zone_roll = random.randint(1, 6)
         zone = {1: 'left_leg', 2: 'right_leg', 3: 'left_arm', 4: 'abdomen',
-            5: 'chest', 6: 'head'}[random.randint(1, 6)]
+            5: 'chest', 6: 'head'}[zone_roll]
         damage = plan['band']['damage']
         profile = {'damage': damage, 'armor_piercing': 0, 'bleeding': '', 'accuracy': 0,
             'damage_type': 'physical', 'melee_damage_type': 'crushing', 'weight': plan['weight']}
-        if path[0] == 'weapons':
+        if path[0] == 'weapons' and plan['attack_type']:
             attrs = CombatService._template_attributes(item)
             agility = CombatService._base_skill_modifier(data, 'skills.physical.agility')
             weapon_bonus = CombatService._coerce_int(attrs.get('throwing_bonus', item.get('throwing_bonus', 0)), 0)
@@ -157,6 +171,7 @@ def execute(location, actor, data, plan, round_number):
         hit = CombatService._resolve_attack(target, actor,
             {'automatic_hit': True, 'round_number': round_number},
             melee=True, aimed_zone=zone, profile_override=profile, profile_adjusted=True)
+        hit['zone_roll'] = zone_roll
         if hit.get('hit') and zone == 'head' and plan['weight'] > .1:
             from app.services.effects import apply_effect_to_health
             health = target.character.data.setdefault('health', {})

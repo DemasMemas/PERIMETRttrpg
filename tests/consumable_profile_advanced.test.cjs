@@ -37,14 +37,15 @@ test('nested profile controls update numbers without flattening the profile', as
         constructor(tag) { this.tag = tag; this.children = []; this.value = ''; }
         appendChild(child) { child.parent = this; this.children.push(child); }
         replaceChildren() { this.children = []; }
+        setAttribute(name,value) { this[name]=value; }
         remove() { this.parent.children = this.parent.children.filter(child => child !== this); }
     }
     global.document = { createElement: tag => new Element(tag) };
     try {
-        const profile = { editor_version: 2, direct: { stress_delta: -2 },
+        const profile = { editor_version: 2, direct: { stress_delta: -2, requires_items:[{name:'Вода',quantity:1}] },
             effects: [{ type: 'delayed_adjustment', adjustments: [{ field: 'stress', delta: -1 }] }] };
         const root = new Element('div');
-        renderConsumableProfileTree(root, profile);
+        renderConsumableProfileTree(root, profile, ['Вода','Спички']);
         const all = node => [node, ...node.children.flatMap(all)];
         const numberInput = all(root).find(node => node.tag === 'input' && node.value === -2);
         assert.ok(numberInput);
@@ -52,6 +53,15 @@ test('nested profile controls update numbers without flattening the profile', as
         numberInput.onchange();
         assert.equal(profile.direct.stress_delta, -3);
         assert.equal(profile.effects[0].adjustments[0].field, 'stress');
+        const item=all(root).find(node=>node.tag==='select'&&node['aria-label']==='Предмет');
+        item.value='Спички';
+        item.onchange();
+        const count=all(root).find(node=>node['aria-label']==='Количество требуемых предметов');
+        count.value='2';
+        count.onchange();
+        assert.deepEqual(profile.direct.requires_items,[{name:'Спички',quantity:2}]);
+        all(root).find(node=>node.tag==='button'&&node.textContent==='Убрать').onclick();
+        assert.deepEqual(profile.direct.requires_items,[]);
     } finally {
         global.document = originalDocument;
     }
@@ -78,7 +88,7 @@ test('bandage choices show different quantities and the medicine bonus', async (
     const { activeTourniquetAreas, bleedingIsSuppressed } = await import('../app/static/js/effects.js');
     const source = readFileSync(join(__dirname, '..', 'app', 'static', 'js', 'characterSheet.js'), 'utf8');
     const start = source.indexOf('async function resolveMedicalApplication(');
-    const end = source.indexOf('\nasync function confirmMedicalRoll(', start);
+    const end = source.indexOf('\nexport async function getMedicalConsumableMenuGroups(', start);
     let options;
     const context = vm.createContext({
         activeTourniquetAreas, bleedingIsSuppressed,
@@ -110,9 +120,9 @@ test('the delayed Analgin tooltip shows only changes that will take effect', asy
     const pending = analgin.attributes.consumable.effects.find(effect => effect.type === 'delayed_treatment');
     const { effectConsequences } = await import(pathToFileURL(join(__dirname, '..', 'app', 'static', 'js', 'effects.js')).href);
     const lines = effectConsequences(pending);
-    assert.ok(lines.includes('После задержки: Боль -1 · обезболивание на 8 ходов'));
+    assert.ok(lines.includes('После задержки: Снижение боли на 1 уровень в конце каждого хода · всего 8 ходов'));
     assert.ok(lines.includes('После задержки: Изменение температуры +0,5 °C'));
-    assert.equal(lines.filter(line => /Боль|обезболивание/i.test(line)).length, 1);
+    assert.equal(lines.filter(line => /бол[ьи]|обезболивание/i.test(line)).length, 1);
     assert.ok(lines.every(line => !/Стресс|Заражение/.test(line)));
 });
 

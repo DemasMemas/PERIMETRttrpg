@@ -40,10 +40,15 @@ def set_percentage(item, value):
         attrs['charge_percent'] = value
 
 
+def cell_count(item):
+    value = item.get('quantity', 1)
+    return int(value) if type(value) in (int, float) and isfinite(value) and value >= 1 and int(value) == value else 0
+
+
 def usable(item, *, flashlight=False):
     cell_kind = kind(item)
     if cell_kind == 'rechargeable':
-        return item.get('quantity', 1) == 1 and percentage(item) > 0
+        return cell_count(item) > 0 and percentage(item) > 0
     name = str(item.get('name') or '').strip().casefold()
     return not cell_kind and (name == 'батарейки' or flashlight and 'батаре' in name)
 
@@ -55,7 +60,7 @@ def choices(data, *, flashlight=False):
     for path, item in walk(data, True):
         if path[0] not in {'equipment', 'inventory'} or 'installedModules' in path or not usable(item, flashlight=flashlight):
             continue
-        result.append({'path': path, 'name': item.get('name'), 'standard_fit': usable(item),
+        result.append({'path': path, 'name': item.get('name'), 'quantity': item.get('quantity', 1), 'standard_fit': usable(item),
             'charge': percentage(item) if kind(item) == 'rechargeable' else None})
     return result
 
@@ -69,8 +74,23 @@ def eject(data, device, remaining):
     return True
 
 
-def swap(data, device, path, remaining, *, flashlight=False):
+def take_one(data, path):
+    """Отделяет один аккумулятор, сохраняя заряд остатка и уникальность ID."""
     from app.services.combat import CombatService
+    from app.services.magazine import inventory_slot
+    from uuid import uuid4
+    parent, index = inventory_slot(data, path)
+    source = parent[index]
+    quantity = cell_count(source)
+    if quantity < 1:
+        raise ValidationError('Количество аккумуляторов должно быть положительным целым числом')
+    taken = CombatService._take_inventory_item(data, path, 1)
+    if quantity > 1 or not taken.get('id'):
+        taken['id'] = uuid4().hex
+    return taken
+
+
+def swap(data, device, path, remaining, *, flashlight=False):
     from app.services.portable_lights import walk
     from uuid import uuid4
 
@@ -79,7 +99,7 @@ def swap(data, device, path, remaining, *, flashlight=False):
     if not item or not usable(item, flashlight=flashlight):
         raise ValidationError('Выберите заряженную батарейку в инвентаре')
     charge = percentage(item) if kind(item) == 'rechargeable' else 100
-    taken = CombatService._take_inventory_item(data, path, 1)
+    taken = take_one(data, path)
     eject(data, device, remaining)
     if kind(item) == 'rechargeable':
         if not taken.get('id'):

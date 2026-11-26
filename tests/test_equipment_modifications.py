@@ -43,13 +43,13 @@ def test_neck_brace_blocks_one_actual_nonpenetrating_head_hit(arena,monkeypatch,
         again=fire();assert not again.get('neck_brace') and again['damage']>0
 
 
-def test_stop_layer_does_not_spend_neck_brace_on_same_hit(grenade_game):
+def test_stop_layer_needs_damage_remaining_after_neck_brace(grenade_game):
     actor=grenade_game['actor_location'];data=deepcopy(actor.character.data);helmet=brace_helmet()
     helmet['installedModules']=[stop_visor()];data['equipment']={'helmet':helmet};actor.character.data=data;db.session.commit()
     result=CombatService._apply_attack_damage(actor,30,'head',{},head_impact={'armor_zone':'face','damage_head':True},
         armor_penetrated=False,neck_brace_context=helmet)
-    assert result['_attackOutcome']['stop_layer'] and not result['_attackOutcome'].get('neck_brace')
-    assert actor.character.data['equipment']['helmet']['neckBraceState']['charged']
+    assert result['_attackOutcome']['neck_brace'] and not result['_attackOutcome'].get('stop_layer')
+    assert not actor.character.data['equipment']['helmet'].get('faceProtectionLost')
 
 
 def test_neck_brace_cooldown_failed_check_repeat_and_success(client,workshop,auth_headers,monkeypatch):
@@ -106,30 +106,42 @@ def stop_visor():
         'installedModules':[{'id':'preserved-nvg','slotType':'nvg'}]}
 
 
-@pytest.mark.parametrize('damage,subzone,blocked',[(10,'face',False),(11,'face',True),(30,'back',False),(30,'crown',False)])
-def test_stop_layer_threshold_and_face_only(grenade_game,damage,subzone,blocked):
+@pytest.mark.parametrize('damage,subzone,triggered',[(10,'face',False),(11,'face',True),(30,'back',False),(30,'crown',False)])
+def test_stop_layer_threshold_and_face_only(grenade_game,damage,subzone,triggered):
     target=grenade_game['actor_location'];data=deepcopy(target.character.data)
-    data['equipment']={'helmet':{'category':'helmet','installedModules':[stop_visor()]}}
+    data['equipment']={'helmet':{'category':'helmet','stage':1,'installedModules':[stop_visor()]}}
     target.character.data=data;db.session.commit()
     before=data['health']['current']
     health=CombatService._apply_attack_damage(target,damage,'head',{'bleeding':'сильное'},
         head_impact={'armor_zone':subzone,'damage_head':True},trauma_checks=0)
-    outcome=health.pop('_attackOutcome');assert bool(outcome.get('stop_layer')) is blocked
-    assert health['current']==before-(0 if blocked else damage)
-    visor=target.character.data['equipment']['helmet']['installedModules'][0]
-    if blocked:
-        assert visor['stopLayerBroken'] and visor['protectionDisabled'] and visor['durability']==0
-        assert visor['installedModules'][0]['id']=='preserved-nvg'
-        assert outcome['bleedings']==[] and outcome['additional_traumas']==[]
+    outcome=health.pop('_attackOutcome');assert bool(outcome.get('stop_layer')) is triggered
+    assert health['current']==before-(0 if triggered else damage)
+    helmet=target.character.data['equipment']['helmet']
+    if triggered:
+        assert outcome['applied_damage']==0 and not outcome['bleedings'] and not outcome['additional_traumas']
+        assert helmet['faceProtectionLost'] and helmet['stage']==3
+        assert helmet['installedModules'][0]['installedModules'][0]['id']=='preserved-nvg'
         again=CombatService._apply_attack_damage(target,damage,'head',{},head_impact={'armor_zone':'face','damage_head':True},trauma_checks=0,allow_bleeding=False)
-        assert again['_attackOutcome']['applied_damage']==damage
+        assert again['_attackOutcome']['applied_damage']==damage and not again['_attackOutcome'].get('stop_layer')
 
 
-def test_stop_layer_in_real_shot_blocks_pepper_and_saves_destroyed_instance(arena,monkeypatch):
+def test_stop_layer_updates_saved_descriptions_for_visor_and_legacy_mount():
+    from app.services.equipment_modifications import normalize_legacy_gear, definition
+    records=[{**make_record('armor-g21'),'description':'Старое описание без блокировки урона'} for _ in range(2)]
+    data={'equipment':{'helmet':{'category':'helmet','visorModifications':[records[0]],
+        'installedModules':[{'slotType':'visor','modifications':[records[1]]}]}}}
+    normalize_legacy_gear(data)
+    expected=definition('armor-g21')['description']
+    assert 'урон персонажу не проходит' in expected
+    assert all(record['description']==expected for record in records)
+
+
+def test_stop_layer_in_real_shot_blocks_damage_and_preserves_helmet_state(arena,monkeypatch):
     from app.services.equipment_modifications import preserve
     _,_,shooter,target=arena
-    data=deepcopy(target.character.data);data['equipment']={'helmet':{'category':'helmet',
-        'attributes':{'protection_zones':['crown']},'installedModules':[stop_visor()]}}
+    data=deepcopy(target.character.data);data['equipment']={'helmet':{'id':'helmet-hit','category':'helmet',
+        'stage':1,'durability':30,'stageDurability':500,'currentStageDurability':500,
+        'attributes':{'protection_zones':['crown','face']},'installedModules':[stop_visor()]}}
     target.character.data=data;target.facing_x=-1
     weapon=deepcopy(shooter.character.data);weapon['weapons'][0].update(damage=100,
         installedMagazine={'ammo':[{'name':'Перцовый патрон','quantity':20,'damage':100,'attributes':{'caliber':'18x45 И'}}]})
@@ -141,13 +153,33 @@ def test_stop_layer_in_real_shot_blocks_pepper_and_saves_destroyed_instance(aren
     CombatService.perform_action(target.location_id,arena[0].id,shooter.id,'aim',weapon_index=0,target_character_id=target.character_id)
     result=shoot(arena,fire_mode='aimed',target_character_id=target.character_id,target_zone='head',action_points=4)
     hit=result['attack']['results'][0]
-    assert hit['damage']==0 and hit['stop_layer']['item_id']=='stop-visor'
+    assert hit['damage']==0 and hit['stop_layer']['item_id']=='helmet-hit'
     assert not hit.get('pepper_head_hit') and target.character.data['health']['current']==700
+    assert not hit['bleedings'] and not hit['additional_traumas'] and hit['bleeding_check'] is None
     saved=deepcopy(target.character.data);incoming=deepcopy(saved)
-    visor=incoming['equipment']['helmet']['installedModules'][0]
-    visor.update(stopLayerBroken=False,protectionDisabled=False,durability=100,stage=1)
+    helmet=incoming['equipment']['helmet']
+    helmet.pop('faceProtectionLost')
     preserve(saved,incoming,is_gm=False)
-    assert visor['stopLayerBroken'] and visor['protectionDisabled'] and visor['durability']==0
+    assert helmet['faceProtectionLost'] and helmet['stage']==3
+
+
+def test_integrated_visor_uses_helmet_durability_and_face_protection_returns_after_repair(grenade_game):
+    from app.services.equipment_repair import _repair_armor
+
+    target=grenade_game['actor_location'];data=deepcopy(target.character.data)
+    visor={**stop_visor(),'integratedVisor':True}
+    helmet={'id':'helmet-face','category':'helmet','stage':3,'durability':30,
+        'protection':{'physical':50},'attributes':{'protection_zones':['face','crown']},'installedModules':[visor]}
+    data['equipment']={'helmet':helmet};target.character.data=data
+    assert CombatService._target_armor(data,'head',head_protection_zone='face')[0]>0
+    CombatService._apply_attack_damage(target,20,'head',{},head_impact={'armor_zone':'face','damage_head':True})
+    saved=target.character.data;helmet=saved['equipment']['helmet']
+    assert helmet['stage']==5 and helmet['currentStageDurability']==0
+    assert CombatService._target_armor(saved,'head',head_protection_zone='face')[0]==0
+    assert CombatService._target_armor(saved,'head',head_protection_zone='crown')[0]>0
+    _repair_armor(helmet,{'kind':'armor','repair_stages':2},None)
+    assert helmet['stage']==3
+    assert CombatService._target_armor(saved,'head',head_protection_zone='face')[0]>0
 
 
 def test_visor_own_protection_only_covers_face_and_is_lost_when_shattered(app):
@@ -161,16 +193,24 @@ def test_visor_own_protection_only_covers_face_and_is_lost_when_shattered(app):
 
 
 def test_shattered_mount_preserves_and_switches_off_devices_without_free_reactivation(client,grenade_game,auth_headers):
+    from sqlalchemy.orm.attributes import flag_modified
+    from app.services.equipment_modifications import helmet_module_available
     from app.services.portable_lights import ready_sources
     target=grenade_game['actor_location'];data=deepcopy(target.character.data)
     visor=stop_visor();visor['modifications'].append(make_record('armor-g18'))
     visor['installedModules'].append({'id':'preserved-light','name':'Фонарик','slotType':'light','category':'misc','quantity':1})
     data['equipment']={'helmet':{'category':'helmet','installedModules':[visor]}}
     data['health'].setdefault('combatMeta',{})['portableLights']=[{'id':'preserved-light','mount':'head','on':True}]
-    target.character.data=data;db.session.commit()
-    CombatService._apply_attack_damage(target,20,'head',{},head_impact={'armor_zone':'face','damage_head':True})
-    db.session.commit();assert ready_sources(target)==[]
+    # Legacy saves can still contain a disabled visor and its attached equipment.
+    visor.update(stopLayerBroken=True,protectionDisabled=True,durability=0,currentStageDurability=0,stage=5)
+    data['health']['combatMeta']['portableLights'][0]['on']=False
+    target.character.data=data
+    flag_modified(target.character, 'data')
+    db.session.commit()
+    db.session.refresh(target.character)
+    assert ready_sources(target)==[]
     path=['equipment','helmet','installedModules',0,'installedModules']
+    assert not helmet_module_available(target.character.data, path+[0])
     before=target.action_points_current
     for index,identity in enumerate(['preserved-nvg','preserved-light']):
         response=client.post(f'/lobbies/characters/{target.character_id}/portable-lights',headers=auth_headers(grenade_game['actor_user']),
@@ -633,6 +673,44 @@ def test_gunsmith_install_waits_spends_tools_and_rounds_final_ergonomics(client,
     assert CombatService._weapon_ergonomics_profile(gunsmith['actor_location'],weapon,0)['value']==38
 
 
+@pytest.mark.parametrize('cancel_before_start', [False, True])
+def test_queued_modification_reserves_tool_and_only_spends_charges_after_start(
+    client, gunsmith, auth_headers, monkeypatch, cancel_before_start,
+):
+    character = gunsmith['actor_character']
+    created = call(client, gunsmith, auth_headers, 'start', recipe_id='recipe-f4')
+    assert created.status_code == 200, created.json
+    first = created.json['result']
+    tool_index = next(index for index,item in enumerate(character.data['inventory']['pockets'])
+        if item.get('id') == 'upgrade-tools')
+    modification = call(client, gunsmith, auth_headers, 'modify', rule_id='weapon-c23',
+        target_path=['weapons',0], tool_path=['inventory','pockets',tool_index], enqueue=True)
+    assert modification.status_code == 200, modification.json
+    job = modification.json['result']
+    assert job['started_at'] == first['ready_at']
+    assert not any(item.get('id') == 'upgrade-tools' for item in character.data['inventory']['pockets'])
+    assert not character.data['weapons'][0]['modifications']
+
+    if cancel_before_start:
+        assert call(client, gunsmith, auth_headers, 'cancel', job_id=job['id']).status_code == 200
+        assert character.data['crafting']['current']['id'] == first['id']
+        assert not character.data['weapons'][0]['modifications']
+    else:
+        gunsmith['lobby'].game_time_minutes += 60
+        db.session.commit()
+        monkeypatch.setattr('app.services.crafting.resolve_creation', lambda q:{'success':True,'roll':100})
+        craft_result = call(client, gunsmith, auth_headers, 'finish', job_id=first['id'],
+            chosen_loss=[0]*first['quote']['failure_loss']['chosen'])
+        assert craft_result.status_code == 200, craft_result.json
+        modification_result = call(client, gunsmith, auth_headers, 'finish', job_id=job['id'],
+            operation_id='finish-queued-modification')
+        assert modification_result.status_code == 200, modification_result.json
+        assert character.data['weapons'][0]['modifications'][0]['ruleId'] == 'weapon-c23'
+    tool = next(item for item in character.data['inventory']['pockets'] if item.get('id') == 'upgrade-tools')
+    assert tool['uses'] == (50 if cancel_before_start else 40)
+    assert not character.data['crafting'].get('queue')
+
+
 def test_same_level_replacement_removes_old_effect_without_gaining_an_extra_slot(client,gunsmith,auth_headers,monkeypatch):
     monkeypatch.setattr('app.services.crafting.resolve_creation',lambda q:{'success':True,'roll':100})
     started=modify(client,gunsmith,auth_headers);assert started.status_code==200,started.json
@@ -700,6 +778,32 @@ def test_weapon_slot_counts_follow_item_class(app):
         item={'name':'Пистолет','category':'weapon','subcategory':'Пистолеты',
               'itemClass':item_class,'modifications':[]}
         assert slots(item)['available']==expected
+
+
+def test_integrated_visor_has_independent_slots_and_is_created_only_for_installation(app):
+    from app.services.crafting import modification_target_plan, modification_targets
+    from app.services.equipment_modifications import install
+    from app.services.exceptions import ValidationError
+
+    helmet = {'id': 'fixed-visor-helmet', 'name': 'Шлем Гусар', 'category': 'helmet', 'itemClass': '2',
+              'attributes': {'integrated_visor': True, 'modification_category': 'Шлема с забралом'}}
+    data = {'equipment': {'helmet': helmet}}
+    shell, visor = modification_targets(data)
+    assert visor['parent_path'] == shell['path']
+    assert visor['slots'] == {'family': 'Забрала', 'factor': 2, 'available': 2, 'maximum': 4, 'used': 0}
+    payload = {'rule_id': 'armor-g18', 'target_path': visor['path']}
+    with pytest.raises(ValidationError, match='другого вида'):
+        modification_target_plan(data, {**payload, 'target_path': shell['path']})
+    modification_target_plan(data, payload)
+    assert 'installedModules' not in helmet
+
+    plan = modification_target_plan(data, payload, materialize_visor=True)
+    install(plan['target'], make_record('armor-g18'))
+    shell, installed_visor = modification_targets(data)
+    assert installed_visor['item'] is helmet['installedModules'][0]
+    assert installed_visor['item']['id'] == visor['item']['id']
+    assert installed_visor['slots']['used'] == 1
+    assert shell['slots']['used'] == 0
 
 
 @pytest.mark.parametrize('rule_id,effect,expected',[

@@ -143,7 +143,7 @@ def test_successful_hack_sees_masked_name_in_both_views_and_can_change_it(access
     with pytest.raises(ConflictError):software(case,'sender_name',identity='after-close',sender_name='Нет доступа')
 
 
-def test_spam_captures_sender_name_and_wipe_removes_alias(identity_game):
+def test_spam_captures_sender_name_and_wipe_preserves_public_history(identity_game):
     from app.services.portable_lights import advance_lobby
     from test_pda_wipe import wipe
     case=identity_game;character=case['actor_character'];data=deepcopy(character.data)
@@ -156,8 +156,9 @@ def test_spam_captures_sender_name_and_wipe_removes_alias(identity_game):
     change(case,'','reset-before-tick');advance_lobby(case['lobby'],6);db.session.commit()
     assert read(case,'target')['messages'][-1]['sender']=='Автор сигнала'
     wipe(case);assert not character.data['inventory']['pockets'][0]['pdaNetwork'].get('sender_name')
-    assert PdaTransmissionIdentity.query.count()==0
-    assert PdaContactLabel.query.count()==0
+    assert PdaTransmissionIdentity.query.count()==1
+    assert PdaContactLabel.query.count()==1
+    assert read(case,'target')['messages'][-1]['sender']=='Автор сигнала'
 
 
 @pytest.mark.parametrize('name',['target','Несуществующий аккаунт'])

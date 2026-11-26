@@ -10,7 +10,9 @@ from typing import Any, Dict, List, Optional
 from app.extensions import db
 from app.models.templates import ItemTemplate
 from app.services.cosmetic_masks import mask_name
-from app.services.weapon_catalog import attachment_slots, parse_weapon_size
+from app.services.helmet_compatibility import visor_stat
+from app.services.magazine import MAGAZINE_FEEDER_ALIASES, MAGAZINE_FEEDER_NAME
+from app.services.weapon_catalog import attachment_slots, parse_weapon_size, repair_shotgun_description
 
 
 NS = {"m": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
@@ -176,6 +178,9 @@ def _equipment_alias(value: Any) -> str:
 def _weapon_aliases(name: Any) -> set[str]:
     normalized = _normalize_text(name)
     aliases = {_equipment_alias(normalized)}
+    # В списке магазинов книга использует родительный падеж названия «Февраль».
+    if _equipment_alias(normalized) == 'февраль':
+        aliases.add(_equipment_alias('Пистолет Февраля'))
     aliases.update(_equipment_alias(part) for part in re.findall(r"\(([^)]+)\)", normalized))
     words = re.findall(r"[A-Za-zА-Яа-яЁё]+", normalized.split("(", 1)[0])
     aliases.update(
@@ -189,7 +194,20 @@ def _weapon_aliases(name: Any) -> set[str]:
         if number:
             acronym += " " + number.group(1)
         aliases.add(_equipment_alias(acronym))
+    # Автор подтвердил: ППП — ПП Петухова; совпадение инициалов Пихты случайно.
+    if _equipment_alias(normalized) not in {_equipment_alias('ПП Петухова'), _equipment_alias('ППП')}:
+        aliases.discard(_equipment_alias('ППП'))
+    # АКС-95 в списке магазинов — подтверждённая автором опечатка АМС-95.
+    if _equipment_alias('АМС-95') in aliases:
+        aliases.add(_equipment_alias('АКС-95'))
+    if _equipment_alias('СВБ-М') in aliases:
+        aliases.discard(_equipment_alias('СВБ'))
     return {alias for alias in aliases if alias}
+
+
+def active_magazine_weapon_names(names):
+    # СВБ-М — устаревшая лишняя модель, исключена автором 20.11.2026.
+    return [name for name in names if _equipment_alias(name) != _equipment_alias('СВБ-М')]
 
 
 def _parse_shared_strings(archive: zipfile.ZipFile) -> List[str]:
@@ -411,7 +429,7 @@ def _parse_ranged_weapons(rows: List[Dict[str, str]]) -> List[Dict[str, Any]]:
             "raw_row": row,
         }
         templates.append(
-            {
+            repair_shotgun_description({
                 "name": name,
                 "category": "weapon",
                 "subcategory": subcategory,
@@ -422,7 +440,7 @@ def _parse_ranged_weapons(rows: List[Dict[str, str]]) -> List[Dict[str, Any]]:
                 "volume": float(attributes["size"]),
                 "attributes": attributes,
                 "compatible_ids": [],
-            }
+            })
         )
     return templates
 
@@ -651,9 +669,9 @@ def _parse_helmets(rows: List[Dict[str, str]]) -> List[Dict[str, Any]]:
                     "protection": _protection(row, ("D", "E", "F", "G", "H")),
                     "armor_type": _normalize_text(row.get("I")),
                     "material": material,
-                    "accuracy_penalty": _normalize_text(row.get(columns['accuracy'])),
+                    "accuracy_penalty": visor_stat(_normalize_text(row.get(columns['accuracy']))),
                     "ergonomics_penalty": _normalize_text(row.get(columns['ergonomics'])),
-                    "charisma_bonus": charisma_bonus,
+                    "charisma_bonus": visor_stat(charisma_bonus),
                     "movement_penalty": _as_int(row.get(columns['movement'])),
                     "soft_headwear":material.casefold()=='текстиль' and not is_gas_mask and not requires_filter,
                     "modification_category":('Ушанка' if name.casefold()=='ушанка' else 'Противогазы' if is_gas_mask else
@@ -822,6 +840,7 @@ def parse_equipment_templates(workbook_path: Path) -> List[Dict[str, Any]]:
         has_numeric_capacity = bool(re.fullmatch(r"-?\d+(?:[.,]\d+)?", _normalize_text(row.get("B"))))
         if not name_a:
             continue
+        feeder = name_a.casefold() in MAGAZINE_FEEDER_ALIASES
 
         # Magazines and loaders are stored on the left side of the sheet.
         if (
@@ -831,7 +850,7 @@ def parse_equipment_templates(workbook_path: Path) -> List[Dict[str, Any]]:
                 or name_a.startswith("Барабанный Магазин")
                 or name_a.startswith("Клипса")
                 or name_a.startswith("Пулеметный короб")
-                or "Подавач" in name_a
+                or feeder
                 or "Лента" in name_a
                 or "Спидлоадер" in name_a
             )
@@ -839,13 +858,13 @@ def parse_equipment_templates(workbook_path: Path) -> List[Dict[str, Any]]:
             caliber = _canonical_caliber(row.get("G"))
             compatible_names = _parse_name_list(row.get("H"))
             reload_time = _parse_od(row.get("C"))
-            compatible_weapon_names = compatible_names
-            is_loader = any(fragment in name_a.lower() for fragment in ("подавач", "лента"))
+            compatible_weapon_names = active_magazine_weapon_names(compatible_names)
+            is_loader = 'лента' in name_a.casefold()
             templates.append(
                 {
-                    "name": _canonical_caliber(name_a),
+                    "name": MAGAZINE_FEEDER_NAME if feeder else _canonical_caliber(name_a),
                     "category": "magazine",
-                    "subcategory": caliber or None,
+                    "subcategory": 'Инструмент зарядки' if feeder else caliber or None,
                     "item_class": row.get("F") or None,
                     "description": row.get("H") or "",
                     "price": _as_int(row.get("D"), 0),
@@ -862,6 +881,7 @@ def parse_equipment_templates(workbook_path: Path) -> List[Dict[str, Any]]:
                         "isLoader": is_loader,
                         "universalLoader": is_loader and not caliber,
                         "loadingDevice": is_loader,
+                        **({"loadingTool": "feeder"} if feeder else {}),
                         "raw_row": row,
                     },
                     "compatible_ids": [],

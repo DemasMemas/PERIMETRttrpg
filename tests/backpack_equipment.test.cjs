@@ -3,14 +3,15 @@ const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('n
 const source=fs.readFileSync(path.join(__dirname,'../app/static/js/characterSheet.js'),'utf8');
 const start=source.indexOf('window.equipBackpackFromInventory ='),end=source.indexOf('\nwindow.unequipBackpack =',start);
 assert.ok(start>0&&end>start);
+const issuedTemplate=source.match(/^async function templateForIssuedItem\([\s\S]*?^\}/m)[0];
 function setup(backpack){
     const data={equipment:{},inventory:{backpack,pockets:[]}};
     const context=vm.createContext({window:{},currentCharacterData:data,
         getItemByPath:keys=>keys.reduce((value,key)=>value[key],data),
         removeItemByPath:keys=>{keys.slice(0,-1).reduce((value,key)=>value[key],data).splice(keys.at(-1),1);return true;},
-        generateItemId:()=> 'equipped-bag',showNotification:()=>{},renderInventoryTab:async()=>{},scheduleAutoSave:()=>{},forceSyncCharacter:()=>{},
+        renderEquipmentTab:async()=>{},generateItemId:()=> 'equipped-bag',showNotification:()=>{},renderInventoryTab:async()=>{},scheduleAutoSave:()=>{},forceSyncCharacter:()=>{},
     });
-    vm.runInContext(source.slice(start,end),context);
+    vm.runInContext(issuedTemplate+'\n'+source.slice(start,end),context);
     return{data,equip:context.window.equipBackpackFromInventory};
 }
 test('надевание купленного рюкзака сохраняет неразмещённые покупки и собственное содержимое',async()=>{
@@ -40,7 +41,7 @@ test('надевание перчаток из стопки сохраняет �
         loadTemplatesForLobby:async()=>[{id:12,name:'Медицинские',attributes:{sterile_duration_seconds:3600}}],
         generateItemId:()=> 'unused-gloves',showNotification(){},renderEquipmentTab:async()=>{},renderInventoryTab:async()=>{},
         scheduleAutoSave(){},forceSyncCharacter(){},removeItemByPath(){throw Error('Нельзя удалять целую стопку');}});
-    vm.runInContext(source.slice(start,end),context);
+    vm.runInContext(issuedTemplate+'\n'+source.slice(start,end),context);
     await context.window.equipGlovesFromInventory(['inventory','pockets',0]);
     assert.equal(data.equipment.gloves.quantity,1);
     assert.equal(data.equipment.gloves.id,'glove-stack');
@@ -102,7 +103,7 @@ test('надевание разгрузки из стопки и снятие с
         showNotification(){},renderEquipmentTab(){},renderInventoryTab(){},scheduleAutoSave(){},forceSyncCharacter(){},
     });
     const equipStart=source.indexOf('window.equipVestFromInventory =');
-    vm.runInContext(source.slice(equipStart,source.indexOf('\nwindow.equipBackpackFromInventory =',equipStart)),context);
+    vm.runInContext(issuedTemplate+'\n'+source.slice(equipStart,source.indexOf('\nwindow.equipBackpackFromInventory =',equipStart)),context);
     await context.window.equipVestFromInventory(['inventory','backpack',0]);
     assert.equal(data.inventory.backpack[0].quantity,1);assert.equal(data.equipment.vest.id,'one-vest');
     assert.equal(data.equipment.vest.quantity,1);assert.equal(data.equipment.vest.attributes.modular,true);

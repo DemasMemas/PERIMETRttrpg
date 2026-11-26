@@ -3,6 +3,8 @@ from datetime import datetime, timedelta
 import re
 
 from app.services.equipment_importer import _normalize_text as text, _as_float as number, _as_int
+from app.services.location_scout import BINOCULARS
+from app.services.magazine import MAGAZINE_FEEDER_ALIASES, MAGAZINE_FEEDER_NAME
 
 
 def excel_fraction(value):
@@ -50,13 +52,21 @@ def misc_templates(rows):
         if name.casefold()=='батарейки':
             category='device'
             attrs.update(slot_type='battery',uses=1,power=100)
-        if 'бинокль' in name.casefold():attrs['scouting_bonus']=25 if 'дальномером' in name.casefold() else 15
+        if name in BINOCULARS:
+            bonus, night_optic = BINOCULARS[name]
+            attrs['scouting_bonus'] = bonus
+            hours = 'круглосуточно' if night_optic else 'с 06:00 до 22:00'
+            description = f'Даёт +{bonus} к осмотру территории. Работает {hours}.'
         litres=re.search(r'объем\s*([\d.,]+)\s*литр',name,re.I)
         if litres:attrs['liquid_capacity_liters']=number(litres[1])
         if name=='КПК':attrs.update(uses_battery=True,battery_duration_seconds=200*3600,battery_drain_percent_per_hour=.5)
         if row.get('D') in (None,'','---','-'):attrs.setdefault('unspecified_fields',[]).append('volume')
-        item=template(name,category,row.get('C'),row.get('B'),row.get('D'),description,
-                      'battery' if attrs.get('slot_type')=='battery' else section,attrs)
+        subcategory = 'battery' if attrs.get('slot_type') == 'battery' else section
+        if name.casefold() in MAGAZINE_FEEDER_ALIASES:
+            name, category, subcategory = MAGAZINE_FEEDER_NAME, 'magazine', 'Инструмент зарядки'
+            description = 'Позволяет заряжать магазин по 10 или 20 патронов.'
+            attrs.update(loadingTool='feeder')
+        item=template(name,category,row.get('C'),row.get('B'),row.get('D'),description,subcategory,attrs)
         result.append(item)
     # КПК и книги находятся в отдельных таблицах, не в основной колонке цен.
     if any(text(r.get('G'))=='КПК' for r in rows):
@@ -244,6 +254,7 @@ def rig_templates(rows):
     result = []
     mode = None
     ready = None
+    ready_by_name = {}
     for row in rows:
         name = text(row.get('A'))
         if name == 'Модульные разгрузки':
@@ -284,9 +295,12 @@ def rig_templates(rows):
             result.append(template(name, 'vest', row['D'], 0, 0, description, 'Модульные разгрузки', attrs))
         elif mode == 'ready':
             if name and name != 'Название' and re.fullmatch(r'\d+', text(row.get('D'))):
-                ready = template(name, 'vest', row['D'], 0, row.get('E'), '', 'Готовые разгрузки',
-                                 {'pouches': [], 'modular': False})
-                result.append(ready)
+                ready = ready_by_name.get(name)
+                if ready is None:
+                    ready = template(name, 'vest', row['D'], 0, row.get('E'), '', 'Готовые разгрузки',
+                                     {'pouches': [], 'modular': False})
+                    ready_by_name[name] = ready
+                    result.append(ready)
             pouch = text(row.get('B'))
             if ready and pouch:
                 kind = next((key for key in POUCH_TYPES if pouch.startswith(key)), None)
@@ -295,7 +309,7 @@ def rig_templates(rows):
                     for _ in range(int(count[1]) if count else 1):
                         ready['attributes']['pouches'].append({'name': kind, 'capacity': number(row['C']),
                             'internalVolume': number(row['C']), 'allowed_categories': POUCH_TYPES[kind], 'contents': []})
-                elif 'подавач' in pouch.casefold():
+                elif any(alias in pouch.casefold() for alias in (*MAGAZINE_FEEDER_ALIASES, 'снаряжателя магазина')):
                     ready['attributes']['loader_attachment'] = True
         elif mode == 'plates' and name.startswith('Бронеплита '):
             material = text(row.get('C')).split('/')

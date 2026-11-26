@@ -46,13 +46,13 @@ def test_grip_switch_is_paid_once_and_changes_strength_requirement(client,grenad
     assert CombatService._weapon_strength_profile(actor,actor.character.data['weapons'][0])['effective_required']==12
 
 
-@pytest.mark.parametrize('occupied',['water','body','disabled'])
+@pytest.mark.parametrize('occupied',['body','disabled'])
 def test_two_hands_requires_free_usable_second_arm_before_payment(client,grenade_game,auth_headers,occupied):
     actor=prepare(grenade_game)
     assert change(client,grenade_game,auth_headers,actor,1).status_code==200
     data=deepcopy(actor.character.data)
     if occupied=='disabled':data['health'].setdefault('zones',{})['leftArm']={'current':0,'max':100}
-    else:data['health']['combatMeta']['heldWaterItem' if occupied=='water' else 'bodyTransport']={'id':'occupied'}
+    else:data['health']['combatMeta']['bodyTransport']={'id':'occupied'}
     actor.character.data=data;flag_modified(actor.character,'data');db.session.commit()
     before=actor.action_points_current
     response=change(client,grenade_game,auth_headers,actor,2)
@@ -236,6 +236,7 @@ def make_pair(client,case,headers,*,melee=False,weight=.5):
             {'id':'knife-b','name':'Второй нож','category':'melee_weapon','weight':weight,'volume':6,
             'attributes':{'damage':100,'weight_class':'Легкое','allowed_attacks':['Колющий'],'accuracy':100}}]
     else:
+        case['target_location'].facing_x, case['target_location'].facing_y = -1, 0
         data['weapons'][0]['attributes'].update(accuracy=100,noise=0)
         data['weapons'][0]['subcategory']='Пистолеты'
         data['weapons'].append({'id':'grip-pistol-b','name':'Второй пистолет','category':'weapon','subcategory':'Пистолеты',
@@ -283,6 +284,38 @@ def test_simultaneous_fire_pays_once_and_fires_both_with_disadvantage(client,gre
     assert {hit['weapon_index'] for hit in result['attack']['results']}=={0,1}
     with pytest.raises(ConflictError):
         CombatService.perform_action(actor.location_id,grenade_game['lobby'].gm_id,actor.id,'attack',**kwargs)
+    assert [weapon['ammo'] for weapon in actor.character.data['weapons']]==[4,4]
+
+
+@pytest.mark.parametrize('missed_index',[0,1])
+def test_pair_retry_preserves_missed_weapon_and_does_not_repeat_success(client,grenade_game,auth_headers,monkeypatch,missed_index):
+    actor=make_pair(client,grenade_game,auth_headers);target=grenade_game['target_location']
+    target.pos_x,target.pos_y=actor.pos_x+1,actor.pos_y
+    target.character.data={**deepcopy(target.character.data),'health':{'current':700,'max':700,'effects':[]}}
+    data=deepcopy(actor.character.data)
+    for weapon in data['weapons']:weapon['attributes']['accuracy']=0
+    state=LocationCombatState.query.filter_by(location_id=actor.location_id).one()
+    CombatService._must_do_usage_profile(data,state)['usage']['used']=0
+    actor.character.data=data;flag_modified(actor.character,'data');db.session.commit()
+    # Низкий/высокий бросок зависит от оружия, а не от количества кубов помехи.
+    original=CombatService._resolve_attack
+    def attack(person,attacker,details,**kwargs):
+        kwargs['forced_roll']=2 if details['weapon_index']==missed_index else 20
+        return original(person,attacker,details,**kwargs)
+    monkeypatch.setattr(CombatService,'_resolve_attack',attack)
+    first=CombatService.perform_action(actor.location_id,grenade_game['lobby'].gm_id,actor.id,'attack',
+        weapon_index=0,fire_mode='unaimed',shot_count=1,action_points=1,
+        target_character_id=target.character_id,attribute_choice='paired_fire')
+    assert first['attack']['hits']==1 and first['attack']['awaiting_retry']
+    retry=actor.character.data['health']['combatMeta']['mustDoRetry']
+    assert [shot['details']['weapon_index'] for shot in retry['retry_shots']]==[missed_index]
+    after_hp=target.character.data['health']['current'];after_ap=actor.action_points_current
+    monkeypatch.setattr(CombatService,'_resolve_attack',original)
+    monkeypatch.setattr('app.services.combat.random.randint',lambda low,high:high)
+    result=CombatService.perform_action(actor.location_id,grenade_game['lobby'].gm_id,actor.id,'must_do_it',
+        attribute_choice={'retry_id':retry['id']})
+    assert len(result['attack']['results'])==1 and result['attack']['results'][0]['hit']
+    assert target.character.data['health']['current']<after_hp and actor.action_points_current==after_ap
     assert [weapon['ammo'] for weapon in actor.character.data['weapons']]==[4,4]
 
 
@@ -434,13 +467,35 @@ def test_pistol_and_knife_can_be_held_without_two_firearms_penalty(client,grenad
     assert CombatService._weapon_strength_profile(actor,actor.character.data['weapons'][0])['effective_required']==14
 
 
-def test_pair_rejects_reload_cycle_and_free_grip_change_without_payment(client,grenade_game,auth_headers):
+def test_shooting_knife_can_stab_without_spending_its_round(grenade_game, monkeypatch):
+    actor = prepare(grenade_game)
+    target = grenade_game['target_location']
+    data = deepcopy(actor.character.data)
+    data['weapons'] = [{
+        'id': 'shooting-knife', 'name': 'Нож стреляющий', 'category': 'melee_weapon',
+        'attributes': {'damage': 50, 'allowed_attacks': []},
+        'fixedAmmo': [{'name': 'СП-4', 'quantity': 1, 'attributes': {'caliber': 'СП-4'}}],
+    }]
+    actor.character.data = data
+    target.pos_x, target.pos_y = actor.pos_x + 1, actor.pos_y
+    db.session.commit()
+    monkeypatch.setattr('app.services.combat.random.randint', lambda low, high: min(high, max(low, 10)))
+
+    result = CombatService.perform_action(
+        actor.location_id, grenade_game['lobby'].gm_id, actor.id, 'attack',
+        weapon_index=0, attack_type='Колющий', target_character_id=target.character_id,
+    )
+
+    assert result['attack']['results']
+    assert actor.character.data['weapons'][0]['fixedAmmo'][0]['quantity'] == 1
+
+
+def test_pair_rejects_reload_cycle_but_can_switch_to_one_weapon(client,grenade_game,auth_headers):
     from app.services.exceptions import ValidationError
     actor=make_pair(client,grenade_game,auth_headers);before=actor.action_points_current
     for key in ('reload_weapon','reload_underbarrel','clear_weapon_jam','load_ammunition'):
         with pytest.raises(ValidationError,match='двух оружиях'):
             CombatService.perform_action(actor.location_id,grenade_game['lobby'].gm_id,actor.id,key,weapon_index=0)
-    assert change(client,grenade_game,auth_headers,actor,2).status_code==400
     assert actor.action_points_current==before
     snapshot=client.get(f'/lobbies/characters/{actor.character_id}',headers=auth_headers(grenade_game['actor_user'])).json['data']
     untouched=client.put(f'/lobbies/characters/{actor.character_id}',headers=auth_headers(grenade_game['actor_user']),json={'data':snapshot})
@@ -449,6 +504,9 @@ def test_pair_rejects_reload_cycle_and_free_grip_change_without_payment(client,g
     snapshot['weapons'][0]['ammo']=20
     assert client.put(f'/lobbies/characters/{actor.character_id}',headers=auth_headers(grenade_game['actor_user']),json={'data':snapshot}).status_code==400
     assert actor.character.data['weapons'][0]['ammo']==5
+    assert change(client,grenade_game,auth_headers,actor,2).status_code==200
+    assert actor.action_points_current==before-1
+    assert 'secondaryWeaponId' not in actor.character.data['health']['combatMeta']
 
 
 @pytest.mark.parametrize('ambidextrous,damage',[(False,156),(True,188)])

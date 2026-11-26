@@ -65,6 +65,24 @@ def test_mechanic_quote_and_repair_use_catalog_price_and_weapon_discount(client,
     assert mechanic['actor_character'].data['inventory']['money']==700
 
 
+@pytest.mark.parametrize('execute', [False, True])
+def test_mechanic_rejects_gas_mask_without_spending_money(client,mechanic,auth_headers,execute):
+    data=deepcopy(mechanic['actor_character'].data)
+    data.setdefault('equipment',{})['gasMask']={'id':'gas-mask-repair','category':'gas_mask',
+        'templateId':mechanic['repair_template'].id,'name':'Противогаз','durability':29,'maxDurability':50,
+        'stage':3,'currentStageDurability':500}
+    mechanic['actor_character'].data=data;db.session.commit()
+    before=deepcopy(mechanic['actor_character'].data)
+    mechanic_before=deepcopy(mechanic['target_character'].data)
+    response=request(client,mechanic,auth_headers,item_path=['equipment','gasMask'],item_id='gas-mask-repair',
+        mode='armor_stage',execute=execute,operation_id='mask-no-repair',
+        actor_revision=mechanic['actor_character'].revision,mechanic_revision=mechanic['target_character'].revision)
+    assert response.status_code==400
+    assert 'Противогазы нельзя чинить' in response.json['error']['message']
+    assert mechanic['actor_character'].data==before
+    assert mechanic['target_character'].data==mechanic_before
+
+
 @pytest.mark.parametrize('change',[
     {'item_id':'another-item'},
     {'mode':'armor_stage'},

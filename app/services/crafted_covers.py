@@ -93,7 +93,9 @@ def plan(actor,data,payload):
     profile=PROFILES[key];position=None
     if operation!='recover':
         if key=='recipe-m18':position=_curtain_position(actor,payload,obj.id if obj else None)
-        else:position=_position(actor.location,actor,(profile['name'],'',None,profile['size']),payload,exclude_id=obj.id if obj else None)
+        else:
+            position = _position(actor.location, actor, profile['size'][:2], payload,
+                                 exclude_id=obj.id if obj else None)
     return {'operation':operation,'key':key,'profile':profile,'item':item,'object':obj,'position':position,
         'action_points':3 if operation=='move' else 5}
 
@@ -120,11 +122,11 @@ def apply(actor,data,prepared,payload):
             saved=item.get('coverState') or {};maximum=max(1,int(saved.get('max_hp',profile['hp'])))
             hp=max(0,min(maximum,int(saved.get('hp',maximum))))
             if hp==0:raise ValidationError('Разрушенное укрытие нельзя установить заново')
-            protection=max(0,min(100,int(saved.get('base_physical_protection',profile['protection']))))
+            protection=max(0,min(100,int(saved.get('base_physical_protection',saved.get('physical_protection',profile['protection'])))))
             properties={'crafted_cover':key,'placed_item':item,'visual_asset':'crafted_cover_'+key.removeprefix('recipe-'),
                 'dimensions':dict(zip(('width','depth','height'),profile['size'])),
                 'cover_max_hp':maximum,'cover_hp':hp,'cover_base_physical_protection':protection,
-                'cover_physical_protection':min(protection,int(saved.get('physical_protection',round(protection*hp/maximum)))),
+                'cover_physical_protection':protection,
                 'cover_class':{0:'conditional',5:'flimsy',40:'strong',60:'very_strong'}[profile['protection']],
                 'blocks_movement':key!='recipe-m18','traversal_category':'passable' if key=='recipe-m18' else 'climbable',
                 'interactions':['move_crafted_cover','recover_crafted_cover'] if profile['recover'] else [],**position}

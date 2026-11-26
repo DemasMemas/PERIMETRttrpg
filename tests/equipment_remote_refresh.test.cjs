@@ -2,6 +2,26 @@ const {test}=require('node:test'),assert=require('node:assert/strict'),fs=requir
 const source=fs.readFileSync(path.join(__dirname,'../app/static/js/characterSheet.js'),'utf8');
 const start=source.indexOf('async function applyRemoteSheetData('),end=source.indexOf('function queueRemoteSheetData(',start);
 const artifactBonusSource=fs.readFileSync(path.join(__dirname,'../app/static/js/artifactSkillBonuses.js'),'utf8').replace(/^export /gm,'');
+const equipmentBonusSource = fs.readFileSync(path.join(__dirname,'../app/static/js/itemModifications.js'),'utf8').replace(/^export /gm,'')
+    + source.slice(source.indexOf('function getIntegratedHelmetProfile('),source.indexOf('function getIntegratedHelmetName('))
+    + source.slice(source.indexOf('function getEquipmentCharismaBonus('),source.indexOf('async function renderSkillsTab('));
+
+test('удалённое надевание и снятие бижутерии обновляет временную Харизму без правки ручного бонуса',async()=>{
+    const bonuses=[];
+    const context=vm.createContext({currentCharacterId:1,currentCharacterData:{_revision:1,equipment:{}},
+        normalizeCharacterEffects(){},diffCharacterData:()=>({scalarPaths:['equipment.ring.charismaBonus'],structuralPaths:[]}),
+        captureSheetViewState:()=>null,patchRemoteScalarFields:()=>new Set(),
+        pathTouches:(p,r)=>p===r||p.startsWith(r+'.'),backgroundIs:()=>false,
+        renderSkillsTab(data){bonuses.push(context.getEquipmentCharismaBonus(data));},
+        renderEquipmentTab(){},recalculateInventoryTotals(){},rerenderContainer(){},
+        applySheetEditPermissions(){},restoreSheetViewState(){}});
+    vm.runInContext(artifactBonusSource+equipmentBonusSource+source.slice(start,end),context);
+    await context.applyRemoteSheetData({_revision:2,equipment:{ring:{charismaBonus:.25}},skills:{social:{charisma:{bonus:0}}}},1);
+    await context.applyRemoteSheetData({_revision:3,equipment:{},skills:{social:{charisma:{bonus:0}}}},1);
+    assert.deepEqual(bonuses,[.25,0]);
+    assert.equal(context.currentCharacterData.skills.social.charisma.bonus,0);
+});
+
 
 test('поля навыков и лимит веса обновляются при изменении соответствующих бонусов',async()=>{
     let skills=0,weight=0;
@@ -11,7 +31,7 @@ test('поля навыков и лимит веса обновляются пр
         pathTouches:(p,r)=>p===r||p.startsWith(r+'.'),backgroundIs:()=>false,
         renderSkillsTab(){skills++;},recalculateInventoryTotals(){weight++;},
         applySheetEditPermissions(){},restoreSheetViewState(){}});
-    vm.runInContext(artifactBonusSource+source.slice(start,end),context);
+    vm.runInContext(artifactBonusSource+equipmentBonusSource+source.slice(start,end),context);
     await context.applyRemoteSheetData({_revision:2,_artifact_profile:{movement_penalty:2}},1);
     assert.deepEqual([skills,weight],[0,0]);
     await context.applyRemoteSheetData({_revision:3,_artifact_profile:{skill_other:5}},1);
@@ -29,7 +49,7 @@ test('изменение протеза и фонаря перерисовыва
             pathTouches:(p,r)=>p===r||p.startsWith(r+'.'),backgroundIs:()=>false,
             refreshHealthPanel(){},renderBasicTab(){},renderSkillsTab(){},renderInventoryTab(){},renderSettingsTab(){},renderNotesTab(){},
             renderEquipmentTab(){equipment++;},applySheetEditPermissions(){},restoreSheetViewState(){}});
-        vm.runInContext(artifactBonusSource+source.slice(start,end),context);
+        vm.runInContext(artifactBonusSource+equipmentBonusSource+source.slice(start,end),context);
         await context.applyRemoteSheetData({_revision:2,health:{prostheses:{}}},1);
         assert.equal(equipment,1,changed);
     }
@@ -45,7 +65,7 @@ test('изменение профиля артефакта обновляет н
         renderSkillsTab(){skills++;},recalculateInventoryTotals(){inventory++;},
         renderInventoryTab(){assert.fail('Содержимое инвентаря не изменилось');},
         applySheetEditPermissions(){},restoreSheetViewState(){}});
-    vm.runInContext(artifactBonusSource+source.slice(start,end),context);
+    vm.runInContext(artifactBonusSource+equipmentBonusSource+source.slice(start,end),context);
     await context.applyRemoteSheetData({_revision:2,_artifact_profile:{skill_physical:3}},1);
     assert.equal(skills,1);
     assert.equal(inventory,1);
@@ -62,7 +82,7 @@ test('перемещение между карманами и рюкзаком �
         renderInventoryTab(){assert.fail('Весь инвентарь не должен обновляться');},
         rerenderContainer(path){paths.push(path.join('.'));},recalculateInventoryTotals(){},
         applySheetEditPermissions(){},restoreSheetViewState(){}});
-    vm.runInContext(artifactBonusSource+source.slice(start,end),context);
+    vm.runInContext(artifactBonusSource+equipmentBonusSource+source.slice(start,end),context);
     await context.applyRemoteSheetData({_revision:2},1);
     assert.deepEqual(paths,['inventory.pockets','inventory.backpack']);
 });
@@ -76,7 +96,7 @@ test('удалённая смена внешности обновляет дей
         refreshHealthPanel(){},renderBasicTab(){},renderSkillsTab(){},renderInventoryTab(){},renderSettingsTab(){},renderNotesTab(){},
         renderEquipmentTab(){assert.fail('Пересборка экипировки не нужна');},
         syncEquipmentAppearancePanel(){preview++;},applySheetEditPermissions(){},restoreSheetViewState(){}});
-    vm.runInContext(artifactBonusSource+source.slice(start,end),context);
+    vm.runInContext(artifactBonusSource+equipmentBonusSource+source.slice(start,end),context);
     await context.applyRemoteSheetData({_revision:2,appearance:{top:'gorka'}},1);
     assert.equal(preview,1);
 });

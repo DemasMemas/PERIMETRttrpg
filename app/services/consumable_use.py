@@ -47,7 +47,8 @@ def validate_consumable_use(actor, envelope):
             raise ConflictError('Расходник изменился. Обновите лист и выберите его заново.')
 
 
-def apply_consumable_use(actor, target, envelope, *, location_id=None, addiction_profile=_UNSET_ADDICTION_PROFILE):
+def apply_consumable_use(actor, target, envelope, *, location_id=None, addiction_profile=_UNSET_ADDICTION_PROFILE,
+                         sound_kind='medicine'):
     if envelope is None:
         return None
     operation_id = envelope['id']
@@ -102,4 +103,22 @@ def apply_consumable_use(actor, target, envelope, *, location_id=None, addiction
         # The drug affects the recipient, not the doctor administering it.
         patient.action_points_current = max(0, patient.action_points_current + delta)
         result['action_points_delta'] = delta
+    if not envelope.get('source'):
+        return result
+    placements = LocationCharacter.query.filter_by(character_id=actor.id)
+    scene = location_id or envelope.get('combat_location_id')
+    if scene is not None and type(scene) is not int:
+        return result
+    if scene is not None:
+        placements = placements.filter_by(location_id=scene)
+    placements = placements.limit(2).all()
+    if len(placements) == 1 and placements[0].stealth:
+        from app.services.character_stealth import ITEM_SOUND, emit_sound
+
+        placed = placements[0]
+        before = placed.stealth
+        radius, bonus = ITEM_SOUND[sound_kind]
+        emit_sound(placed, radius, activity_bonus=bonus)
+        if placed.stealth != before:
+            result['sound_location_id'] = placed.location_id
     return result

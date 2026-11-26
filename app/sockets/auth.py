@@ -48,6 +48,8 @@ def handle_connect():
 def handle_disconnect(reason=None):
     from .map_tools import clear_measurement
     clear_measurement(request.sid)
+    from app.services.pda_usage import clear_pda_window
+    clear_pda_window(request.sid)
     from app.services.character_events import forget_subscription
     forget_subscription(request.sid)
     # Отменяем таймер аутентификации, если он ещё не сработал

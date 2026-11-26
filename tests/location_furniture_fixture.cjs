@@ -19,8 +19,12 @@ async function fixture({source,shellOptions={},options={},noLayout=false}={}){
             buildingId:'b',seed:'furniture',...shellOptions}).objects;
         if(!source)throw Error('Invalid shell');
         if(!noLayout)for(const level of [...new Set(source.filter(o=>o.type==='floor').map(o=>o.properties.level))]){
-            const plan=I.planBuildingInterior(source,{buildingId:'b',level,seed:'furniture'});
-            if(!plan.error)source.push(...plan.objects);
+            const plan=I.planBuildingInterior(source,{buildingId:'b',level,seed:'furniture',adjustGeneratedWindows:true});
+            if(!plan.error){
+                const removed=new Set(plan.conflictingWindows);
+                source=source.filter(o=>!removed.has(o));
+                source.push(...plan.objects);
+            }
         }
         source=source.map((o,i)=>({...o,id:i+1,revision:1}));
     }

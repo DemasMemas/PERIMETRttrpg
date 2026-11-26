@@ -1,6 +1,7 @@
 """Явные модули комплексной проверки игровых механизмов; без импорта приложения."""
 
 PYTHON_MODULES = (
+    'test_lobby_template_versions.py',
     'test_action_journal.py',
     'test_addictions.py',
     'test_ammo_loading.py',
@@ -41,6 +42,7 @@ PYTHON_MODULES = (
     'test_freeze_consumable_addictions.py',
     'test_gas_mask_filters.py',
     'test_general_consumable.py',
+    'test_generators.py',
     'test_grenade_rules.py',
     'test_health_profiles.py',
     'test_improvised_bomb.py',

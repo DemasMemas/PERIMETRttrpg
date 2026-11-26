@@ -43,7 +43,7 @@ module.exports=async({peer,request,recipient,token,api,read})=>{
     assert.equal(saved.inventory.pockets.find(i=>i.id==='upgrade-browser-tools').uses,tools.attributes.uses-20);
     await request(api+'/time',{game_day:1,game_time_minutes:300},token,'PATCH');
     await peer.evaluate("[...document.querySelectorAll('#crafting-modal button')].find(b=>b.textContent==='Обновить').click();true");
-    await peer.until("[...document.querySelectorAll('#crafting-modal button')].some(b=>b.textContent==='Завершить · к100'&&!b.disabled)",'Прошло полчаса установки');
+    await peer.until("[...document.querySelectorAll('#crafting-modal button')].some(b=>b.textContent==='Завершить · к100'&&b.dataset.waiting==='false')",'Прошло полчаса установки');
     await peer.evaluate("[...document.querySelectorAll('#crafting-modal button')].find(b=>b.textContent==='Завершить · к100').click();true");
     await peer.until(`(async()=>{const {Server}=await import('/static/js/api.js');const c=await Server.getCharacter(${recipient.id});return c.data.weapons[0].modifications[0]?.ruleId==='weapon-c23'})()`,'Модификация установлена на реальный экземпляр');
     saved=(await read()).data;assert.equal(saved.weapons[0].modifications[0].modifiers.ergonomics,7.5);

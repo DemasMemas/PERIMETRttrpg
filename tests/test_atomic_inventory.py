@@ -272,6 +272,33 @@ def test_drop_weapon_is_atomic_with_creation_and_wear(client, pair, auth_headers
         assert LocationObject.query.one().properties['contents'][0]['durability'] == 87
 
 
+def test_drop_held_grenade_clears_the_hand_on_the_map(client, pair, auth_headers, monkeypatch):
+    actor = pair['actor_character']
+    item = {'id': 'og12', 'name': 'Граната ОГ-12', 'category': 'grenade', 'quantity': 1}
+    data = deepcopy(actor.data)
+    data.setdefault('inventory', {})['held'] = [item]
+    data.setdefault('health', {}).setdefault('combatMeta', {})['heldItemHands'] = {'og12': 'left'}
+    actor.data = data
+    db.session.commit()
+    updates = []
+    monkeypatch.setattr('app.lobbies.socketio.emit',
+                        lambda event, payload, **kwargs: updates.append((event, payload)))
+
+    response = client.post(f"/lobbies/{pair['lobby'].id}/locations/{pair['location'].id}/drop-item",
+                           headers=auth_headers(pair['actor_user']), json={
+                               'character_id': actor.id, 'character_revision': actor.revision,
+                               'item_path': ['inventory', 'held', 0], 'expected_item': item, 'amount': 1,
+                           })
+    assert response.status_code == 200, response.json
+    assert actor.data['inventory']['held'] == []
+    assert actor.data['health']['combatMeta']['heldItemHands'] == {}
+    assert LocationObject.query.one().properties['contents'] == [item]
+    update, = (payload for event, payload in updates if event == 'combat_state_updated')
+    scene_actor = next(entry for entry in update['characters'] if entry['character_id'] == actor.id)
+    assert scene_actor['held_grenade_visuals'] == {}
+    assert update['pending_explosives'] == []
+
+
 def test_object_optimistic_version_rejects_competing_database_session(pair):
     obj = container(pair)
     with Session(db.engine) as first, Session(db.engine) as second:

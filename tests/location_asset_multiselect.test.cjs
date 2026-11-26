@@ -94,6 +94,8 @@ test('camera-relative Q/E rotation uses the same 15 degree yaw for previews and 
         setLocationBrushObjectRotation(value) { context.brushObjectRotation = value; },
         syncLocationPlacementAngle() {}, updateBuildPreview() {},
     });
+    Object.assign(context, { bearingToObjectRotation, objectRotationToBearing });
+    vm.runInContext(scene.match(/^export function setLocationAssetRotation\([\s\S]*?^\}/m)[0].replace('export ', ''), context);
     vm.runInContext(section('export function rotateLocationPlacement(', 'export function addLocationObject('), context);
     assert.equal(context.rotateLocationPlacement(1), true);
     assert.ok(Math.abs(context.structureRotation + Math.PI / 12) < 1e-8);

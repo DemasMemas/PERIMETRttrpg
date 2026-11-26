@@ -9,5 +9,6 @@ class WorldFactionConfig(db.Model):
     source=db.Column(db.String(20),nullable=False,default='custom')
     groups=db.Column(db.JSON,nullable=False,default=list)
     relations=db.Column(db.JSON,nullable=False,default=list)
+    pda_recovery_codes=db.Column(db.JSON,nullable=False,default=dict,server_default='{}')
     revision=db.Column(db.Integer,nullable=False,default=1)
     __mapper_args__={'version_id_col':revision}

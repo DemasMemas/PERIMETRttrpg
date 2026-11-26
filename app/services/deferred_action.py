@@ -7,6 +7,7 @@ from sqlalchemy import event
 from sqlalchemy.orm.attributes import flag_modified
 
 from app.extensions import db
+from app.services.location_visibility import emit_location_combat_state
 from app.models import DeferredCombatAction, LocationCharacter, LocationObject
 from app.services.exceptions import ConflictError, PermissionDenied, ValidationError, ServiceError
 
@@ -76,6 +77,15 @@ def _bound_items(actor, payload):
     return result
 
 
+def _bindings_match(expected, current):
+    if not isinstance(expected, dict) or 'loading' not in expected or 'loading' not in current:
+        return expected == current
+    from app.services.ammo_loading import loading_selection_matches
+    expected = dict(expected)
+    current = dict(current)
+    return loading_selection_matches(expected.pop('loading'), current.pop('loading')) and expected == current
+
+
 def snapshot_action_arguments(arguments):
     return deepcopy({key: value for key, value in arguments.items()
                      if key not in {'location_id', 'user_id', 'pending_action_id', 'resume_pending_action_id'}})
@@ -112,7 +122,7 @@ def durable_combat_action(operation):
                 authorized_resume = True
                 validate_deferred_conditions(actor, row)
                 bindings = saved_payload.pop('_bindings', {})
-                if bindings != _bound_items(actor, saved_payload):
+                if not _bindings_match(bindings, _bound_items(actor, saved_payload)):
                     raise ValidationError('Оружие или предмет длительного действия изменились')
                 # Claim and apply in the same transaction. The version check rejects a racing resume.
                 meta = actor.character.data.setdefault('health', {}).setdefault('combatMeta', {})
@@ -173,7 +183,7 @@ def cancel_failed_action(actor_id, action_id, user_id):
     db.session.commit()
     emit_character_update({'character_id': actor.character_id,
         'updates': {'data': actor.character.data}, 'source': 'combat'})
-    socketio.emit('combat_state_updated', CombatService.get_state(location_id, user_id),
+    emit_location_combat_state(CombatService.get_state(location_id, user_id),
                  room=f'location_{location_id}')
 
 
@@ -218,6 +228,10 @@ def validate_deferred_conditions(actor, row):
     payload = row.payload or {}
     kind = payload.get('action_key')
     CombatService.ensure_character_can_act(actor, kind)
+    if kind == 'filter_recharge':
+        from app.services.equipment_care import plan_filter_recharge
+        plan_filter_recharge(actor.character.data, payload.get('item_path'), payload.get('attribute_choice'),
+                             actor.character.lobby_id)
     if kind == 'change_equipment_module' and payload.get('module_slot_type') == 'exoskeleton_battery':
         from app.services.equipment_module import battery_replacement_recipient, module_action_details
 
@@ -283,7 +297,7 @@ def validate_deferred_conditions(actor, row):
         from app.services.deferred_consumable import _validate_saved_selection
         _validate_saved_selection(actor, payload.get('selection') or {})
         return
-    if payload.get('_bindings', {}) != _bound_items(actor, payload):
+    if not _bindings_match(payload.get('_bindings', {}), _bound_items(actor, payload)):
         raise ValidationError('Оружие или предмет продолжительного действия изменились')
     target_ids = list(payload.get('target_character_ids') or [])
     if payload.get('target_character_id') is not None:

@@ -3,10 +3,11 @@ from copy import deepcopy
 
 from sqlalchemy.orm.attributes import flag_modified
 from app.extensions import db
-from app.models import LobbyCharacter,LocationCharacter
+from app.models import LobbyCharacter,LocationCharacter,LocationCombatState
 from app.services.character_traits import background_is,trait_count,passive_profile,favored_mutant_bonus
 from app.services.exceptions import ValidationError,NotFoundError,ConflictError,PermissionDenied
 from app.services.effects import apply_effect_to_health
+from app.services.action_journal import journaled
 
 
 def preserve(current,incoming):
@@ -41,6 +42,7 @@ def context_modifiers(data,target_data,path,*,face_visible=False,weapon=None,has
     return {'charisma_level':charisma,'roll':roll,'advantage':advantage,'disadvantage':disadvantage,'rules':rules}
 
 
+@journaled(kind='skill_check')
 def run(character_id,user_id,payload):
     from app.services.character import CharacterService
     from app.services.combat import CombatService
@@ -70,7 +72,7 @@ def run(character_id,user_id,payload):
                 if other and not other.gm_hidden and CombatService._can_see_location_character(source,other):visible=True;break
             if not visible:raise
     path=payload.get('skill_path');difficulty=payload.get('difficulty')
-    quick = difficulty is None and isinstance(path,str) and path in {'skills.physical.shooting','skills.physical.awareness.visual','skills.physical.awareness.hearing'}
+    quick = difficulty is None and isinstance(path,str) and path in CombatService.NARRATIVE_SKILLS and not path.startswith('skills.social.')
     if not isinstance(path,str) or path not in CombatService.NARRATIVE_SKILLS or not quick and (type(difficulty) is not int or not 1<=difficulty<=40):
         raise ValidationError('Выберите навык и СЛ от 1 до 40')
     if quick and (target is not None or retry or payload.get('vegetation') or payload.get('related_favored')):
@@ -135,8 +137,10 @@ def run(character_id,user_id,payload):
         if active and path in {'skills.physical.awareness.visual','skills.physical.shooting'}:
             from app.services.portable_lights import illumination
             from app.services.weapon_modules import uses_nvg
-            light=illumination(active)
-            blinded_by_light=light['base_dark'] and light['direct_beam'] and uses_nvg(data,jammed_by=jammed_by)
+            nvg = uses_nvg(data, jammed_by=jammed_by)
+            state = LocationCombatState.query.filter_by(location_id=active.location_id).first() if nvg else None
+            light=illumination(active, nvg=nvg, combat_state=state)
+            blinded_by_light=bool(light['nvg_blindness'])
             if light['lit'] and darkness:
                 from app.services.equipment_passives import darkness_modifier
                 stat='awareness_penalty' if path=='skills.physical.awareness.visual' else 'accuracy_penalty'
@@ -150,8 +154,11 @@ def run(character_id,user_id,payload):
                    'failure_reason':'ПНВ ослеплён направленным на вас светом'}
         else:
             check=CombatService._narrative_skill_check(data,path,advantage=modifiers['advantage'],forced_disadvantage=modifiers['disadvantage'],
-                charisma_level_delta=modifiers['charisma_level'],roll_bonus=roll_bonus,darkness=darkness,weather=weather,jammed_by=jammed_by)
+                charisma_level_delta=modifiers['charisma_level'],roll_bonus=roll_bonus,darkness=darkness,weather=weather,
+                jammed_by=jammed_by,actor=active)
         check['illumination_modifier']=light_modifier
+        if check.get('posture_modifier'):
+            modifiers['rules'].append(f"Поза: {check['posture_modifier']:+d} к Скрытности")
         if check.get('weather_modifier'):modifiers['rules'].append(f"Погода на улице: {check['weather_modifier']:+d}")
         if check.get('weather_disadvantage'):modifiers['rules'].append('Ливень: Помеха')
         check.update(difficulty=difficulty,success=None if quick else not check.get('automatic_failure') and check['total']>=difficulty,rules=modifiers['rules'])

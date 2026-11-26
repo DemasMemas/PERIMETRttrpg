@@ -8,19 +8,26 @@ const createSceneContext = values => vm.createContext(sceneContext(values));
 
 const read = name => fs.readFileSync(path.join(__dirname, '../app/static/js', name), 'utf8');
 
-test('осмотр аномалии не выдаёт параметры или класс укрытия',()=>{
+for (const [description,object,message] of [
+    ['осмотр аномалии не выдаёт параметры укрытия',
+        {name:'Баня',type:'anomaly',properties:{cover_hp:999,cover_physical_protection:100}},'Баня · Аномалия'],
+    ['осмотр повреждённой стены показывает её исходную защиту',
+        {name:'Стена',type:'wall',properties:{cover_hp:70,cover_max_hp:90,cover_base_physical_protection:80,cover_physical_protection:62}},
+        'Стена: ОЗ 70/90, защита 80%'],
+]) test(description,()=>{
     const source=read('locationScene.js'),buttons=[],messages=[];
     const menu={style:{},appendChild:button=>buttons.push(button),getBoundingClientRect:()=>({width:200,height:60})};
     const context=createSceneContext({combatState:{status:'idle'},pendingStructureAction:null,
         contextMenu:menu,createContextMenu(){},window:{isGM:true,innerWidth:1000,innerHeight:800},
         COVER_CLASS_DEFAULTS:{medium:{maxHp:1000,protection:50,label:'Среднее'}},getObjectActions:()=>[],
-        isLocationGenerator:()=>false,isStructureCoverObject:object=>object.type!=='anomaly',document:{createElement:()=>({style:{}})},showNotification:message=>messages.push(message)});
+        isLocationGenerator:()=>false,locationStationKind:()=>null,locationStationLabel:item=>item.name,
+        isStructureCoverObject:item=>item.type!=='anomaly',document:{createElement:()=>({style:{}})},showNotification:value=>messages.push(value)});
     const start=source.indexOf('function showObjectContextMenu('),end=source.indexOf('function disposeLocationObject(',start);
     vm.runInContext(source.slice(start,end),context);
-    context.showObjectContextMenu(300,300,{name:'Баня',type:'anomaly',properties:{cover_hp:999,cover_physical_protection:100}});
+    context.showObjectContextMenu(300,300,object);
     assert.deepEqual(buttons.map(button=>button.textContent),['Осмотреть']);
     buttons[0].onclick({stopPropagation(){}});
-    assert.equal(messages[0],'Баня · Аномалия');
+    assert.equal(messages[0],message);
 });
 
 test('camera drag suppresses one menu, but a stationary right click still opens it', async () => {

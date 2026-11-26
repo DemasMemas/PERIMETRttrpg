@@ -90,6 +90,20 @@ def _setup_pair(client, create_user, auth_headers):
     }
 
 
+def test_interaction_measures_prone_reach_toward_the_head():
+    from types import SimpleNamespace
+
+    actor = SimpleNamespace(id=1, pos_x=1, pos_y=1, floor_level=0, posture='prone', facing_x=1, facing_y=0)
+    target = SimpleNamespace(id=2, pos_x=4, pos_y=1, floor_level=0, posture='prone', facing_x=-1, facing_y=0)
+    assert CombatService._can_reach_interaction(actor, target)
+    assert not CombatService._is_adjacent(actor, target)
+    target.facing_x = 1
+    assert not CombatService._can_reach_interaction(actor, target)
+    target.facing_x = -1
+    target.floor_level = 1
+    assert not CombatService._can_reach_interaction(actor, target)
+
+
 def test_trade_moves_both_offers_atomically_and_costs_two_ap(
     client,
     create_user,

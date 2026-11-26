@@ -1448,7 +1448,7 @@
       "category": "weapon",
       "subcategory": "Дробовики",
       "item_class": "1",
-      "description": "Встроенный магазин. Одиночная стрельба. Пулеметы.",
+      "description": "Встроенный магазин. Одиночная стрельба.",
       "price": 4500,
       "weight": 4.0,
       "volume": 10.0,
@@ -1482,7 +1482,7 @@
         "size": 10.0,
         "size_raw": "10",
         "weapon_class": "1",
-        "special_rules": "Пулеметы",
+        "special_rules": "",
         "fixedMagazine": true,
         "slots": [
           {
@@ -1503,7 +1503,7 @@
         ],
         "manual_cycle": "pump",
         "source_order": 23,
-        "source_description": "Пулеметы"
+        "source_description": ""
       },
       "compatible_ids": []
     },
@@ -9731,7 +9731,7 @@
       "category": "magazine",
       "subcategory": "7,62x54",
       "item_class": "0",
-      "description": "Совместимость: СВБ, СВБ-М, СКТА.",
+      "description": "Совместимость: СВБ, СКТА.",
       "price": 400,
       "weight": 0.0,
       "volume": 1.0,
@@ -9743,7 +9743,6 @@
         "ergonomics": 0,
         "compatible_weapon_names": [
           "СВБ",
-          "СВБ-М",
           "СКТА"
         ],
         "compatible_weapons": [],
@@ -9792,7 +9791,7 @@
       "category": "magazine",
       "subcategory": "7,62x54",
       "item_class": "-5",
-      "description": "Совместимость: СВБ, СВБ-М, СКТА.",
+      "description": "Совместимость: СВБ, СКТА.",
       "price": 600,
       "weight": 0.0,
       "volume": 2.0,
@@ -9804,7 +9803,6 @@
         "ergonomics": -5,
         "compatible_weapon_names": [
           "СВБ",
-          "СВБ-М",
           "СКТА"
         ],
         "compatible_weapons": [],
@@ -10614,14 +10612,14 @@
       "price": 1000,
       "weight": 0.25,
       "volume": 2.0,
-      "description": "Позволяет осматривать территорию издалека.",
+      "description": "Даёт +10 к осмотру территории. Работает с 06:00 до 22:00.",
       "attributes": {
         "import_source": "equipment_workbook",
         "source_section": "Выживание и Лагерь",
         "source_size": "2",
-        "scouting_bonus": 15,
+        "scouting_bonus": 10,
         "source_order": 264,
-        "source_description": "Позволяет осматривать территорию издалека"
+        "source_description": "Даёт +10 к осмотру территории. Работает с 06:00 до 22:00."
       },
       "compatible_ids": []
     },
@@ -10633,14 +10631,14 @@
       "price": 2500,
       "weight": 0.25,
       "volume": 2.0,
-      "description": "Позволяет осматривать территорию издалека в любое время суток.",
+      "description": "Даёт +10 к осмотру территории. Работает круглосуточно.",
       "attributes": {
         "import_source": "equipment_workbook",
         "source_section": "Выживание и Лагерь",
         "source_size": "2",
-        "scouting_bonus": 15,
+        "scouting_bonus": 10,
         "source_order": 265,
-        "source_description": "Позволяет осматривать территорию издалека в любое время суток"
+        "source_description": "Даёт +10 к осмотру территории. Работает круглосуточно."
       },
       "compatible_ids": []
     },
@@ -10652,14 +10650,14 @@
       "price": 6000,
       "weight": 0.5,
       "volume": 2.0,
-      "description": "Позволяет осматривать территорию издалека в любое время суток. Бонус не +15, а +25.",
+      "description": "Даёт +15 к осмотру территории. Работает круглосуточно.",
       "attributes": {
         "import_source": "equipment_workbook",
         "source_section": "Выживание и Лагерь",
         "source_size": "2",
-        "scouting_bonus": 25,
+        "scouting_bonus": 15,
         "source_order": 266,
-        "source_description": "Позволяет осматривать территорию издалека в любое время суток. Бонус не +15, а +25"
+        "source_description": "Даёт +15 к осмотру территории. Работает круглосуточно."
       },
       "compatible_ids": []
     },
@@ -11421,20 +11419,21 @@
       "compatible_ids": []
     },
     {
-      "name": "Подавач",
-      "category": "misc",
-      "subcategory": "Ускоренная перезарядка",
+      "name": "Снаряжатель магазина",
+      "category": "magazine",
+      "subcategory": "Инструмент зарядки",
       "item_class": null,
       "price": 750,
       "weight": 0.5,
       "volume": 2.0,
-      "description": "Помогает ускорить перезарядку магазина.",
+      "description": "Позволяет заряжать магазин по 10 или 20 патронов.",
       "attributes": {
         "import_source": "equipment_workbook",
         "source_section": "Ускоренная перезарядка",
+        "loadingTool": "feeder",
         "source_size": "2",
         "source_order": 308,
-        "source_description": "Помогает ускорить перезарядку магазина"
+        "source_description": "Позволяет заряжать магазин по 10 или 20 патронов."
       },
       "compatible_ids": []
     },
@@ -11565,6 +11564,42 @@
         "battery_drain_percent_per_hour": 0.5,
         "source_order": 315,
         "source_description": "КПК для связи и хранения электронных книг. Включённый КПК расходует 0,5% заряда батарейки за игровой час."
+      },
+      "compatible_ids": []
+    },
+    {
+      "name": "Правительственный КПК",
+      "category": "misc",
+      "subcategory": "Электроника",
+      "item_class": null,
+      "price": 5000,
+      "weight": 0.25,
+      "volume": 0.5,
+      "description": "Защищённый КПК с шифратором II порядка, усиленным корпусом, экранированием, аккумулятором повышенной ёмкости, осциллографом и динамо-машиной.",
+      "attributes": {
+        "device_kind": "pda",
+        "pda_variant": "government",
+        "uses_battery": true,
+        "battery_duration_seconds": 720000,
+        "battery_drain_percent_per_hour": 0.5
+      },
+      "compatible_ids": []
+    },
+    {
+      "name": "Заказной КПК",
+      "category": "misc",
+      "subcategory": "Электроника",
+      "item_class": null,
+      "price": null,
+      "weight": 0.25,
+      "volume": 0.5,
+      "description": "КПК с модификациями на выбор при выдаче.",
+      "attributes": {
+        "device_kind": "pda",
+        "pda_variant": "custom",
+        "uses_battery": true,
+        "battery_duration_seconds": 720000,
+        "battery_drain_percent_per_hour": 0.5
       },
       "compatible_ids": []
     },
@@ -14792,7 +14827,7 @@
       "price": 1000,
       "weight": 0.0,
       "volume": 10.0,
-      "description": "В комплекте подсумки: медицинский ×1 (вместимость 1).",
+      "description": "В комплекте подсумки: медицинский ×1 (вместимость 1), магазинный ×4 (вместимость 2).",
       "attributes": {
         "import_source": "equipment_workbook",
         "pouches": [
@@ -14802,6 +14837,42 @@
             "internalVolume": 1.0,
             "allowed_categories": [
               "med"
+            ],
+            "contents": []
+          },
+          {
+            "name": "Магазинный",
+            "capacity": 2.0,
+            "internalVolume": 2.0,
+            "allowed_categories": [
+              "magazine"
+            ],
+            "contents": []
+          },
+          {
+            "name": "Магазинный",
+            "capacity": 2.0,
+            "internalVolume": 2.0,
+            "allowed_categories": [
+              "magazine"
+            ],
+            "contents": []
+          },
+          {
+            "name": "Магазинный",
+            "capacity": 2.0,
+            "internalVolume": 2.0,
+            "allowed_categories": [
+              "magazine"
+            ],
+            "contents": []
+          },
+          {
+            "name": "Магазинный",
+            "capacity": 2.0,
+            "internalVolume": 2.0,
+            "allowed_categories": [
+              "magazine"
             ],
             "contents": []
           }
@@ -14820,7 +14891,7 @@
       "price": 1200,
       "weight": 0.0,
       "volume": 10.0,
-      "description": "В комплекте подсумки: медицинский ×1 (вместимость 2).",
+      "description": "В комплекте подсумки: медицинский ×1 (вместимость 2), гранатный ×2 (вместимость 1), магазинный ×2 (вместимость 2).",
       "attributes": {
         "import_source": "equipment_workbook",
         "pouches": [
@@ -14830,6 +14901,42 @@
             "internalVolume": 2.0,
             "allowed_categories": [
               "med"
+            ],
+            "contents": []
+          },
+          {
+            "name": "Гранатный",
+            "capacity": 1.0,
+            "internalVolume": 1.0,
+            "allowed_categories": [
+              "grenade"
+            ],
+            "contents": []
+          },
+          {
+            "name": "Гранатный",
+            "capacity": 1.0,
+            "internalVolume": 1.0,
+            "allowed_categories": [
+              "grenade"
+            ],
+            "contents": []
+          },
+          {
+            "name": "Магазинный",
+            "capacity": 2.0,
+            "internalVolume": 2.0,
+            "allowed_categories": [
+              "magazine"
+            ],
+            "contents": []
+          },
+          {
+            "name": "Магазинный",
+            "capacity": 2.0,
+            "internalVolume": 2.0,
+            "allowed_categories": [
+              "magazine"
             ],
             "contents": []
           }
@@ -14848,7 +14955,7 @@
       "price": 2000,
       "weight": 0.0,
       "volume": 15.0,
-      "description": "В комплекте подсумки: патронный ×1 (вместимость 3).",
+      "description": "В комплекте подсумки: патронный ×1 (вместимость 3), гранатный ×1 (вместимость 1), медицинский ×1 (вместимость 2), магазинный ×3 (вместимость 2).",
       "attributes": {
         "import_source": "equipment_workbook",
         "pouches": [
@@ -14858,6 +14965,51 @@
             "internalVolume": 3.0,
             "allowed_categories": [
               "ammo"
+            ],
+            "contents": []
+          },
+          {
+            "name": "Гранатный",
+            "capacity": 1.0,
+            "internalVolume": 1.0,
+            "allowed_categories": [
+              "grenade"
+            ],
+            "contents": []
+          },
+          {
+            "name": "Медицинский",
+            "capacity": 2.0,
+            "internalVolume": 2.0,
+            "allowed_categories": [
+              "med"
+            ],
+            "contents": []
+          },
+          {
+            "name": "Магазинный",
+            "capacity": 2.0,
+            "internalVolume": 2.0,
+            "allowed_categories": [
+              "magazine"
+            ],
+            "contents": []
+          },
+          {
+            "name": "Магазинный",
+            "capacity": 2.0,
+            "internalVolume": 2.0,
+            "allowed_categories": [
+              "magazine"
+            ],
+            "contents": []
+          },
+          {
+            "name": "Магазинный",
+            "capacity": 2.0,
+            "internalVolume": 2.0,
+            "allowed_categories": [
+              "magazine"
             ],
             "contents": []
           }
@@ -14876,7 +15028,7 @@
       "price": 2200,
       "weight": 0.0,
       "volume": 20.0,
-      "description": "В комплекте подсумки: медицинский ×2 (вместимость 2).",
+      "description": "В комплекте подсумки: медицинский ×2 (вместимость 2), магазинный ×2 (вместимость 3), магазинный ×1 (вместимость 4), гранатный ×2 (вместимость 2). Разгрузка с креплением для снаряжателя магазина.",
       "attributes": {
         "import_source": "equipment_workbook",
         "pouches": [
@@ -14897,11 +15049,57 @@
               "med"
             ],
             "contents": []
+          },
+          {
+            "name": "Магазинный",
+            "capacity": 3.0,
+            "internalVolume": 3.0,
+            "allowed_categories": [
+              "magazine"
+            ],
+            "contents": []
+          },
+          {
+            "name": "Магазинный",
+            "capacity": 3.0,
+            "internalVolume": 3.0,
+            "allowed_categories": [
+              "magazine"
+            ],
+            "contents": []
+          },
+          {
+            "name": "Магазинный",
+            "capacity": 4.0,
+            "internalVolume": 4.0,
+            "allowed_categories": [
+              "magazine"
+            ],
+            "contents": []
+          },
+          {
+            "name": "Гранатный",
+            "capacity": 2.0,
+            "internalVolume": 2.0,
+            "allowed_categories": [
+              "grenade"
+            ],
+            "contents": []
+          },
+          {
+            "name": "Гранатный",
+            "capacity": 2.0,
+            "internalVolume": 2.0,
+            "allowed_categories": [
+              "grenade"
+            ],
+            "contents": []
           }
         ],
         "modular": false,
         "source_order": 475,
-        "source_description": ""
+        "source_description": "",
+        "loader_attachment": true
       },
       "compatible_ids": []
     },
@@ -14913,7 +15111,7 @@
       "price": 2750,
       "weight": 0.0,
       "volume": 25.0,
-      "description": "В комплекте подсумки: гранатный ×2 (вместимость 1).",
+      "description": "В комплекте подсумки: гранатный ×2 (вместимость 1), медицинский ×2 (вместимость 2), магазинный ×4 (вместимость 2), магазинный ×2 (вместимость 3).",
       "attributes": {
         "import_source": "equipment_workbook",
         "pouches": [
@@ -14932,6 +15130,78 @@
             "internalVolume": 1.0,
             "allowed_categories": [
               "grenade"
+            ],
+            "contents": []
+          },
+          {
+            "name": "Медицинский",
+            "capacity": 2.0,
+            "internalVolume": 2.0,
+            "allowed_categories": [
+              "med"
+            ],
+            "contents": []
+          },
+          {
+            "name": "Медицинский",
+            "capacity": 2.0,
+            "internalVolume": 2.0,
+            "allowed_categories": [
+              "med"
+            ],
+            "contents": []
+          },
+          {
+            "name": "Магазинный",
+            "capacity": 2.0,
+            "internalVolume": 2.0,
+            "allowed_categories": [
+              "magazine"
+            ],
+            "contents": []
+          },
+          {
+            "name": "Магазинный",
+            "capacity": 2.0,
+            "internalVolume": 2.0,
+            "allowed_categories": [
+              "magazine"
+            ],
+            "contents": []
+          },
+          {
+            "name": "Магазинный",
+            "capacity": 2.0,
+            "internalVolume": 2.0,
+            "allowed_categories": [
+              "magazine"
+            ],
+            "contents": []
+          },
+          {
+            "name": "Магазинный",
+            "capacity": 2.0,
+            "internalVolume": 2.0,
+            "allowed_categories": [
+              "magazine"
+            ],
+            "contents": []
+          },
+          {
+            "name": "Магазинный",
+            "capacity": 3.0,
+            "internalVolume": 3.0,
+            "allowed_categories": [
+              "magazine"
+            ],
+            "contents": []
+          },
+          {
+            "name": "Магазинный",
+            "capacity": 3.0,
+            "internalVolume": 3.0,
+            "allowed_categories": [
+              "magazine"
             ],
             "contents": []
           }
@@ -14950,7 +15220,7 @@
       "price": 2750,
       "weight": 0.0,
       "volume": 15.0,
-      "description": "В комплекте подсумки: магазинный ×1 (вместимость 4).",
+      "description": "В комплекте подсумки: магазинный ×1 (вместимость 4), медицинский ×2 (вместимость 2), магазинный ×2 (вместимость 2), патронный ×1 (вместимость 4).",
       "attributes": {
         "import_source": "equipment_workbook",
         "pouches": [
@@ -14960,6 +15230,51 @@
             "internalVolume": 4.0,
             "allowed_categories": [
               "magazine"
+            ],
+            "contents": []
+          },
+          {
+            "name": "Медицинский",
+            "capacity": 2.0,
+            "internalVolume": 2.0,
+            "allowed_categories": [
+              "med"
+            ],
+            "contents": []
+          },
+          {
+            "name": "Медицинский",
+            "capacity": 2.0,
+            "internalVolume": 2.0,
+            "allowed_categories": [
+              "med"
+            ],
+            "contents": []
+          },
+          {
+            "name": "Магазинный",
+            "capacity": 2.0,
+            "internalVolume": 2.0,
+            "allowed_categories": [
+              "magazine"
+            ],
+            "contents": []
+          },
+          {
+            "name": "Магазинный",
+            "capacity": 2.0,
+            "internalVolume": 2.0,
+            "allowed_categories": [
+              "magazine"
+            ],
+            "contents": []
+          },
+          {
+            "name": "Патронный",
+            "capacity": 4.0,
+            "internalVolume": 4.0,
+            "allowed_categories": [
+              "ammo"
             ],
             "contents": []
           }
@@ -14978,7 +15293,7 @@
       "price": 3000,
       "weight": 0.0,
       "volume": 15.0,
-      "description": "В комплекте подсумки: гранатный ×3 (вместимость 2).",
+      "description": "В комплекте подсумки: гранатный ×3 (вместимость 2), медицинский ×3 (вместимость 2), магазинный ×1 (вместимость 6).",
       "attributes": {
         "import_source": "equipment_workbook",
         "pouches": [
@@ -15006,6 +15321,42 @@
             "internalVolume": 2.0,
             "allowed_categories": [
               "grenade"
+            ],
+            "contents": []
+          },
+          {
+            "name": "Медицинский",
+            "capacity": 2.0,
+            "internalVolume": 2.0,
+            "allowed_categories": [
+              "med"
+            ],
+            "contents": []
+          },
+          {
+            "name": "Медицинский",
+            "capacity": 2.0,
+            "internalVolume": 2.0,
+            "allowed_categories": [
+              "med"
+            ],
+            "contents": []
+          },
+          {
+            "name": "Медицинский",
+            "capacity": 2.0,
+            "internalVolume": 2.0,
+            "allowed_categories": [
+              "med"
+            ],
+            "contents": []
+          },
+          {
+            "name": "Магазинный",
+            "capacity": 6.0,
+            "internalVolume": 6.0,
+            "allowed_categories": [
+              "magazine"
             ],
             "contents": []
           }
@@ -15024,10 +15375,101 @@
       "price": 3000,
       "weight": 0.0,
       "volume": 25.0,
-      "description": "Разгрузка с креплением для подавача.",
+      "description": "В комплекте подсумки: гранатный ×4 (вместимость 2), магазинный ×4 (вместимость 2), медицинский ×2 (вместимость 3). Разгрузка с креплением для снаряжателя магазина.",
       "attributes": {
         "import_source": "equipment_workbook",
-        "pouches": [],
+        "pouches": [
+          {
+            "name": "Гранатный",
+            "capacity": 2.0,
+            "internalVolume": 2.0,
+            "allowed_categories": [
+              "grenade"
+            ],
+            "contents": []
+          },
+          {
+            "name": "Гранатный",
+            "capacity": 2.0,
+            "internalVolume": 2.0,
+            "allowed_categories": [
+              "grenade"
+            ],
+            "contents": []
+          },
+          {
+            "name": "Гранатный",
+            "capacity": 2.0,
+            "internalVolume": 2.0,
+            "allowed_categories": [
+              "grenade"
+            ],
+            "contents": []
+          },
+          {
+            "name": "Гранатный",
+            "capacity": 2.0,
+            "internalVolume": 2.0,
+            "allowed_categories": [
+              "grenade"
+            ],
+            "contents": []
+          },
+          {
+            "name": "Магазинный",
+            "capacity": 2.0,
+            "internalVolume": 2.0,
+            "allowed_categories": [
+              "magazine"
+            ],
+            "contents": []
+          },
+          {
+            "name": "Магазинный",
+            "capacity": 2.0,
+            "internalVolume": 2.0,
+            "allowed_categories": [
+              "magazine"
+            ],
+            "contents": []
+          },
+          {
+            "name": "Магазинный",
+            "capacity": 2.0,
+            "internalVolume": 2.0,
+            "allowed_categories": [
+              "magazine"
+            ],
+            "contents": []
+          },
+          {
+            "name": "Магазинный",
+            "capacity": 2.0,
+            "internalVolume": 2.0,
+            "allowed_categories": [
+              "magazine"
+            ],
+            "contents": []
+          },
+          {
+            "name": "Медицинский",
+            "capacity": 3.0,
+            "internalVolume": 3.0,
+            "allowed_categories": [
+              "med"
+            ],
+            "contents": []
+          },
+          {
+            "name": "Медицинский",
+            "capacity": 3.0,
+            "internalVolume": 3.0,
+            "allowed_categories": [
+              "med"
+            ],
+            "contents": []
+          }
+        ],
         "modular": false,
         "loader_attachment": true,
         "source_order": 479,
@@ -15043,7 +15485,7 @@
       "price": 3500,
       "weight": 0.0,
       "volume": 20.0,
-      "description": "В комплекте подсумки: медицинский ×4 (вместимость 2).",
+      "description": "В комплекте подсумки: медицинский ×4 (вместимость 2), вещевой ×1 (вместимость 4), магазинный ×3 (вместимость 2), гранатный ×1 (вместимость 1).",
       "attributes": {
         "import_source": "equipment_workbook",
         "pouches": [
@@ -15080,6 +15522,49 @@
             "internalVolume": 2.0,
             "allowed_categories": [
               "med"
+            ],
+            "contents": []
+          },
+          {
+            "name": "Вещевой",
+            "capacity": 4.0,
+            "internalVolume": 4.0,
+            "allowed_categories": [],
+            "contents": []
+          },
+          {
+            "name": "Магазинный",
+            "capacity": 2.0,
+            "internalVolume": 2.0,
+            "allowed_categories": [
+              "magazine"
+            ],
+            "contents": []
+          },
+          {
+            "name": "Магазинный",
+            "capacity": 2.0,
+            "internalVolume": 2.0,
+            "allowed_categories": [
+              "magazine"
+            ],
+            "contents": []
+          },
+          {
+            "name": "Магазинный",
+            "capacity": 2.0,
+            "internalVolume": 2.0,
+            "allowed_categories": [
+              "magazine"
+            ],
+            "contents": []
+          },
+          {
+            "name": "Гранатный",
+            "capacity": 1.0,
+            "internalVolume": 1.0,
+            "allowed_categories": [
+              "grenade"
             ],
             "contents": []
           }
@@ -15098,7 +15583,7 @@
       "price": 3500,
       "weight": 0.0,
       "volume": 20.0,
-      "description": "В комплекте подсумки: гранатный ×2 (вместимость 1).",
+      "description": "В комплекте подсумки: гранатный ×2 (вместимость 1), медицинский ×1 (вместимость 2), магазинный ×2 (вместимость 2), магазинный ×1 (вместимость 3), магазинный ×3 (вместимость 5). Разгрузка с креплением для снаряжателя магазина.",
       "attributes": {
         "import_source": "equipment_workbook",
         "pouches": [
@@ -15119,11 +15604,75 @@
               "grenade"
             ],
             "contents": []
+          },
+          {
+            "name": "Медицинский",
+            "capacity": 2.0,
+            "internalVolume": 2.0,
+            "allowed_categories": [
+              "med"
+            ],
+            "contents": []
+          },
+          {
+            "name": "Магазинный",
+            "capacity": 2.0,
+            "internalVolume": 2.0,
+            "allowed_categories": [
+              "magazine"
+            ],
+            "contents": []
+          },
+          {
+            "name": "Магазинный",
+            "capacity": 2.0,
+            "internalVolume": 2.0,
+            "allowed_categories": [
+              "magazine"
+            ],
+            "contents": []
+          },
+          {
+            "name": "Магазинный",
+            "capacity": 3.0,
+            "internalVolume": 3.0,
+            "allowed_categories": [
+              "magazine"
+            ],
+            "contents": []
+          },
+          {
+            "name": "Магазинный",
+            "capacity": 5.0,
+            "internalVolume": 5.0,
+            "allowed_categories": [
+              "magazine"
+            ],
+            "contents": []
+          },
+          {
+            "name": "Магазинный",
+            "capacity": 5.0,
+            "internalVolume": 5.0,
+            "allowed_categories": [
+              "magazine"
+            ],
+            "contents": []
+          },
+          {
+            "name": "Магазинный",
+            "capacity": 5.0,
+            "internalVolume": 5.0,
+            "allowed_categories": [
+              "magazine"
+            ],
+            "contents": []
           }
         ],
         "modular": false,
         "source_order": 481,
-        "source_description": ""
+        "source_description": "",
+        "loader_attachment": true
       },
       "compatible_ids": []
     },
@@ -15135,7 +15684,7 @@
       "price": 5000,
       "weight": 0.0,
       "volume": 20.0,
-      "description": "В комплекте подсумки: вещевой ×2 (вместимость 5).",
+      "description": "В комплекте подсумки: вещевой ×2 (вместимость 5), магазинный ×4 (вместимость 3), гранатный ×2 (вместимость 2), медицинский ×2 (вместимость 3).",
       "attributes": {
         "import_source": "equipment_workbook",
         "pouches": [
@@ -15151,6 +15700,78 @@
             "capacity": 5.0,
             "internalVolume": 5.0,
             "allowed_categories": [],
+            "contents": []
+          },
+          {
+            "name": "Магазинный",
+            "capacity": 3.0,
+            "internalVolume": 3.0,
+            "allowed_categories": [
+              "magazine"
+            ],
+            "contents": []
+          },
+          {
+            "name": "Магазинный",
+            "capacity": 3.0,
+            "internalVolume": 3.0,
+            "allowed_categories": [
+              "magazine"
+            ],
+            "contents": []
+          },
+          {
+            "name": "Магазинный",
+            "capacity": 3.0,
+            "internalVolume": 3.0,
+            "allowed_categories": [
+              "magazine"
+            ],
+            "contents": []
+          },
+          {
+            "name": "Магазинный",
+            "capacity": 3.0,
+            "internalVolume": 3.0,
+            "allowed_categories": [
+              "magazine"
+            ],
+            "contents": []
+          },
+          {
+            "name": "Гранатный",
+            "capacity": 2.0,
+            "internalVolume": 2.0,
+            "allowed_categories": [
+              "grenade"
+            ],
+            "contents": []
+          },
+          {
+            "name": "Гранатный",
+            "capacity": 2.0,
+            "internalVolume": 2.0,
+            "allowed_categories": [
+              "grenade"
+            ],
+            "contents": []
+          },
+          {
+            "name": "Медицинский",
+            "capacity": 3.0,
+            "internalVolume": 3.0,
+            "allowed_categories": [
+              "med"
+            ],
+            "contents": []
+          },
+          {
+            "name": "Медицинский",
+            "capacity": 3.0,
+            "internalVolume": 3.0,
+            "allowed_categories": [
+              "med"
+            ],
             "contents": []
           }
         ],
@@ -16612,7 +17233,7 @@
       "category": "consumable",
       "subcategory": "Продукты",
       "item_class": "Еда",
-      "description": "+5 ОД. -1 Уровень истощения. Убирает одышку. ЛИМИТ 1 в ход. Нельзя использовать в один ход с адреналином и эпинефрином. Снижает штраф нагрузки на 2 на 3 перемещения.",
+      "description": "+5 ОД. -1 Уровень истощения. Убирает одышку. ЛИМИТ 1 в ход. Нельзя использовать в один ход с адреналином и эпинефрином. Снижает штраф веса на 2 на 3 перемещения.",
       "price": 200,
       "weight": 0.25,
       "volume": 1.0,
@@ -20660,28 +21281,11 @@
         "consumable": {
           "direct": {
             "requires_water_fraction": 0.3333333333333333,
-            "exhaustion_delta": 1.0,
             "bleeding_modifier_delta": -2,
             "bleeding_modifier_scope": "combat",
             "exhaustion_if_no_water": 1
           },
           "effects": [
-            {
-              "type": "exhaustion",
-              "name": "exhaustion",
-              "value": 1.0,
-              "tick": "manual",
-              "active": true
-            },
-            {
-              "type": "generic",
-              "name": "Истощение 1",
-              "value": 0.0,
-              "tick": "manual",
-              "active": true,
-              "source": "direct",
-              "note": ""
-            },
             {
               "type": "generic",
               "name": "Тяжесть кровотечений -2",
@@ -20712,22 +21316,6 @@
         },
         "is_alcohol": false,
         "effects": [
-          {
-            "type": "exhaustion",
-            "name": "exhaustion",
-            "value": 1.0,
-            "tick": "manual",
-            "active": true
-          },
-          {
-            "type": "generic",
-            "name": "Истощение 1",
-            "value": 0.0,
-            "tick": "manual",
-            "active": true,
-            "source": "direct",
-            "note": ""
-          },
           {
             "type": "generic",
             "name": "Тяжесть кровотечений -2",
@@ -21206,8 +21794,7 @@
         "import_tier": "1",
         "consumable": {
           "direct": {
-            "duration": 2,
-            "delay": 2
+            "action_points_cost": 2
           },
           "effects": [
             {
@@ -21261,11 +21848,19 @@
               ],
               "activate_effects": [
                 {
-                  "type": "analgesia",
-                  "name": "Обезболивание 1",
-                  "value": 1,
-                  "remaining": 8,
-                  "tick": "turn_end"
+                  "type": "periodic_adjustment",
+                  "name": "Анальгин: облегчение боли",
+                  "value": -1,
+                  "remaining": 7,
+                  "tick": "turn_end",
+                  "adjustments": [
+                    {
+                      "field": "painLevel",
+                      "delta": -1,
+                      "min": 0,
+                      "max": 10
+                    }
+                  ]
                 }
               ],
               "active": true
@@ -21276,7 +21871,8 @@
           "status_additions": [],
           "requirements": [],
           "notes": [],
-          "addiction": null
+          "addiction": null,
+          "catalog_rules_version": "2026-11-22-periodic-effects"
         },
         "is_alcohol": false,
         "effects": [
@@ -21331,11 +21927,19 @@
             ],
             "activate_effects": [
               {
-                "type": "analgesia",
-                "name": "Обезболивание 1",
-                "value": 1,
-                "remaining": 8,
-                "tick": "turn_end"
+                "type": "periodic_adjustment",
+                "name": "Анальгин: облегчение боли",
+                "value": -1,
+                "remaining": 7,
+                "tick": "turn_end",
+                "adjustments": [
+                  {
+                    "field": "painLevel",
+                    "delta": -1,
+                    "min": 0,
+                    "max": 10
+                  }
+                ]
               }
             ],
             "active": true
@@ -21365,8 +21969,7 @@
         "import_tier": "1",
         "consumable": {
           "direct": {
-            "duration": 2,
-            "delay": 2
+            "action_points_cost": 2
           },
           "effects": [
             {
@@ -21420,11 +22023,19 @@
               ],
               "activate_effects": [
                 {
-                  "type": "analgesia",
-                  "name": "Обезболивание 3",
-                  "value": 3,
-                  "remaining": 2,
-                  "tick": "turn_end"
+                  "type": "periodic_adjustment",
+                  "name": "Аспирин: облегчение боли",
+                  "value": -3,
+                  "remaining": 1,
+                  "tick": "turn_end",
+                  "adjustments": [
+                    {
+                      "field": "painLevel",
+                      "delta": -3,
+                      "min": 0,
+                      "max": 10
+                    }
+                  ]
                 }
               ],
               "active": true
@@ -21435,7 +22046,8 @@
           "status_additions": [],
           "requirements": [],
           "notes": [],
-          "addiction": null
+          "addiction": null,
+          "catalog_rules_version": "2026-11-22-periodic-effects"
         },
         "is_alcohol": false,
         "effects": [
@@ -21490,11 +22102,19 @@
             ],
             "activate_effects": [
               {
-                "type": "analgesia",
-                "name": "Обезболивание 3",
-                "value": 3,
-                "remaining": 2,
-                "tick": "turn_end"
+                "type": "periodic_adjustment",
+                "name": "Аспирин: облегчение боли",
+                "value": -3,
+                "remaining": 1,
+                "tick": "turn_end",
+                "adjustments": [
+                  {
+                    "field": "painLevel",
+                    "delta": -3,
+                    "min": 0,
+                    "max": 10
+                  }
+                ]
               }
             ],
             "active": true
@@ -21623,9 +22243,8 @@
         "consumable": {
           "direct": {
             "intoxication_delta": 25.0,
-            "duration": 2,
-            "delay": 2,
-            "uses": 3
+            "uses": 3,
+            "action_points_cost": 4
           },
           "effects": [
             {
@@ -21704,11 +22323,19 @@
               ],
               "activate_effects": [
                 {
-                  "type": "analgesia",
-                  "name": "Обезболивание 1",
-                  "value": 1,
-                  "remaining": 3,
-                  "tick": "turn_end"
+                  "type": "periodic_adjustment",
+                  "name": "Настойка боярышника: облегчение боли",
+                  "value": -1,
+                  "remaining": 2,
+                  "tick": "turn_end",
+                  "adjustments": [
+                    {
+                      "field": "painLevel",
+                      "delta": -1,
+                      "min": 0,
+                      "max": 10
+                    }
+                  ]
                 }
               ],
               "active": true
@@ -21731,7 +22358,8 @@
               "6": 30
             },
             "kind": "medicine"
-          }
+          },
+          "catalog_rules_version": "2026-11-22-periodic-effects"
         },
         "is_alcohol": false,
         "effects": [
@@ -21811,11 +22439,19 @@
             ],
             "activate_effects": [
               {
-                "type": "analgesia",
-                "name": "Обезболивание 1",
-                "value": 1,
-                "remaining": 3,
-                "tick": "turn_end"
+                "type": "periodic_adjustment",
+                "name": "Настойка боярышника: облегчение боли",
+                "value": -1,
+                "remaining": 2,
+                "tick": "turn_end",
+                "adjustments": [
+                  {
+                    "field": "painLevel",
+                    "delta": -1,
+                    "min": 0,
+                    "max": 10
+                  }
+                ]
               }
             ],
             "active": true
@@ -21845,7 +22481,7 @@
         "import_tier": "1",
         "consumable": {
           "direct": {
-            "delay": null
+            "action_points_cost": 2
           },
           "effects": [
             {
@@ -21881,11 +22517,19 @@
               ],
               "activate_effects": [
                 {
-                  "type": "analgesia",
-                  "name": "Обезболивание 1",
-                  "value": 1,
-                  "remaining": 10,
-                  "tick": "turn_end"
+                  "type": "periodic_adjustment",
+                  "name": "Ибупрофен: облегчение боли",
+                  "value": -1,
+                  "remaining": 9,
+                  "tick": "turn_end",
+                  "adjustments": [
+                    {
+                      "field": "painLevel",
+                      "delta": -1,
+                      "min": 0,
+                      "max": 10
+                    }
+                  ]
                 }
               ],
               "active": true
@@ -21896,7 +22540,8 @@
           "status_additions": [],
           "requirements": [],
           "notes": [],
-          "addiction": null
+          "addiction": null,
+          "catalog_rules_version": "2026-11-22-periodic-effects"
         },
         "is_alcohol": false,
         "effects": [
@@ -21933,11 +22578,19 @@
             ],
             "activate_effects": [
               {
-                "type": "analgesia",
-                "name": "Обезболивание 1",
-                "value": 1,
-                "remaining": 10,
-                "tick": "turn_end"
+                "type": "periodic_adjustment",
+                "name": "Ибупрофен: облегчение боли",
+                "value": -1,
+                "remaining": 9,
+                "tick": "turn_end",
+                "adjustments": [
+                  {
+                    "field": "painLevel",
+                    "delta": -1,
+                    "min": 0,
+                    "max": 10
+                  }
+                ]
               }
             ],
             "active": true
@@ -22681,11 +23334,9 @@
         "import_tier": "Н",
         "consumable": {
           "direct": {
-            "duration": 1,
             "medical_difficulty": 4,
             "application_form": "injectable",
-            "delay": 1,
-            "sleep_duration": 60
+            "treatment_action_points": 2
           },
           "effects": [
             {
@@ -22714,37 +23365,24 @@
               "active": true,
               "source": "direct",
               "note": ""
+            },
+            {
+              "type": "inhibitor",
+              "name": "Ингибитор: ожидание действия",
+              "remaining": 1,
+              "tick": "time_elapsed",
+              "time_unit": "minute",
+              "remaining_seconds": 60,
+              "active": true
             }
           ],
           "modifiers": [],
-          "status_removals": [
-            "bleeding",
-            "bleeding_external_light",
-            "bleeding_external_medium",
-            "bleeding_external_severe",
-            "bleeding_external_extreme",
-            "bleeding_internal_light",
-            "bleeding_internal_medium",
-            "bleeding_internal_severe",
-            "bleeding_internal_extreme",
-            "pain",
-            "exhaustion",
-            "stress",
-            "intoxication",
-            "infection",
-            "blindness",
-            "deafness",
-            "shock",
-            "unconsciousness",
-            "amputation",
-            "organ_loss"
-          ],
+          "status_removals": [],
           "status_additions": [],
           "requirements": [],
-          "notes": [
-            "inhibitor_cleanup"
-          ],
-          "addiction": null
+          "notes": [],
+          "addiction": null,
+          "catalog_rules_version": "2026-11-22-periodic-effects"
         },
         "is_alcohol": false,
         "effects": [
@@ -22774,6 +23412,15 @@
             "active": true,
             "source": "direct",
             "note": ""
+          },
+          {
+            "type": "inhibitor",
+            "name": "Ингибитор: ожидание действия",
+            "remaining": 1,
+            "tick": "time_elapsed",
+            "time_unit": "minute",
+            "remaining_seconds": 60,
+            "active": true
           }
         ],
         "uses": null,
@@ -23398,7 +24045,17 @@
           "status_additions": [],
           "requirements": [],
           "notes": [],
-          "addiction": null
+          "addiction": {
+            "key": "combat_stimulants",
+            "label": "Боевые стимуляторы",
+            "chance": 20,
+            "multipliers": {
+              "2": 1.5,
+              "3": 2,
+              "4": 3
+            },
+            "kind": "medicine"
+          }
         },
         "is_alcohol": false,
         "effects": [
@@ -23545,7 +24202,17 @@
           "status_additions": [],
           "requirements": [],
           "notes": [],
-          "addiction": null
+          "addiction": {
+            "key": "combat_stimulants",
+            "label": "Боевые стимуляторы",
+            "chance": 20,
+            "multipliers": {
+              "2": 1.5,
+              "3": 2,
+              "4": 3
+            },
+            "kind": "medicine"
+          }
         },
         "is_alcohol": false,
         "effects": [
@@ -23682,11 +24349,13 @@
           "requirements": [],
           "notes": [],
           "addiction": {
-            "key": "accelerating_stimulants",
-            "label": "Ускоряющие стимуляторы",
-            "chance": 25,
+            "key": "combat_stimulants",
+            "label": "Боевые стимуляторы",
+            "chance": 20,
             "multipliers": {
-              "2": 2
+              "2": 1.5,
+              "3": 2,
+              "4": 3
             },
             "kind": "medicine"
           }
@@ -23804,11 +24473,13 @@
           "requirements": [],
           "notes": [],
           "addiction": {
-            "key": "accelerating_stimulants",
-            "label": "Ускоряющие стимуляторы",
-            "chance": 25,
+            "key": "combat_stimulants",
+            "label": "Боевые стимуляторы",
+            "chance": 20,
             "multipliers": {
-              "2": 2
+              "2": 1.5,
+              "3": 2,
+              "4": 3
             },
             "kind": "medicine"
           }
@@ -23929,11 +24600,13 @@
             "breathless_clear"
           ],
           "addiction": {
-            "key": "accelerating_stimulants",
-            "label": "Ускоряющие стимуляторы",
-            "chance": 25,
+            "key": "combat_stimulants",
+            "label": "Боевые стимуляторы",
+            "chance": 20,
             "multipliers": {
-              "2": 2
+              "2": 1.5,
+              "3": 2,
+              "4": 3
             },
             "kind": "medicine"
           }
@@ -24974,7 +25647,17 @@
           "status_additions": [],
           "requirements": [],
           "notes": [],
-          "addiction": null
+          "addiction": {
+            "key": "combat_stimulants",
+            "label": "Боевые стимуляторы",
+            "chance": 20,
+            "multipliers": {
+              "2": 1.5,
+              "3": 2,
+              "4": 3
+            },
+            "kind": "medicine"
+          }
         },
         "is_alcohol": false,
         "effects": [
@@ -25113,7 +25796,17 @@
           "status_additions": [],
           "requirements": [],
           "notes": [],
-          "addiction": null
+          "addiction": {
+            "key": "combat_stimulants",
+            "label": "Боевые стимуляторы",
+            "chance": 20,
+            "multipliers": {
+              "2": 1.5,
+              "3": 2,
+              "4": 3
+            },
+            "kind": "medicine"
+          }
         },
         "is_alcohol": false,
         "effects": [
@@ -25225,7 +25918,17 @@
           "status_additions": [],
           "requirements": [],
           "notes": [],
-          "addiction": null
+          "addiction": {
+            "key": "combat_stimulants",
+            "label": "Боевые стимуляторы",
+            "chance": 20,
+            "multipliers": {
+              "2": 1.5,
+              "3": 2,
+              "4": 3
+            },
+            "kind": "medicine"
+          }
         },
         "is_alcohol": false,
         "effects": [
@@ -25341,7 +26044,17 @@
           "status_additions": [],
           "requirements": [],
           "notes": [],
-          "addiction": null
+          "addiction": {
+            "key": "combat_stimulants",
+            "label": "Боевые стимуляторы",
+            "chance": 20,
+            "multipliers": {
+              "2": 1.5,
+              "3": 2,
+              "4": 3
+            },
+            "kind": "medicine"
+          }
         },
         "is_alcohol": false,
         "effects": [
@@ -25448,7 +26161,17 @@
           "status_additions": [],
           "requirements": [],
           "notes": [],
-          "addiction": null
+          "addiction": {
+            "key": "combat_stimulants",
+            "label": "Боевые стимуляторы",
+            "chance": 20,
+            "multipliers": {
+              "2": 1.5,
+              "3": 2,
+              "4": 3
+            },
+            "kind": "medicine"
+          }
         },
         "is_alcohol": false,
         "effects": [
@@ -25545,7 +26268,17 @@
           "status_additions": [],
           "requirements": [],
           "notes": [],
-          "addiction": null
+          "addiction": {
+            "key": "combat_stimulants",
+            "label": "Боевые стимуляторы",
+            "chance": 20,
+            "multipliers": {
+              "2": 1.5,
+              "3": 2,
+              "4": 3
+            },
+            "kind": "medicine"
+          }
         },
         "is_alcohol": false,
         "effects": [
@@ -25633,7 +26366,17 @@
           "status_additions": [],
           "requirements": [],
           "notes": [],
-          "addiction": null
+          "addiction": {
+            "key": "combat_stimulants",
+            "label": "Боевые стимуляторы",
+            "chance": 20,
+            "multipliers": {
+              "2": 1.5,
+              "3": 2,
+              "4": 3
+            },
+            "kind": "medicine"
+          }
         },
         "is_alcohol": false,
         "effects": [
@@ -25711,7 +26454,17 @@
           "status_additions": [],
           "requirements": [],
           "notes": [],
-          "addiction": null
+          "addiction": {
+            "key": "combat_stimulants",
+            "label": "Боевые стимуляторы",
+            "chance": 20,
+            "multipliers": {
+              "2": 1.5,
+              "3": 2,
+              "4": 3
+            },
+            "kind": "medicine"
+          }
         },
         "is_alcohol": false,
         "effects": [
@@ -25809,7 +26562,17 @@
           "status_additions": [],
           "requirements": [],
           "notes": [],
-          "addiction": null
+          "addiction": {
+            "key": "combat_stimulants",
+            "label": "Боевые стимуляторы",
+            "chance": 20,
+            "multipliers": {
+              "2": 1.5,
+              "3": 2,
+              "4": 3
+            },
+            "kind": "medicine"
+          }
         },
         "is_alcohol": false,
         "effects": [
@@ -25877,10 +26640,10 @@
             "duration": 5,
             "medical_difficulty": 4,
             "application_form": "injectable",
-            "pain_delta": -1,
             "duration_phase": "turn_end",
             "post_duration_hp_delta": -50,
-            "post_duration_pain_delta": 1
+            "post_duration_pain_delta": 1,
+            "treatment_action_points": 2
           },
           "effects": [
             {
@@ -25926,6 +26689,21 @@
               "tick": "manual",
               "active": true,
               "source": "direct"
+            },
+            {
+              "type": "periodic_adjustment",
+              "name": "Гора: облегчение боли",
+              "remaining": 5,
+              "tick": "turn_end",
+              "adjustments": [
+                {
+                  "field": "painLevel",
+                  "delta": -1,
+                  "min": 0,
+                  "max": 10
+                }
+              ],
+              "active": true
             }
           ],
           "modifiers": [
@@ -25940,7 +26718,18 @@
           "status_additions": [],
           "requirements": [],
           "notes": [],
-          "addiction": null
+          "addiction": {
+            "key": "combat_stimulants",
+            "label": "Боевые стимуляторы",
+            "chance": 20,
+            "multipliers": {
+              "2": 1.5,
+              "3": 2,
+              "4": 3
+            },
+            "kind": "medicine"
+          },
+          "catalog_rules_version": "2026-11-22-periodic-effects"
         },
         "is_alcohol": false,
         "effects": [
@@ -25987,6 +26776,21 @@
             "tick": "manual",
             "active": true,
             "source": "direct"
+          },
+          {
+            "type": "periodic_adjustment",
+            "name": "Гора: облегчение боли",
+            "remaining": 5,
+            "tick": "turn_end",
+            "adjustments": [
+              {
+                "field": "painLevel",
+                "delta": -1,
+                "min": 0,
+                "max": 10
+              }
+            ],
+            "active": true
           }
         ],
         "uses": null,
@@ -26096,7 +26900,17 @@
           "status_additions": [],
           "requirements": [],
           "notes": [],
-          "addiction": null
+          "addiction": {
+            "key": "combat_stimulants",
+            "label": "Боевые стимуляторы",
+            "chance": 20,
+            "multipliers": {
+              "2": 1.5,
+              "3": 2,
+              "4": 3
+            },
+            "kind": "medicine"
+          }
         },
         "is_alcohol": false,
         "effects": [
@@ -26189,10 +27003,10 @@
             "exhaustion_delta": -3.0,
             "medical_difficulty": 4,
             "application_form": "injectable",
-            "pain_delta": -1,
             "duration": 3,
             "duration_phase": "turn_end",
-            "post_duration_pain_delta": 3
+            "post_duration_pain_delta": 3,
+            "treatment_action_points": 2
           },
           "effects": [
             {
@@ -26236,6 +27050,21 @@
               "tick": "manual",
               "active": true,
               "source": "direct"
+            },
+            {
+              "type": "periodic_adjustment",
+              "name": "Питательный стимулятор: облегчение боли",
+              "remaining": 3,
+              "tick": "turn_end",
+              "adjustments": [
+                {
+                  "field": "painLevel",
+                  "delta": -1,
+                  "min": 0,
+                  "max": 10
+                }
+              ],
+              "active": true
             }
           ],
           "modifiers": [],
@@ -26243,19 +27072,8 @@
           "status_additions": [],
           "requirements": [],
           "notes": [],
-          "addiction": {
-            "key": "nutritional_stimulant",
-            "label": "Питательный стимулятор",
-            "chance": 4,
-            "multipliers": {
-              "2": 2,
-              "3": 4,
-              "4": 5,
-              "5": 10,
-              "6": 15
-            },
-            "kind": "medicine"
-          }
+          "addiction": null,
+          "catalog_rules_version": "2026-11-22-periodic-effects"
         },
         "is_alcohol": false,
         "effects": [
@@ -26300,6 +27118,21 @@
             "tick": "manual",
             "active": true,
             "source": "direct"
+          },
+          {
+            "type": "periodic_adjustment",
+            "name": "Питательный стимулятор: облегчение боли",
+            "remaining": 3,
+            "tick": "turn_end",
+            "adjustments": [
+              {
+                "field": "painLevel",
+                "delta": -1,
+                "min": 0,
+                "max": 10
+              }
+            ],
+            "active": true
           }
         ],
         "uses": null,
@@ -28086,7 +28919,7 @@
       "category": "consumable",
       "subcategory": "Радиация",
       "item_class": "1",
-      "description": "-1 Радиации. Позволяет использовать 2 таблетки и перезарядить фильтр при Инженерия > 10. Восстановление фильтра - 24 ОД. Позволяет съесть вместе с радиоактивной едой и получить только четверть радиации.",
+      "description": "Снимает 1 радиации. Две таблетки восстанавливают пустой фильтр при Инженерии выше 10. В бою восстановление фильтра стоит 24 ОД.",
       "price": 100,
       "weight": 0.0,
       "volume": 0.1,
@@ -28097,8 +28930,7 @@
         "import_tier": "1",
         "consumable": {
           "direct": {
-            "radiation_delta": -1.0,
-            "action_points_delta": -24.0
+            "radiation_delta": -1.0
           },
           "effects": [
             {
@@ -28116,25 +28948,9 @@
               "active": true,
               "source": "direct",
               "note": ""
-            },
-            {
-              "type": "generic",
-              "name": "ОД -24",
-              "value": 0.0,
-              "tick": "manual",
-              "active": true,
-              "source": "direct",
-              "note": ""
             }
           ],
-          "modifiers": [
-            {
-              "stat": "action_points",
-              "value": -24.0,
-              "remaining": null,
-              "note": ""
-            }
-          ],
+          "modifiers": [],
           "status_removals": [],
           "status_additions": [],
           "requirements": [],
@@ -28158,22 +28974,13 @@
             "active": true,
             "source": "direct",
             "note": ""
-          },
-          {
-            "type": "generic",
-            "name": "ОД -24",
-            "value": 0.0,
-            "tick": "manual",
-            "active": true,
-            "source": "direct",
-            "note": ""
           }
         ],
         "uses": null,
         "duration": null,
         "delay": null,
-        "raw_description": "-1 Радиации. Позволяет использовать 2 таблетки и перезарядить фильтр при Инженерия > 10. Восстановление фильтра - 24 ОД. Позволяет съесть вместе с радиоактивной едой и получить только четверть радиации.",
-        "source_description": "-1 Радиации. Позволяет использовать 2 таблетки и перезарядить фильтр при Инженерия > 10. Восстановление фильтра - 24 ОД. Позволяет съесть вместе с радиоактивной едой и получить только четверть радиации."
+        "raw_description": "Снимает 1 радиации. Две таблетки восстанавливают пустой фильтр при Инженерии выше 10. В бою восстановление фильтра стоит 24 ОД.",
+        "source_description": "Снимает 1 радиации. Две таблетки восстанавливают пустой фильтр при Инженерии выше 10. В бою восстановление фильтра стоит 24 ОД."
       },
       "compatible_ids": []
     },

@@ -60,23 +60,26 @@ def plan(data,payload):
     book_subject=family(item) or {'ammo':'Боеприпасы','grenade':'Гранаты','electronics':'Электроника'}.get(kind)
     library=(data.get('crafting') or {}).get('library',[])
     book=25 if any(b.get('book_kind')=='equipment' and normalized(b.get('book_subject')).replace(' броня','')==normalized(book_subject) for b in library) else 0
-    bonus=CombatService._base_skill_modifier(data,'skills.other.engineering')*10+(tool_bonus(tool,data) if tool else 0)+book
-    bonus+=amount_bonus if kind=='ammo' else factor+condition if kind in {'weapon','armor'} else factor if kind=='grenade' else 0
+    engineering=CombatService._skill_value(data,'skills.other.engineering')
+    breakdown=[{'label':f'Инженерия {engineering:g}: модификатор навыка × 10',
+        'value':CombatService._base_skill_modifier(data,'skills.other.engineering')*10},
+        {'label':tool['name'] if tool else 'Без инструмента','value':tool_bonus(tool,data) if tool else 0},
+        {'label':'Прочитанная книга по этому снаряжению','value':book}]
+    if kind=='ammo':breakdown.append({'label':f'Количество патронов: {quantity}','value':amount_bonus})
+    if kind in {'weapon','armor','grenade'}:breakdown.append({'label':f'Класс предмета: {raw_class or "не указан"}','value':factor})
+    if kind=='weapon':breakdown.append({'label':f'Прочность оружия: {current:g}/{maximum:g} ({percent:.0f}%)','value':condition})
+    if kind=='armor':breakdown.append({'label':'Состояние противогаза для разбора' if item.get('category')=='gas_mask' else f'Стадия снаряжения: {item.get("stage",1)}','value':condition})
+    bonus=sum(row['value'] for row in breakdown)
     missing=[m['name'] for band in catalog()['salvage'][kind] for m in band['materials'] if not _template(m['name'])]
     if missing:raise ValidationError('В каталоге нет компонентов результата: '+', '.join(sorted(set(missing))))
     return {'kind':kind,'name':item['name'],'quantity':quantity,'item':item,'path':payload['path'],'tool':tool,
-        'bonus':bonus,'book_bonus':book,'duration_seconds':1200 if kind in {'weapon','electronics'} or item.get('category') in {'helmet','gas_mask'} else 1800,
+        'bonus':bonus,'book_bonus':book,'breakdown':breakdown,'duration_seconds':1200 if kind in {'weapon','electronics'} or item.get('category') in {'helmet','gas_mask'} else 1800,
         'modifications':len(installed(item)) if kind in {'weapon','armor'} else 0}
 
 
-def resolve(data,job,*,rng=None,band_override=None):
-    from app.services.crafting import normalized
-    from app.services.character_traits import background_is, trait_count
-    rng=rng or random.SystemRandom()
-    utilizer = background_is(data, 'Утилизатор')
-    lost=bool(utilizer and rng.randint(1,100)<=10)
-    roll=rng.randint(1,100);total=roll+job['bonus'];kind=job['salvage_kind']
-    bands = catalog()['salvage'][kind]
+def _result_band(data,kind,total,band_override=None,*,bands=None):
+    from app.services.character_traits import trait_count
+    if bands is None:bands=catalog()['salvage'][kind]
     index = next(i for i, band in enumerate(bands) if band['maximum'] is None or total <= band['maximum'])
     shift = trait_count(data, 'Руки-ножи') - trait_count(data, 'Торопыга')
     band = bands[max(0, min(len(bands) - 1, index + shift))]
@@ -84,6 +87,13 @@ def resolve(data,job,*,rng=None,band_override=None):
     if not band['materials'] and total>99 and band_override is None:
         index=bands.index(band)
         band=next((previous for previous in reversed(bands[:index]) if previous['materials']),band)
+    return band
+
+
+def _result_materials(data,job,band):
+    from app.services.crafting import normalized
+    from app.services.character_traits import background_is
+    kind=job['salvage_kind'];utilizer=background_is(data,'Утилизатор')
     materials=deepcopy(band['materials']);name=normalized(job['escrow'][0]['item']['name'])
     if kind=='ammo':
         item=job['escrow'][0]['item'];attrs=item.get('attributes') or {};grade=str(item.get('itemClass',item.get('item_class',attrs.get('item_class','1'))))
@@ -101,5 +111,36 @@ def resolve(data,job,*,rng=None,band_override=None):
     multiplier=(1+.25*job.get('modifications',0))*(1.5 if utilizer else 1)
     totals={}
     for m in materials:totals[m['name']]=totals.get(m['name'],0)+m['quantity']
+    return [{'name':name,'quantity':floor(amount*multiplier)} for name,amount in totals.items() if floor(amount*multiplier)>0]
+
+
+def preview(data,payload):
+    """Добыча рассчитывается теми же правилами, что и при завершении работы."""
+    from app.services.character_traits import background_is,trait_count
+    prepared=plan(data,payload)
+    job={**prepared,'salvage_kind':prepared['kind'],'escrow':[{'item':prepared['item']}]}
+    bands=catalog()['salvage'][prepared['kind']]
+    outcomes=[]
+    for roll in range(1,101):
+        band=_result_band(data,job['salvage_kind'],roll+job['bonus'],bands=bands)
+        materials=_result_materials(data,job,band)
+        if outcomes and outcomes[-1]['materials']==materials:
+            outcomes[-1]['roll_max']=roll
+        else:outcomes.append({'roll_min':roll,'roll_max':roll,'materials':materials})
+    shift=trait_count(data,'Руки-ножи')-trait_count(data,'Торопыга')
+    return {**prepared,'outcomes':outcomes,'utilizer_risk_percent':10 if background_is(data,'Утилизатор') else 0,
+        'material_multiplier':(1+.25*prepared['modifications'])*(1.5 if background_is(data,'Утилизатор') else 1),
+        'result_shift':shift}
+
+
+def resolve(data,job,*,rng=None,band_override=None):
+    from app.services.character_traits import background_is
+    rng=rng or random.SystemRandom()
+    utilizer = background_is(data, 'Утилизатор')
+    utilizer_risk_roll=rng.randint(1,100) if utilizer else None
+    lost=bool(utilizer and utilizer_risk_roll<=10)
+    roll=rng.randint(1,100);total=roll+job['bonus']
+    band=_result_band(data,job['salvage_kind'],total,band_override)
     return {'roll':roll,'total':total,'bonus':job['bonus'],'salvage_lost':lost,'source_band':band['source_text'],
-        'materials':[] if lost else [{'name':name,'quantity':floor(amount*multiplier)} for name,amount in totals.items() if floor(amount*multiplier)>0]}
+        'utilizer_risk_roll':utilizer_risk_roll,
+        'materials':[] if lost else _result_materials(data,job,band)}

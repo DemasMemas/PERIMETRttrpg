@@ -80,6 +80,89 @@ def test_retry_and_changed_message_do_not_duplicate_or_reuse_receipt(network_gam
     with pytest.raises(ConflictError):write(pair,**{**request,'text':'Подмена'})
 
 
+def test_sos_uses_radio_range_and_delivers_one_signal_on_retry(network_game, client, auth_headers):
+    pair = network_game
+    url = f"/lobbies/characters/{pair['actor_character'].id}/pda-network"
+    payload = selection(pair, operation='sos', operation_id='sos-test',
+                        text='Другой текст', target_account_id=0)
+    headers = auth_headers(pair['actor_user'])
+
+    first = client.post(url, headers=headers, json=payload)
+    assert first.status_code == 200, first.json
+    assert first.json['result'] == {'message_id': 'sos-test', 'recipient_count': 1, 'replayed': False}
+    retry = client.post(url, headers=headers, json=payload)
+    assert retry.json['result'] == {'message_id': 'sos-test', 'recipient_count': 1, 'replayed': True}
+    inbox = read(pair, 'target')['messages']
+    assert [message['text'] for message in inbox] == ['SOS']
+    assert 'position' not in inbox[0]
+
+
+def test_sos_reports_when_no_device_can_receive_it(network_game):
+    pair = network_game
+    pair['target_group'].tile_x = 11
+    db.session.commit()
+
+    with pytest.raises(ValidationError, match='могут принять SOS'):
+        write(pair, operation='sos', operation_id='sos-out-of-range')
+
+    assert PdaTransmission.query.count() == 0
+
+
+def test_contact_chat_shows_only_delivered_private_messages_in_both_directions(network_game):
+    pair = network_game
+    actor_id, target_id = pair['actor_account'].id, pair['target_account'].id
+    pair['target_group'].tile_x = 1
+    db.session.commit()
+    write(pair, operation='contact', login='target')
+    write(pair, 'target', operation='contact', login='actor')
+    write(pair, operation='send', operation_id='open-channel', text='Общее')
+    first = dict(operation='send', operation_id='private-out', text='Вопрос',
+                 target_account_id=target_id, require_delivery=True)
+    write(pair, **first)
+    assert write(pair, **first)[1]['replayed']
+    write(pair, 'target', operation='send', operation_id='private-in', text='Ответ',
+          target_account_id=actor_id, require_delivery=True)
+    assert [(m['text'],m['outgoing']) for m in read(pair, contact_id=target_id)['messages']] == [('Вопрос',True),('Ответ',False)]
+    assert [(m['text'],m['outgoing']) for m in read(pair,'target',contact_id=actor_id)['messages']] == [('Вопрос',False),('Ответ',True)]
+    pair['target_group'].tile_x = 15
+    db.session.commit()
+    with pytest.raises(ValidationError, match='вне связи'):
+        write(pair, **{**first,'operation_id':'out-of-range'})
+    assert db.session.get(PdaTransmission, 'out-of-range') is None
+    write(pair, operation='remove_contact', target_account_id=target_id)
+    with pytest.raises(NotFoundError):
+        read(pair,contact_id=target_id)
+
+
+def test_note_attachments_keep_a_copy_and_cannot_point_to_another_accounts_files(network_game):
+    from uuid import uuid4
+    from app.services.pda_accounts import account_action
+
+    pair = network_game
+    pair['target_group'].tile_x = 1
+    db.session.commit()
+    target = pair['target_account'].id
+    note_id = str(uuid4())
+    payload = selection(pair,note_id=note_id,title='Записка',body='Идём через мост')
+    character, user = pair['actor_character'].id, pair['actor_user']['id']
+    created = account_action(character,user,'note_save',payload)['note_files'][0]
+    assert created['version'] == 1
+    write(pair, 'target', operation='contact', login='actor')
+    with pytest.raises(NotFoundError):
+        write(pair,'target',operation='send',operation_id='wrong-note',note_id=note_id)
+    write(pair,operation='send',operation_id='public-note',note_id=note_id)
+    private = dict(operation='send',operation_id='private-note',note_id=note_id,
+                   target_account_id=target,require_delivery=True)
+    write(pair,**private)
+    account_action(character,user,'note_save',{**payload,'body':'Другой маршрут','version':1})
+    account_action(character,user,'note_delete',selection(pair,note_id=note_id,version=2))
+    assert write(pair,**private)[1]['replayed']
+    received = read(pair,'target')['messages']
+    assert [note['note']['body'] for note in received] == ['Идём через мост','Идём через мост']
+    assert [note['id'] for note in read(pair,'target',contact_id=pair['actor_account'].id)['messages']] == ['private-note']
+    assert read(pair)['note_files'] == []
+
+
 def test_network_privacy_and_contacts_do_not_cross_worlds(network_game):
     pair=network_game
     from app.services.pda_accounts import account_status
@@ -157,7 +240,9 @@ def test_network_http_and_schema_migration(network_game,client,auth_headers):
     spec=importlib.util.spec_from_file_location('network_migration',path);migration=importlib.util.module_from_spec(spec);spec.loader.exec_module(migration)
     migration.op=Operations(MigrationContext.configure(db.session.connection()));migration.upgrade()
     assert db.session.get(PdaAccount,identity).login=='actor'
-    assert PdaTransmission.query.count()==0 and PdaContact.query.count()==0
+    from sqlalchemy import text
+    assert db.session.execute(text('SELECT count(*) FROM pda_transmissions')).scalar_one()==0
+    assert PdaContact.query.count()==0
 
 
 def test_message_order_follows_transmission_time_instead_of_random_uuid(network_game):

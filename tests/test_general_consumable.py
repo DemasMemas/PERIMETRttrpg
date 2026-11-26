@@ -554,6 +554,49 @@ def apply_general(client, pair, auth_headers, item, *, operation="general-1", de
     )
 
 
+@pytest.mark.parametrize('placements', [0, 2])
+def test_sheet_consumable_is_journaled_without_choosing_arbitrary_model(
+        client, pair, auth_headers, placements):
+    from app.models import LobbyCharacter, Location, LocationCharacter
+    from app.services.action_journal import entries
+
+    LocationCombatState.query.one().status = 'idle'
+    if placements == 0:
+        character = LobbyCharacter(lobby_id=pair['lobby'].id, owner_id=pair['actor_user']['id'],
+                                   name='Unplaced consumer', data=deepcopy(pair['actor_character'].data))
+        db.session.add(character)
+        db.session.flush()
+        pair['actor_character'] = character
+    else:
+        other = Location(lobby_id=pair['lobby'].id, name='Other clinic', world_tile_x=1, world_tile_z=0)
+        db.session.add(other)
+        db.session.flush()
+        db.session.add(LocationCharacter(location_id=other.id, character_id=pair['actor_character'].id,
+                                        controlled_by=pair['actor_user']['id'], pos_x=1, pos_y=1,
+                                        action_points_current=9))
+    db.session.commit()
+    item, _ = install_consumable(pair, 'Вода', 'Питьё. Утоляет жажду.', quantity=1)
+    points = [(model.id, model.action_points_current) for model in
+              LocationCharacter.query.filter_by(character_id=pair['actor_character'].id).all()]
+    denied = client.post(f"/lobbies/characters/{pair['actor_character'].id}/general-consumable",
+        headers=auth_headers(pair['target_user']), json={'operation_id':'unauthorized-sheet-journal',
+        'source':source(item), 'application':application()})
+    assert denied.status_code == 403 and entries(pair['actor_character']) == []
+    response = apply_general(client, pair, auth_headers, item, operation='sheet-journal')
+    assert response.status_code == 200, response.json
+    db.session.expire_all()
+    row, = entries(pair['actor_character'])
+    assert row['id'] == 'sheet-journal' and row['action'] == 'consumable_use'
+    assert row['status'] == 'completed' and row['location_id'] is None
+    assert row['action_points'] == row['movement_points'] == row['free_actions'] == 0
+    assert 'Вода' in row['outcome']
+    assert pair['actor_character'].data['inventory']['backpack'][0]['uses'] == 2
+    assert [(model.id, model.action_points_current) for model in
+            LocationCharacter.query.filter_by(character_id=pair['actor_character'].id).all()] == points
+    assert apply_general(client, pair, auth_headers, item, operation='sheet-journal').status_code == 409
+    assert len(entries(pair['actor_character'])) == 1
+
+
 @pytest.mark.parametrize('name,radiation,exhaustion', [
     ('Вода', -1, -0.5), ('Болотная вода', 10, 2), ('Дождевая вода', 5, 1), ('Радиоактивная вода', 3, 0.5),
 ])
@@ -1124,7 +1167,16 @@ def test_consumption_cost_matches_catalog_and_server(pair, name, description, co
     assert template.attributes['consumable'] == original
 
 
-def test_general_consumable_is_paid_with_backpack_access_in_combat(client, pair, auth_headers):
+@pytest.mark.parametrize('extra_model', [False, True])
+def test_general_consumable_is_paid_with_backpack_access_in_combat(client, pair, auth_headers, extra_model):
+    if extra_model:
+        from app.models import Location, LocationCharacter
+        other = Location(lobby_id=pair['lobby'].id, name='Second scene', world_tile_x=1, world_tile_z=0)
+        db.session.add(other)
+        db.session.flush()
+        db.session.add(LocationCharacter(location_id=other.id, character_id=pair['actor_character'].id,
+                                        controlled_by=pair['actor_user']['id'], pos_x=1, pos_y=1,
+                                        action_points_current=9))
     item, _ = install_consumable(pair, "Хлеб", "Закрывает потребность в еде.", quantity=1)
     pair['actor_location'].free_actions_current = 0
     db.session.commit()
@@ -1171,6 +1223,10 @@ def test_general_consumable_is_paid_with_backpack_access_in_combat(client, pair,
     assert response.json["data"]["health"]["needs"]["mealsToday"] == 1
     assert pair["actor_location"].action_points_current == 4
     assert db.session.get(DeferredCombatAction, row.id).status == "completed"
+    from app.services.action_journal import entries
+    entry = next(entry for entry in entries(pair['actor_character']) if entry['id'] == row.id)
+    assert entry['location_id'] == pair['location'].id and entry['action_points'] == 6
+    assert 'Хлеб' in entry['outcome']
 
 
 def test_general_consumable_rejects_client_underpayment(client, pair, auth_headers):

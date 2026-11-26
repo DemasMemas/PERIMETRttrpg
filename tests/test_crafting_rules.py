@@ -72,7 +72,8 @@ def test_catalog_contains_all_variants_and_preserves_recipe_choices():
     assert len(weapon) == 42
     assert len({item['family'] for item in weapon}) == 7
     pda = [item for item in data['modifications'] if item['kind'] == 'pda']
-    assert len(pda) == 25 and all('материалы' not in item['name'].casefold() for item in pda)
+    assert len(pda) == 26 and all('материалы' not in item['name'].casefold() for item in pda)
+    assert any(item['id'] == 'pda-heartbeat' and item['name'] == 'Датчик сердцебиения' for item in pda)
     assert all(item.get('level', 1) <= 3 for item in data['modifications'])
     assert not any(item['description'] == 'Эффект' for item in data['modifications'])
     recipe = next(item for item in data['recipes'] if item['id'] == 'recipe-f4')
@@ -131,4 +132,13 @@ def test_published_creation_data_matches_unchanged_source_when_available():
     source = root / '.private-testing/Создание.xlsx'
     if not source.exists():
         pytest.skip('Исходная книга приватна и не входит в репозиторий')
-    assert parse_creation_catalog(source) == json.loads((root / 'app/data/creation_rules.json').read_text(encoding='utf-8'))
+    imported = parse_creation_catalog(source)
+    published = json.loads((root / 'app/data/creation_rules.json').read_text(encoding='utf-8'))
+    # Эти правила уточнялись в игре после выгрузки книги.
+    descriptions = {'armor-g21', 'armor-g25', 'pda-b14'}
+    for item in imported['modifications']:
+        if item['id'] in descriptions:
+            published_item = next(other for other in published['modifications'] if other['id'] == item['id'])
+            item['description'] = published_item['description']
+    published['modifications'] = [item for item in published['modifications'] if item['id'] != 'pda-heartbeat']
+    assert imported == published

@@ -58,8 +58,8 @@ function fitPuddle(x, z, dx, dz, { surface, roof }) {
         merged, edge: merged ? { x: dx ? x + .5 + dx * .5 : px, z: dz ? z + .5 + dz * .5 : pz } : null };
 }
 
-export function planRainPuddles({ width, height }, strength, terrain) {
-    const pools = [];
+function planRainPuddleField({ width, height }, strength, terrain) {
+    const field = [];
     const { terrainType } = terrain;
     // Один водосбор на участок. При усилении дождя заполняются новые участки.
     for (let z0 = 0; z0 < height; z0 += PATCH_SIZE) {
@@ -90,12 +90,21 @@ export function planRainPuddles({ width, height }, strength, terrain) {
                 }
                 pool ||= fitPuddle(x, z, 0, 0, terrain);
                 if (!pool) continue;
-                if (type !== 'grass' || rain <= .20 + .46 * strength) pools.push(pool);
+                field.push({ pool, rain, grass: type === 'grass' });
                 break;
             }
         }
     }
-    return pools;
+    return field;
+}
+
+function activePools(field, strength) {
+    return field.filter(({ rain, grass }) => rain <= .34 + .54 * strength
+        && (!grass || rain <= .20 + .46 * strength)).map(({ pool }) => pool);
+}
+
+export function planRainPuddles(bounds, strength, terrain) {
+    return activePools(planRainPuddleField(bounds, strength, terrain), strength);
 }
 
 // Декоративная дождевая вода на всей подлокации, одним вызовом отрисовки.
@@ -172,7 +181,7 @@ export function createRainPuddles(THREE, scene, { bounds, surface, roof, terrain
     const matrix = new THREE.Matrix4(), position = new THREE.Vector3(), scale = new THREE.Vector3();
     const rotation = new THREE.Quaternion(), up = new THREE.Vector3(0, 1, 0);
     const impactRows = [];
-    let mesh = null, key = null, pools = [], joined = 0, joinSample = null;
+    let mesh = null, key = null, fieldKey = null, field = [], pools = [], joined = 0, joinSample = null;
     function disposeMesh() {
         if (!mesh) return;
         scene.remove(mesh);
@@ -189,17 +198,33 @@ export function createRainPuddles(THREE, scene, { bounds, surface, roof, terrain
         mesh.userData.locationWeather = true;
         mesh.receiveShadow = true;
         mesh.raycast = () => {};
+        mesh.visible = false;
+        mesh.count = 0;
         scene.add(mesh);
     }
 
+    function prepare(width, height, version) {
+        const nextField = `${version}:${width}:${height}`;
+        if (nextField === fieldKey) return;
+        field = planRainPuddleField({ width, height }, 1, { surface, roof, terrainType });
+        fieldKey = nextField;
+    }
+
     return {
+        warm(version) {
+            const { width, height } = bounds();
+            prepare(width, height, version);
+            if (!field.length) return;
+            ensureCapacity(field.length);
+        },
         update(strength, version, dt) {
             rippleTime.value = (rippleTime.value + dt) % 20;
             const { width, height } = bounds();
             const nextKey = `${version}:${width}:${height}:${strength}`;
             if (key === nextKey) return;
             key = nextKey;
-            pools = planRainPuddles({ width, height }, strength, { surface, roof, terrainType });
+            prepare(width, height, version);
+            pools = activePools(field, strength);
             joined = 0;
             joinSample = null;
             impactRows.length = 0;

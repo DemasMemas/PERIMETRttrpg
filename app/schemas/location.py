@@ -1,4 +1,4 @@
-from marshmallow import Schema, fields, validate, post_dump
+from marshmallow import Schema, fields, validate, post_dump, validates
 from app.utils.defaults import default_location_lighting
 
 class LocationCreateSchema(Schema):
@@ -56,6 +56,11 @@ class LocationObjectSchema(Schema):
     tile_x = fields.Int()
     tile_y = fields.Int()
     properties = fields.Dict()
+
+    @validates('properties')
+    def validate_properties(self, properties, **kwargs):
+        from app.services.location_radiation import validate_source
+        validate_source(properties)
 
 
 def public_location_objects(value, *, reveal_stashes=False):

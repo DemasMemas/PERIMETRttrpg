@@ -1,6 +1,7 @@
 """Переносной свет: питание, подготовка, оплачиваемое переключение и луч."""
 from copy import deepcopy
 import math
+from types import SimpleNamespace
 from uuid import uuid4
 
 from sqlalchemy.orm.attributes import flag_modified
@@ -8,7 +9,7 @@ from sqlalchemy.orm.attributes import flag_modified
 from app.extensions import db
 from app.models import LobbyCharacter, LocationCharacter, LocationCombatState, LocationObject, Location
 from app.services.exceptions import ValidationError, PermissionDenied, ConflictError, NotFoundError
-from app.services.held_items import items as held_items
+from app.services.held_items import SIDES, hand_layout, items as held_items
 from app.services.transaction import atomic_operation
 from app.services.action_journal import journaled
 from app.services import power_cells
@@ -16,6 +17,7 @@ from app.utils.defaults import CHARACTER_SIGHT_RANGE
 
 BEAM_RANGE = CHARACTER_SIGHT_RANGE
 BEAM_END_WIDTH=5
+NVG_VIEW_TANGENT = math.tan(math.radians(58 / 2))
 
 def mount_height(mount,posture='standing'):
     values={'head':(1.65,1.15,.32),'belt':(1,.65,.22)}.get(mount,(1.2,.8,.28))
@@ -30,6 +32,7 @@ def mount_forward(mount, posture='standing'):
 NAMES={'фонарик':'hand','улучшенный фонарик':'improved','налобный фонарик':'head','налобный фонарь':'head'}
 GLOW_COLORS = {'#dcf0aa', '#f9666b', '#68beff', '#ffd265'}
 DEFAULT_GLOW_COLOR = '#dcf0aa'
+PDA_SCREEN_COLOR = '#b6ded0'
 
 
 def glow(item):
@@ -67,7 +70,7 @@ def definition(item):
     if attrs.get('flashlight') or (str((item or {}).get('name') or '').strip().casefold()=='фонарик'
             and ((item or {}).get('category')=='weapon_module' or (item or {}).get('slotType')=='handguard')):kind='module'
     if glow(item):return 'glow'
-    if str((item or {}).get('name') or '').strip().casefold()=='кпк':return 'pda'
+    if attrs.get('device_kind') == 'pda' or str(attrs.get('catalog_name') or (item or {}).get('name') or '').strip().casefold()=='кпк':return 'pda'
     return kind if kind in {'hand','improved','head','module'} else None
 
 
@@ -104,49 +107,98 @@ def nvg_on(item):
     return item.get('active',True) and item.get('enabled',True) and not item.get('raised',False)
 
 
-def _light_model(data, path, item, mount):
-    from app.services.equipment_modifications import visor_light_mount
+def head_light_mount(data, path, item):
+    from app.services.equipment_modifications import helmet_light_mount, visor_light_mount
+    from app.services.helmet_compatibility import has_rigid_shell
 
-    if mount in (None, 'head') and item.get('slotType') == 'light' and visor_light_mount(data, path):
-        return 'flashlight_visor'
-    kind = definition(item)
-    if mount == 'head' and kind == 'head':
+    if helmet_light_mount(data, path, item):
+        return 'headlamp_shroud'
+    if visor_light_mount(data, path):
+        return 'headlamp_visor' if definition(item) == 'head' else 'flashlight_visor'
+    installed = path and path[-2] == 'installedModules'
+    if not installed and definition(item) == 'head' and not has_rigid_shell(
+            (data.get('equipment') or {}).get('helmet')):
         return 'headlamp'
+    return None
+
+
+def _light_model(data, path, item, mount, hand=None):
+    if mount == 'head' or mount is None and item.get('slotType') == 'light' and path[-2] == 'installedModules':
+        return head_light_mount(data, path, item)
+
+    kind = definition(item)
     if mount not in {'hand', 'belt'} or kind not in {'glow', 'hand', 'improved', 'head'}:
         return None
     if mount == 'belt' and not belt_light_mount(data, path, item):
         return None
     shape = ('his' if glow_range(item) == 8 else 'glowstick') if kind == 'glow' else 'flashlight'
-    return f'{shape}_{mount}'
+    suffix = '_left' if mount == 'hand' and hand == 'left' else ''
+    return f'{shape}_{mount}{suffix}'
 
 
-def equipped_device_visuals(data, active_sources):
-    """Публичные модели подготовленного света и установленных ПНВ."""
+def _light_hands(data, prepared, actor):
+    hands = {binding['id']: binding.get('hand') for binding in prepared
+             if binding.get('mount') == 'hand' and binding.get('id')}
+    if any(side not in SIDES for side in hands.values()):
+        # Для старых сохранений используем то же распределение, что и в инвентаре.
+        hands.update((entry['item']['id'], entry['sides'][0])
+                     for entry in hand_layout(data, actor) if entry['kind'] == 'light')
+    return hands
+
+
+def validate_worn_headlamp(current, updated):
+    from app.services.helmet_compatibility import has_rigid_shell
+    if has_rigid_shell((current.get('equipment') or {}).get('helmet')) or not has_rigid_shell(
+            (updated.get('equipment') or {}).get('helmet')):
+        return
+    worn = {binding.get('id') for binding in bindings(current) if binding.get('mount') == 'head'}
+    if any(item.get('id') in worn and definition(item) == 'head' and path[-2] != 'installedModules'
+           for path, item in walk(updated)):
+        raise ValidationError('Сначала снимите налобный фонарь с ремешком')
+
+
+def equipped_device_visuals(data, active_sources, *, actor=None, objects=None, jammers=None):
+    """Публичные модели подготовленных и установленных приборов."""
     from app.services.equipment_modifications import helmet_module_available
 
     active = {source['id']: source for source in active_sources if not source.get('ignition_aura')}
     prepared = {binding.get('id'): binding for binding in bindings(data) if binding.get('id')}
+    hands = _light_hands(data, prepared.values(), actor)
     helmet = (data.get('equipment') or {}).get('helmet')
     has_helmet_modules = isinstance(helmet, dict) and bool(helmet.get('installedModules'))
     models = {}
     if prepared or has_helmet_modules:
         for path, item in walk(data):
             binding = prepared.get(item.get('id'), {})
-            if not (model := _light_model(data, path, item, binding.get('mount'))):
+            if not (model := _light_model(data, path, item, binding.get('mount'), hands.get(item.get('id')))):
                 continue
             source = active.get(item.get('id'))
             models[model] = source.get('color', '#ffe5b5') if source else None
 
     if has_helmet_modules:
-        for path, item in nvg_items(data):
-            if not helmet_module_available(data, path):
-                continue
+        mounted = [item for path, item in nvg_items(data) if helmet_module_available(data, path)]
+        active_nvg = None
+        if any(nvg_on(item) and (item.get('lightPower') or {}).get('uses_left', 10) > 0 for item in mounted):
+            from app.services.artifact_jamming import for_actor
+            from app.services.weapon_modules import active_nvg_module
+            jammed_by = for_actor(actor, sources=jammers, objects=objects) if actor is not None else None
+            active_nvg = active_nvg_module(data, jammed_by=jammed_by)
+        for item in mounted:
             name = str((item.get('attributes') or {}).get('source_name') or item.get('name') or '').casefold()
             model = next((key for word, key in (
                 ('пнв-1п', 'pnv1p'), ('сидр', 'sidr'), ('supernova', 'supernova'),
             ) if word in name), None)
             if model:
-                models[model + ('_raised' if item.get('raised') else '')] = None
+                models[model + ('_raised' if item.get('raised') else '')] = '#9ee867' if item is active_nvg else None
+    if (pda := held_pda(data)) is not None:
+        from app.services.artifact_effects import device_block_reason
+        from app.services.artifact_jamming import for_actor
+
+        status = pda_state(pda)
+        jammed_by = for_actor(actor, sources=jammers, objects=objects) if actor is not None else None
+        powered = status['on'] and status['charge_percent'] > 0 and not device_block_reason(
+            data, pda, jammed_by=jammed_by)
+        models['pda_hand'] = PDA_SCREEN_COLOR if powered else None
     return models
 
 
@@ -213,8 +265,12 @@ def preserve(current,incoming):
 
 
 def held_hand(data):
-    ids={item.get('id') for _,item in walk(data)}
-    return bool(held_pda(data) or dynamo_device(data)) or any(binding.get('mount')=='hand' and binding.get('id') in ids for binding in bindings(data))
+    return bool(occupied_hands(data))
+
+
+def occupied_hands(data):
+    return len({side for entry in hand_layout(data) if entry['kind'] in {'light', 'heldPda', 'pdaDynamo'}
+                for side in entry['sides']})
 
 
 def belt_light_mount(data,path,item=None):
@@ -236,7 +292,9 @@ def belt_light_items(data):
 
 def held_pda(data):
     identity=(((data.get('health') or {}).get('combatMeta') or {}).get('heldPda') or {}).get('id')
-    return next((item for _,item in walk(data) if identity and item.get('id')==identity and definition(item)=='pda'),None)
+    if not identity:
+        return None
+    return next((item for _,item in walk(data) if item.get('id')==identity and definition(item)=='pda'),None)
 
 
 def dynamo_device(data):
@@ -339,7 +397,7 @@ def _advance_power(state,binding,seconds,battle_end):
 
 
 def advance(data,seconds=0,*,battle_end=False):
-    items={item.get('id'):item for _,item in walk(data)}
+    items={item.get('id'):(path,item) for path,item in walk(data)}
     from app.services.equipment_care import advance as advance_care
     changed=advance_care(data,seconds)
     from app.services.electronics import advance as advance_electronics
@@ -347,18 +405,19 @@ def advance(data,seconds=0,*,battle_end=False):
     changed=advance_glow(data,seconds) or changed
     changed=advance_pda(data,seconds) or changed
     for binding in bindings(data):
-        item=items.get(binding.get('id'))
+        path,item=items.get(binding.get('id'),(None,None))
         if not item:continue
-        if binding.get('mount')=='belt' and binding.get('on'):
-            path=next((path for path,entry in walk(data) if entry.get('id')==binding.get('id')),None)
-            if not belt_light_mount(data,path,item):binding['on']=False;changed=True
+        mount = binding.get('mount')
+        if binding.get('on') and (mount == 'belt' and not belt_light_mount(data,path,item)
+                                 or mount == 'head' and not head_light_mount(data,path,item)):
+            binding['on']=False;changed=True
         if glow(item) or definition(item)=='pda':continue
         state=power(item);before=deepcopy((state,binding))
         _advance_power(state,binding,seconds,battle_end)
         if 'scheduled_on' in state:state['scheduled_on']=binding.get('on',False)
         changed=changed or before!=(state,binding)
     bound_ids={entry.get('id') for entry in bindings(data)}
-    for identity,item in items.items():
+    for identity,(_,item) in items.items():
         if identity in bound_ids or not (item.get('lightPower') or {}).get('scheduled_on'):continue
         status=power(item);before=deepcopy(status);binding={'on':True}
         _advance_power(status,binding,seconds,battle_end)
@@ -384,6 +443,12 @@ def advance(data,seconds=0,*,battle_end=False):
         if (item.get(state_key) or {}).get(charge_key) == 0:
             changed = power_cells.eject(data, item, 0) or changed
     return changed
+
+
+def used_in_battle(data):
+    return any(binding.get('battle_used') for binding in bindings(data)) or any(
+        (item.get('lightPower') or {}).get('battle_used') for _, item in nvg_items(data)
+    )
 
 
 def start_battle(data):
@@ -451,8 +516,10 @@ def ready_sources(actor,*,objects=None,jammers=None):
             'ignition_aura':True,'range':radius,'mount_height':height,
             'x':actor.pos_x+.5,'z':actor.pos_y+.5,'floor_level':actor.floor_level or 0,
             'y':CombatService.physical_position(actor,objects=objects)['height']+height})
-    active=[binding for binding in bindings(data) if binding.get('on')]
+    prepared = bindings(data)
+    active=[binding for binding in prepared if binding.get('on')]
     if not active:return result
+    hands = _light_hands(data, prepared, actor)
     jammed_by=for_actor(actor,sources=jammers,objects=objects)
     items = {item.get('id'): (path, item) for path, item in walk(data)}
     weapons=data.get('weapons') or [];primary=actor.drawn_weapon_index
@@ -464,19 +531,20 @@ def ready_sources(actor,*,objects=None,jammers=None):
         elif (item.get('lightPower') or {}).get('uses_left',10)<=0:continue
         mount=binding.get('mount')
         if mount=='belt' and not belt_light_mount(data,path,item):continue
-        if mount=='head' and item.get('slotType')=='light':
-            from app.services.equipment_modifications import visor_light_mount
-            if not visor_light_mount(data,path):continue
+        if mount == 'head' and not head_light_mount(data, path, item):
+            continue
         if mount in {'weapon','taped'} and not (type(primary) is int and 0<=primary<len(weapons)
                 and weapons[primary].get('id')==binding.get('weapon_id')):continue
         facing=math.hypot(actor.facing_x or 0,actor.facing_y or 0) or 1
         radial=glow(item)
         forward = mount_forward(mount, actor.posture) if not radial else 0
-        model = _light_model(data, path, item, mount)
+        hand = (hands.get(binding['id']) or 'right') if mount == 'hand' else None
+        model = _light_model(data, path, item, mount, hand)
         result.append({'id':binding['id'],'mount':mount,'improved':definition(item)=='improved' or radial,
             'radial':radial,'range':glow_range(item) if radial else BEAM_RANGE,'end_width':BEAM_END_WIDTH,'mount_height':mount_height(mount,actor.posture),
             **({'color': glow_color(item)} if radial else {}),
             **({'visual_model': model} if model else {}),
+            **({'hand': hand} if hand else {}),
             'x':actor.pos_x+.5+forward*(actor.facing_x or 0)/facing,
             'z':actor.pos_y+.5+forward*(actor.facing_y or 0)/facing,
             'y':CombatService.physical_position(actor,objects=objects)['height']+
@@ -524,9 +592,10 @@ def active_his_sources(location_id):
     return result
 
 
-def covers(actor,target,*,objects=None,jammers=None):
+def covers(actor,target,*,objects=None,jammers=None,sources=None):
     from app.services.combat import CombatService
-    sources=ready_sources(actor,objects=objects,jammers=jammers)
+    if sources is None:
+        sources=ready_sources(actor,objects=objects,jammers=jammers)
     if actor.id==target.id:return [source for source in sources if source.get('ignition_aura')]
     if not sources:return []
     # Проверка тела и перекрытий использует действующую геометрию света/взрывов.
@@ -555,10 +624,68 @@ def covers(actor,target,*,objects=None,jammers=None):
     return visible
 
 
-def illumination(target,*,actors=None,objects=None,jammers=None):
+def _flashlight_view(target, source, eye_height):
+    """Строгая доля луча в оптике и отдельный визуальный ореол у её края."""
+    fx, fz = target.facing_x or 0, target.facing_y or 0
+    length = math.hypot(fx, fz)
+    fx, fz = (fx / length, fz / length) if length else (0, 1)
+    dx, dz = source['x'] - target.pos_x - .5, source['z'] - target.pos_y - .5
+    depth = dx * fx + dz * fz
+    if depth <= 0:
+        return 0, 0
+    screen_x = (dx * fz - dz * fx) / depth
+    screen_y = (source['y'] - eye_height) / depth
+    radius = source['end_width'] / (2 * source['range'])
+    distance = math.hypot(screen_x, screen_y)
+    view = NVG_VIEW_TANGENT
+    # У близкого источника ореол виден немного дальше границы самого луча.
+    halo = max(0, min(1, (view + radius + .22 - distance) / .22))
+    spill = .42 * halo * halo * max(0, 1 - depth / 7)
+    if distance >= view + radius:
+        return 0, spill
+    if distance <= abs(view - radius):
+        return min(1, (view / radius)**2), spill
+    # Площадь пересечения двух кругов равна сумме двух круговых сегментов.
+    a = math.acos(max(-1, min(1, (distance**2 + radius**2 - view**2) / (2 * distance * radius))))
+    b = math.acos(max(-1, min(1, (distance**2 + view**2 - radius**2) / (2 * distance * view))))
+    area = radius**2 * (a - math.sin(2 * a)/2) + view**2 * (b - math.sin(2 * b)/2)
+    return area / (math.pi * radius**2), spill
+
+
+def _night_vision_flashlight(target, source, eye_height, objects):
+    from app.services.combat import CombatService
+
+    dx, dz = target.pos_x + .5 - source['x'], target.pos_y + .5 - source['z']
+    fx, fz = source['facing_x'] or 0, source['facing_y'] or 0
+    facing = math.hypot(fx, fz)
+    if not facing or math.hypot(dx, eye_height - source['y'], dz) > source['range']:
+        return None
+    depth = (dx * fx + dz * fz) / facing
+    if depth <= 0:
+        return None
+    # Проверяем направление от линзы. Ближний край учитывает ширину лица.
+    side = abs(dx * fz - dz * fx) / facing
+    width = depth * source['end_width'] / (2 * source['range'])
+    if side >= width + .13:
+        return None
+    coverage, spill = _flashlight_view(target, source, eye_height)
+    strength = max(coverage, spill) * min(1, (width + .13 - side) / .13)
+    if strength <= 0:
+        return None
+    emitter = SimpleNamespace(pos_x=source['x'] - .5, pos_y=source['z'] - .5, floor_level=source['floor_level'])
+    if CombatService._cover_analysis(target.location_id, emitter, target, objects=objects,
+                                    eye_ray=(source['y'], eye_height))['zones'].get('point'):
+        return None
+    return {
+        'coverage': coverage, 'strength': strength, 'centered_beam': side <= width,
+        'id': source['id'], 'x': source['x'], 'y': source['y'], 'z': source['z'],
+    }
+
+
+def illumination(target,*,actors=None,objects=None,jammers=None,nvg=False,combat_state=None):
     from app.services.combat import CombatService
     if not getattr(target,'location_id',None) or not getattr(target,'location',None):
-        return {'lit':False,'penalty':None,'base_dark':False,'direct_beam':False}
+        return {'lit':False,'penalty':None,'base_dark':False,'direct_beam':False,'nvg_glare':None,'nvg_blindness':0}
     lights=[]
     if actors is None:
         from app.services.artifact_jamming import local_sources
@@ -566,11 +693,31 @@ def illumination(target,*,actors=None,objects=None,jammers=None):
         jammers=local_sources(target.location_id,actors) if jammers is None else jammers
     scene_objects=objects if objects is not None else LocationObject.query.filter_by(location_id=target.location_id).all()
     direct_beam = False
+    glare = None
+    blindness = 0
+    participants = set(combat_state.turn_order or []) if combat_state and combat_state.status == 'active' else set()
+    eye_height = None
     for actor in actors:
-        incoming = covers(actor,target,objects=scene_objects,jammers=jammers)
+        sources = ready_sources(actor, objects=scene_objects, jammers=jammers)
+        incoming = covers(actor, target, objects=scene_objects, sources=sources)
         lights.extend(incoming)
-        if any(not source.get('radial') for source in incoming):
-            direct_beam |= CombatService._is_in_facing_arc(target, actor.pos_x, actor.pos_y)
+        if any(not source['radial'] for source in incoming) and CombatService._is_in_facing_arc(target, actor.pos_x, actor.pos_y):
+            direct_beam = True
+        if not nvg or actor.id == target.id or actor.gm_hidden:
+            continue
+        for source in sources:
+            if source.get('radial'):
+                continue
+            if eye_height is None:
+                eye_offset = {'sitting': 1.05, 'prone': .35}.get(target.posture, 1.65)
+                eye_height = CombatService.physical_position(target, objects=scene_objects)['height'] + eye_offset
+            exposure = _night_vision_flashlight(target, source, eye_height, scene_objects)
+            if exposure is None:
+                continue
+            if glare is None or exposure['strength'] > glare['strength']:
+                glare = exposure
+            if exposure['centered_beam'] and exposure['coverage'] >= .5 and actor.id in participants and target.id in participants:
+                blindness = 100
     from app.services.lighting_rules import _light_path_open
     for source in ground_sources(target.location_id,scene_objects):
         if source['floor_level']!=(target.floor_level or 0):continue
@@ -578,7 +725,7 @@ def illumination(target,*,actors=None,objects=None,jammers=None):
             (source['x'],source['z']),(target.pos_x+.5,target.pos_y+.5),scene_objects):lights.append(source)
     return {'lit':bool(lights),'penalty':0 if any(light['improved'] for light in lights) else 3 if lights else None,
         'base_dark':CombatService._is_dark_at_character(target.location,target,objects=scene_objects),
-        'direct_beam':direct_beam}
+        'direct_beam':direct_beam, 'nvg_glare':glare, 'nvg_blindness':blindness}
 
 
 def shooting(actor,target,fire_mode):
@@ -591,13 +738,14 @@ def shooting(actor,target,fire_mode):
     jammed_by=for_actor(actor,sources=jammers,objects=scene_objects)
     nvg=uses_nvg(actor.character.data or {},jammed_by=jammed_by)
     light=illumination(target,actors=people,objects=scene_objects,jammers=jammers)
-    incoming=illumination(actor,actors=people,objects=scene_objects,jammers=jammers)
+    state = LocationCombatState.query.filter_by(location_id=actor.location_id).first() if nvg else None
+    incoming=illumination(actor,actors=people,objects=scene_objects,jammers=jammers,nvg=nvg,combat_state=state)
     facing=incoming['direct_beam']
-    penalty=(1 if fire_mode=='aimed' else 3) if facing else 0
+    penalty=(1 if fire_mode=='aimed' else 3) if facing and not nvg else 0
     from app.services.lighting_rules import world_is_dark
     dark=world_is_dark(actor.location.lobby.game_time_minutes) or CombatService._is_dark_at_character(actor.location,actor,objects=scene_objects) or light['base_dark']
     return {'accuracy':-penalty if dark else 0, 'lit':light['lit'], 'improved':light['penalty']==0,
-        'blinded':bool(dark and nvg and facing), 'jammed_by':jammed_by}
+        'blinded':bool(incoming['nvg_blindness']), 'jammed_by':jammed_by}
 
 
 def ergonomics(actor,weapon):
@@ -619,18 +767,38 @@ def missing_templates(existing,subcategory=None):
         if name.casefold() not in names]
 
 
+def hand_action_cost(data, path, item, *, ignition=False, hand=None, actor=None):
+    from app.services.held_items import SIDES, switch_cost, validate_take
+    from app.services.inventory_access import calculate_inventory_access
+
+    identity = item.get('id')
+    meta = ((data.get('health') or {}).get('combatMeta') or {})
+    sides = SIDES if definition(item) == 'pda' else validate_take(data, actor, hand=hand)
+    if identity and (meta.get('heldPda') or {}).get('id') == identity:
+        return 0
+    if identity and (meta.get('pdaDynamo') or {}).get('id') == identity:
+        return switch_cost(data, identity, sides=sides, actor=actor)
+    binding = next((entry for entry in bindings(data) if entry.get('id') == identity), None)
+    if binding and binding.get('mount') == 'hand':
+        # Перекладывание не требует повторно доставать уже удерживаемый прибор.
+        return (1 if ignition or binding.get('hand', 'right') != sides[0] else 0) + switch_cost(data, identity, sides=sides, actor=actor)
+    retrieval = int(calculate_inventory_access(data, path, item)['retrieval_action_points'])
+    return (1 + retrieval if ignition else max(1, retrieval)) + switch_cost(data, identity, sides=sides, actor=actor)
+
+
 @journaled(kind='portable_light')
 @atomic_operation
 def operate(character_id,user_id,payload):
     from app.services.character import CharacterService
     from app.services.combat import CombatService
     from app.services.inventory_access import calculate_inventory_access
-    if not isinstance(payload,dict) or set(payload)-{'operation','path','mount','weapon_index','character_revision','battery_path','source_id','book_path','enabled','profile','color'}:
+    from app.services.held_items import stow_for_switch, stow_weapons, validate_take
+    if not isinstance(payload,dict) or set(payload)-{'operation','path','mount','weapon_index','character_revision','battery_path','source_id','book_path','enabled','profile','color','hand'}:
         raise ValidationError('Некорректные параметры фонаря')
     color = payload.get('color')
     if 'color' in payload and (payload.get('operation') != 'ignite' or not isinstance(color, str) or color not in GLOW_COLORS):
         raise ValidationError('Выберите цвет до активации источника света')
-    character=db.session.get(LobbyCharacter,character_id)
+    character=LobbyCharacter.query.filter_by(id=character_id).with_for_update().populate_existing().first()
     if not character:raise NotFoundError('Персонаж не найден')
     CharacterService.check_access(character,user_id,edit=True)
     if type(payload.get('character_revision')) is not int or payload['character_revision']!=character.revision:raise ConflictError()
@@ -638,12 +806,10 @@ def operate(character_id,user_id,payload):
     selected=next((item for item_path,item in [*walk(data),*nvg_items(data)] if item_path==path),None)
     if not selected:raise ValidationError('Фонарь перемещён или отсутствует')
     if 'source_id' in payload and selected.get('id')!=payload['source_id']:raise ConflictError('Фонарь перемещён. Выберите его заново.')
-    models=LocationCharacter.query.join(LocationCombatState,LocationCombatState.location_id==LocationCharacter.location_id).filter(
-        LocationCharacter.character_id==character_id,LocationCombatState.status=='active').all()
-    if len(models)>1:raise ValidationError('Персонаж участвует в нескольких боях')
-    actor=models[0] if models else None
+    active = CombatService.active_combat_placements({character_id}, for_update=True)
+    if len(active)>1:raise ValidationError('Персонаж участвует в нескольких боях')
+    actor, state = active[0] if active else (None, None)
     if actor:
-        state=LocationCombatState.query.filter_by(location_id=actor.location_id).one()
         is_gm=CombatService._ensure_access(actor.location,user_id)
         if state.current_location_character_id!=actor.id or not CombatService._can_end_turn_for_character(actor,user_id,is_gm=is_gm):
             raise PermissionDenied('Фонарём можно управлять только в свой ход')
@@ -652,6 +818,8 @@ def operate(character_id,user_id,payload):
     selected.setdefault('id',str(uuid4()));states=data.setdefault('health',{}).setdefault('combatMeta',{}).setdefault('portableLights',[])
     binding=next((item for item in states if item['id']==selected['id']),None)
     operation=payload.get('operation');cost=0
+    hand_switch = ()
+    hand = payload.get('hand')
     from app.services.electronics import burned
     if burned(selected) and operation not in {'prepare','stow','pda_hold','pda_stow','pda_dynamo_stop'}:
         raise ValidationError('Прибор сгорел: использование и ремонт невозможны')
@@ -665,8 +833,9 @@ def operate(character_id,user_id,payload):
         require_device_available(data,selected,jammed_by=for_character(character,actor=actor))
     if definition(selected)=='dosimeter':
         if selected.get('quantity',1)!=1:raise ValidationError('Разделите стопку дозиметров')
-        from app.services.electronics import state as device_state,DOSIMETER_SECONDS
+        from app.services.electronics import state as device_state,battery_duration
         dose_power=device_state(selected)
+        dose_duration=battery_duration(selected)
         if operation=='dosimeter_toggle':
             if not dose_power['on'] and dose_power['remaining_seconds']<=0:raise ValidationError('Сначала замените батарейку дозиметра')
             dose_power['on']=not dose_power['on'];cost=1 if actor else 0
@@ -677,8 +846,8 @@ def operate(character_id,user_id,payload):
                 if not CombatService._has_usable_free_hand(actor):raise ValidationError('Для замены батарейки нужна свободная рука')
                 cost=3+int(calculate_inventory_access(data,payload['battery_path'],battery)['retrieval_action_points'])
             charge = power_cells.swap(data, selected, payload['battery_path'],
-                dose_power['remaining_seconds'] * 100 / DOSIMETER_SECONDS)
-            dose_power['remaining_seconds'] = DOSIMETER_SECONDS * charge / 100
+                dose_power['remaining_seconds'] * 100 / dose_duration)
+            dose_power['remaining_seconds'] = dose_duration * charge / 100
         else:raise ValidationError('Выберите действие дозиметра')
         if actor and actor.action_points_current<cost:raise ValidationError('Недостаточно ОД для дозиметра')
         selected['deviceState']=dose_power
@@ -694,6 +863,8 @@ def operate(character_id,user_id,payload):
             from app.services.pda_profiles import switch,active,require_owner
             from app.services.pda_accounts import _assign,account_for_device
             require_owner(selected, character.id)
+            from app.services.pda_heartbeat import linked
+            if not linked(character.lobby_id, selected, character.id):raise ValidationError('КПК заблокирован датчиком сердцебиения')
             if not status['on'] or status['charge_percent']<=0:raise ValidationError('Включите заряженный КПК')
             cost=3 if actor and active(selected)!=payload.get('profile') else 0
             if actor and actor.action_points_current<cost:raise ValidationError('Недостаточно ОД для переключения профиля')
@@ -712,17 +883,15 @@ def operate(character_id,user_id,payload):
             if operation=='pda_stow':
                 if (meta.get('heldPda') or {}).get('id')!=selected['id']:raise ValidationError('Этот КПК не находится в руке')
                 meta.pop('heldPda',None);cost=1 if actor else 0
+                if selected in held_items(data):
+                    from app.services.held_items import store_held
+                    store_held(data, selected)
             elif (meta.get('heldPda') or {}).get('id')!=selected['id']:
-                same_dynamo=(meta.get('pdaDynamo') or {}).get('id')==selected['id']
-                from app.services.weapon_grip import functional_arms
-                present=actor or LocationCharacter.query.filter_by(character_id=character_id).first()
-                if not same_dynamo:
-                    if held_hand(data):raise ValidationError('Рука уже занята переносным прибором')
-                    if present and not CombatService._has_usable_free_hand(present):raise ValidationError('Для КПК нужна свободная рука')
-                    if not present and functional_arms(data)-int(bool(meta.get('heldWaterItem')))-int(bool(meta.get('bodyTransport')))-len(held_items(data))<1:raise ValidationError('Для КПК нужна свободная рука')
-                else:meta.pop('pdaDynamo',None)
+                hand_switch = validate_take(data, actor, required_hands=2)
+                cost = hand_action_cost(data, path, selected, actor=actor) if actor else 0
+                stow_for_switch(data, selected['id'], sides=hand_switch, actor=actor)
+                meta.pop('pdaDynamo', None)
                 meta['heldPda']={'id':selected['id']}
-                cost=max(1,int(calculate_inventory_access(data,path,selected)['retrieval_action_points'])) if actor and not same_dynamo else 0
         elif operation=='pda_jammer':
             from app.services.equipment_modifications import installed
             if not any(mod.get('ruleId')=='pda-b16' for mod in installed(selected)):raise ValidationError('На КПК нет глушилки')
@@ -786,12 +955,17 @@ def operate(character_id,user_id,payload):
             if not power_cells.usable(battery):
                 raise ValidationError('Выберите заряженную батарейку для КПК')
             if actor:
-                if not CombatService._has_usable_free_hand(actor):
+                if held_pda(data) is selected:
+                    validate_take(data, actor, required_hands=2)
+                elif not CombatService._has_usable_free_hand(actor):
                     raise ValidationError('Для замены батарейки нужна свободная действующая рука')
                 cost=3+int(calculate_inventory_access(data,payload['battery_path'],battery)['retrieval_action_points'])
             status['charge_percent'] = power_cells.swap(data, selected, payload['battery_path'], status['charge_percent'])
         if actor and actor.action_points_current<cost:
-            raise ValidationError('Недостаточно ОД для КПК')
+            raise ValidationError(f'Недостаточно ОД для КПК: нужно {cost}')
+        if hand_switch:
+            stow_weapons(data, [actor] if actor else LocationCharacter.query.filter_by(character_id=character_id).all(),
+                         sides=hand_switch, actor=actor)
         selected['pdaState']=status
         if actor:actor.action_points_current-=cost
         character.data=data;flag_modified(character,'data')
@@ -802,7 +976,7 @@ def operate(character_id,user_id,payload):
         if path[:3]!=['equipment','helmet','installedModules'] or operation not in {'toggle','battery'}:
             raise ValidationError('Выберите установленный ПНВ и переключение или замену батарейки')
         from app.services.equipment_modifications import helmet_module_available
-        if operation=='toggle' and not nvg_on(selected) and not helmet_module_available(data,path):
+        if operation=='toggle' and not helmet_module_available(data,path):
             raise ValidationError('Сначала снимите ПНВ с разрушенного крепления')
         binding={'on':bool(nvg_on(selected)),**{key:power(selected)[key] for key in ('period_used','battle_used') if key in power(selected)}}
     if glow(selected) and operation not in {'ignite','prepare','stow'}:
@@ -816,15 +990,15 @@ def operate(character_id,user_id,payload):
         if not mounted and path[0]!='inventory':raise ValidationError('Выберите источник света в инвентаре')
         if not LocationCharacter.query.filter_by(character_id=character_id).first():
             raise ValidationError('Активировать источник света можно на подлокации')
-        from app.services.weapon_grip import functional_arms
-        meta=data.get('health',{}).get('combatMeta',{})
-        primary=actor.drawn_weapon_index if actor else data.get('activeWeaponIndex')
-        armed=type(primary) is int and 0<=primary<len(data.get('weapons') or [])
-        held_light_or_device = held_hand(data)
-        free_arms = functional_arms(data) - len(held_items(data)) - int(held_light_or_device)
-        if ((held_light_or_device and not mounted) or free_arms < (2 if armed or meta.get('heldWaterItem') else 1)
-                or meta.get('bodyTransport') or meta.get('secondaryWeaponId') or actor and actor.grapple_target_id):
-            raise ValidationError('Для источника света нужна свободная действующая рука')
+        if mounted:
+            validate_take(data, actor)
+            if actor and not CombatService._has_usable_free_hand(actor):
+                raise ValidationError('Для источника света нужна свободная действующая рука')
+            cost = 1 if actor else 0
+        else:
+            hand_switch = validate_take(data, actor, hand=hand)
+            cost = hand_action_cost(data, path, selected, ignition=True, hand=hand_switch[0], actor=actor) if actor else 0
+            stow_for_switch(data, selected['id'], sides=hand_switch, actor=actor)
         from app.services.magazine import inventory_slot
         parent,index=inventory_slot(data,path)
         if not mounted:
@@ -836,12 +1010,12 @@ def operate(character_id,user_id,payload):
         if mounted:
             binding['on'] = True
         else:
-            states.append({'id':selected['id'],'mount':'hand','on':True})
-        cost=(1 if mounted else 1+int(calculate_inventory_access(data,path,parent[index])['retrieval_action_points'])) if actor else 0
+            states.append({'id':selected['id'],'mount':'hand','on':True,'hand':hand_switch[0]})
     if operation=='prepare':
         mount=payload.get('mount') or ('head' if definition(selected)=='head' else 'weapon' if definition(selected)=='module' else 'hand')
         previous=binding
-        remount=bool(previous and previous.get('mount')=='hand' and mount=='belt')
+        remount=bool(previous and previous.get('mount') in {'hand','belt'}
+                     and mount in {'hand','belt'} and (mount=='hand' or previous.get('mount')=='hand'))
         if binding and not remount:raise ValidationError('Фонарь уже подготовлен')
         if mount not in {'hand','head','weapon','taped','belt'}:raise ValidationError('Выберите крепление фонаря')
         if mount=='belt':
@@ -854,8 +1028,11 @@ def operate(character_id,user_id,payload):
         if actor and mount in {'head','taped'}:
             if not CombatService._has_usable_free_hand(actor):raise ValidationError('Для крепления нужна свободная действующая рука')
             cost=1+int(calculate_inventory_access(data,path,selected)['retrieval_action_points'])
-        from app.services.equipment_modifications import visor_light_mount
-        if mount=='head' and definition(selected)!='head' and not visor_light_mount(data,path):raise ValidationError('Для головы нужен налобный фонарь или крепление на забрале')
+        if mount == 'head':
+            if not head_light_mount(data, path, selected):
+                raise ValidationError('На шлем фонарь ставится только на «Крепление для ПНВ» или «Систему креплений» забрала')
+            if any(entry.get('mount') == 'head' for entry in states):
+                raise ValidationError('Сначала снимите другой налобный фонарь')
         if definition(selected)=='module' and mount!='weapon':raise ValidationError('Оружейный модуль крепится к оружию')
         glow_active = False
         if glow(selected):
@@ -875,26 +1052,12 @@ def operate(character_id,user_id,payload):
             if mount=='weapon' and path[:3]!=['weapons',index,'installedModules']:raise ValidationError('Фонарь должен быть установлен модулем этого оружия')
             weapons[index].setdefault('id',str(uuid4()));binding['weapon_id']=weapons[index]['id']
         if mount=='hand':
-            from app.services.weapon_grip import functional_arms
-            if not actor and not glow(selected):
-                items={item.get('id'):item for _,item in walk(data)}
-                replaced=[entry for entry in states if entry.get('mount')=='hand'
-                    and definition(items.get(entry.get('id'),{})) in {'hand','improved'}]
-                if replaced:
-                    binding['on']=any(entry.get('on') for entry in replaced) and power(selected)['uses_left']>0
-                    for entry in replaced:
-                        old=items[entry['id']]
-                        if 'scheduled_on' in power(old):power(old)['scheduled_on']=False
-                    states[:]=[entry for entry in states if entry not in replaced]
-            primary=actor.drawn_weapon_index if actor else data.get('activeWeaponIndex')
-            armed=type(primary) is int and 0<=primary<len(data.get('weapons') or [])
-            meta=data.get('health',{}).get('combatMeta',{})
-            if meta.get('secondaryWeaponId') and any(item.get('id')==meta['secondaryWeaponId'] for item in data.get('weapons') or []):
-                raise ValidationError('Обе руки заняты оружием')
-            if held_hand(data) or functional_arms(data)-len(held_items(data))<(2 if armed or meta.get('heldWaterItem') else 1) or meta.get('bodyTransport') or actor and actor.grapple_target_id:
-                raise ValidationError('Для ручного фонаря нужна свободная действующая рука')
-            if armed and meta.get('heldWaterItem'):raise ValidationError('Руки заняты оружием и водой')
-            if actor:cost=max(1,int(calculate_inventory_access(data,path,selected)['retrieval_action_points']))
+            hand_switch = validate_take(data, actor, hand=hand)
+            cost = hand_action_cost(data, path, selected, hand=hand_switch[0], actor=actor) if actor else 0
+            was_lit = stow_for_switch(data, selected['id'], sides=hand_switch, actor=actor)
+            binding['hand'] = hand_switch[0]
+            if not actor and not glow(selected) and was_lit:
+                binding['on'] = not burned(selected) and power(selected)['uses_left'] > 0
         if remount:states[:]=[entry for entry in states if entry.get('id')!=selected['id']]
         states.append(binding)
         if not glow(selected):power(selected)
@@ -902,8 +1065,7 @@ def operate(character_id,user_id,payload):
         if not binding:raise ValidationError('Сначала подготовьте фонарь')
         if not binding.get('on') and binding.get('mount')=='belt' and not belt_light_mount(data,path,selected):
             raise ValidationError('Крепление на поясе недоступно')
-        from app.services.equipment_modifications import visor_light_mount
-        if not binding.get('on') and binding.get('mount')=='head' and selected.get('slotType')=='light' and not visor_light_mount(data,path):
+        if not binding.get('on') and binding.get('mount')=='head' and not head_light_mount(data,path,selected):
             raise ValidationError('Сначала снимите фонарь с разрушенного или снятого крепления')
         if not binding.get('on') and power(selected)['uses_left']<=0:raise ValidationError('Батарейка фонаря разряжена')
         cost=1 if actor else 0;binding['on']=not binding.get('on')
@@ -919,6 +1081,9 @@ def operate(character_id,user_id,payload):
             if not binding:raise ValidationError('Фонарь не подготовлен')
             if binding.get('mount')=='weapon':raise ValidationError('Оружейный модуль снимается через слот оружия')
             states[:]=[item for item in states if item['id']!=selected['id']]
+            if selected in held_items(data):
+                from app.services.held_items import store_held
+                store_held(data, selected)
         else:
             battery=CombatService._inventory_item_at_path(data,payload.get('battery_path'))
             if not power_cells.usable(battery, flashlight=True):raise ValidationError('Выберите заряженную батарейку')
@@ -931,11 +1096,16 @@ def operate(character_id,user_id,payload):
             uses = math.ceil(charge / 10)
             selected['lightPower'] = {'uses_left': uses, 'elapsed_seconds': min(599.999, max(0, uses * 600 - charge * 60))}
     elif operation!='ignite':raise ValidationError('Неизвестное действие фонаря')
-    if actor and actor.action_points_current<cost:raise ValidationError('Недостаточно ОД для фонаря')
+    if actor and actor.action_points_current<cost:raise ValidationError(f'Недостаточно ОД для фонаря: нужно {cost}')
     if nvg:
         selected['active']=binding['on'];selected['enabled']=True;selected['raised']=False
         for key in ('period_used','battle_used'):
             if key in binding:power(selected)[key]=binding[key]
+    if hand_switch:
+        if selected in held_items(data):
+            data.setdefault('health', {}).setdefault('combatMeta', {}).setdefault('heldItemHands', {})[selected['id']] = hand_switch[0]
+        stow_weapons(data, [actor] if actor else LocationCharacter.query.filter_by(character_id=character_id).all(),
+                     sides=hand_switch, actor=actor)
     if actor:actor.action_points_current-=cost
     character.data=data;flag_modified(character,'data')
     return character,actor,{'operation':operation,'action_points':cost,'source_id':selected['id']}

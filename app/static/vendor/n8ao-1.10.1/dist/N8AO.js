@@ -1491,6 +1491,7 @@ class $87431ee93b037844$export$2489f9981ab0fa82 extends (0, $5Whe3$Pass1) {
         const meshes = this.transparencyMeshes ??= [];
         const masks = this.transparencyMasks ??= [];
         const originals = this.transparencyOriginalMaterials ??= [];
+        const passMaterials = this.transparencyPassMaterials ??= new Map();
         let count = 0;
         let nonempty = 0;
         this.scene.traverseVisible((obj)=>{
@@ -1518,9 +1519,19 @@ class $87431ee93b037844$export$2489f9981ab0fa82 extends (0, $5Whe3$Pass1) {
                 renderer.clear(true, true, true);
                 this.depthCopyPass.render(renderer);
                 if (!(nonempty & bit)) continue;
+                // Между подготовкой объектов одного прохода отрисовки нет.
+                // Общий материал стекла или эффекта достаточно синхронизировать один раз.
+                passMaterials.clear();
                 for (let i = 0; i < count; i++) {
                     meshes[i].visible = Boolean(masks[i] & bit);
-                    if (meshes[i].visible) meshes[i].material = this.transparencyMaskMaterial(originals[i]);
+                    if (!meshes[i].visible) continue;
+                    const source = originals[i];
+                    let mask = passMaterials.get(source);
+                    if (!mask) {
+                        mask = this.transparencyMaskMaterial(source);
+                        passMaterials.set(source, mask);
+                    }
+                    meshes[i].material = mask;
                 }
                 renderer.render(this.scene, this.camera);
             }
@@ -1531,6 +1542,7 @@ class $87431ee93b037844$export$2489f9981ab0fa82 extends (0, $5Whe3$Pass1) {
             }
             meshes.length = 0;
             originals.length = 0;
+            passMaterials.clear();
             renderer.setClearColor(oldClearColor, oldClearAlpha);
             this.scene.background = oldBackground;
             renderer.autoClearDepth = oldAutoClearDepth;
@@ -1806,12 +1818,25 @@ class $87431ee93b037844$export$2489f9981ab0fa82 extends (0, $5Whe3$Pass1) {
                 this.effectCompositerQuad.material.uniforms["fogDensity"].value = this.scene.fog.density;
             } else console.error(`Unsupported fog type ${this.scene.fog.constructor.name} in SSAOPass.`);
         }
-        renderer.setRenderTarget(/* this.renderToScreen ? null :
-                 outputBuffer*/ this.outputTargetInternal);
-        this.effectCompositerQuad.render(renderer);
-        renderer.setRenderTarget(this.renderToScreen ? null : outputBuffer);
-        this.copyQuad.material.uniforms["tDiffuse"].value = this.outputTargetInternal.texture;
-        this.copyQuad.render(renderer);
+        if (this.renderToScreen && this.directScreenComposition) {
+            // Последний проход сцены: тот же цвет и альфа сразу в экранный буфер.
+            // Как и у copyQuad, глубина экрана после вывода должна сохраниться.
+            const material = this.effectCompositerQuad.material;
+            const depthTest = material.depthTest;
+            material.depthTest = this.copyQuad.material.depthTest;
+            try {
+                renderer.setRenderTarget(null);
+                this.effectCompositerQuad.render(renderer);
+            } finally {
+                material.depthTest = depthTest;
+            }
+        } else {
+            renderer.setRenderTarget(this.outputTargetInternal);
+            this.effectCompositerQuad.render(renderer);
+            renderer.setRenderTarget(this.renderToScreen ? null : outputBuffer);
+            this.copyQuad.material.uniforms["tDiffuse"].value = this.outputTargetInternal.texture;
+            this.copyQuad.render(renderer);
+        }
         if (this.debugMode) {
             gl.endQuery(ext.TIME_ELAPSED_EXT);
             $87431ee93b037844$var$checkTimerQuery(timerQuery, gl, this);

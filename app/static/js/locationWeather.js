@@ -29,8 +29,9 @@ export function createLocationWeather(THREE, scene, { bounds, terrain, blockers,
     const ray = new THREE.Raycaster();
     const down = new THREE.Vector3(0, -1, 0);
     const origin = new THREE.Vector3();
+    const hits = [];
     const columns = new Map(), heights = new Map();
-    let count = 0, strength = .5, rainNeedsReset = true;
+    let count = 0, activeDrops = 0, strength = .5, rainNeedsReset = true;
     let groundGeometry = null, groundDirty = true, blockersDirty = true, puddleVersion = 0;
     let impactDrops = 0, nearDrops = 0;
     const puddles = createRainPuddles(THREE, scene, {bounds, surface, roof: landing, terrainType});
@@ -53,12 +54,18 @@ export function createLocationWeather(THREE, scene, { bounds, terrain, blockers,
     function landing(x, z) {
         const key = `${Math.floor(x)}:${Math.floor(z)}`;
         if (heights.has(key)) return heights.get(key);
-        const ground = terrain(Math.floor(x), Math.floor(z));
-        origin.set(Math.floor(x) + .5, 1000, Math.floor(z) + .5);
-        ray.set(origin, down);
-        // Raycaster проверяет и скрытые этажи: скрытие для камеры не убирает крышу.
-        const hits = ray.intersectObjects(columns.get(key) || [], true);
-        const height = Math.max(ground, hits[0]?.point.y ?? ground);
+        const tileX = Math.floor(x), tileZ = Math.floor(z);
+        const ground = terrain(tileX, tileZ);
+        const overhead = columns.get(key);
+        let height = ground;
+        if (overhead) {
+            origin.set(tileX + .5, 1000, tileZ + .5);
+            ray.set(origin, down);
+            // Луч проверяет физические крыши, даже скрытые камерой.
+            ray.intersectObjects(overhead, true, hits);
+            height = Math.max(ground, hits[0]?.point.y ?? ground);
+            hits.length = 0;
+        }
         heights.set(key, height);
         return height;
     }
@@ -74,7 +81,25 @@ export function createLocationWeather(THREE, scene, { bounds, terrain, blockers,
         speeds[i] = 9 + Math.random() * 5;
         return floors[i];
     }
+    function refreshLanding(nextGround) {
+        if (!blockersDirty && !groundDirty && groundGeometry === nextGround) return;
+        if (blockersDirty) indexBlockers();
+        groundGeometry = nextGround;
+        groundDirty = blockersDirty = false;
+        heights.clear();
+        puddleVersion++;
+        rainNeedsReset = true;
+    }
     return {
+        warm(nextGround) {
+            refreshLanding(nextGround);
+            puddles.warm(puddleVersion);
+            for (const key of columns.keys()) {
+                if (heights.has(key)) continue;
+                const [x, z] = key.split(':').map(Number);
+                landing(x + .5, z + .5);
+            }
+        },
         invalidateGround() { groundDirty = true; },
         invalidateBlockers() { blockersDirty = true; },
         setLocalFog(density, color) {
@@ -91,8 +116,8 @@ export function createLocationWeather(THREE, scene, { bounds, terrain, blockers,
                 rain.visible = count > 0;
                 geometry.setDrawRange(0, count * 2);
                 material.opacity = .30 + strength * .28;
-                rainNeedsReset = true;
                 if (!count) {
+                    activeDrops = 0;
                     puddles.hide();
                     impactDrops = nearDrops = 0;
                 }
@@ -105,27 +130,25 @@ export function createLocationWeather(THREE, scene, { bounds, terrain, blockers,
             area.centerX = Math.max(0, Math.min(area.width, area.centerX ?? area.width / 2));
             area.centerZ = Math.max(0, Math.min(area.height, area.centerZ ?? area.height / 2));
             const distance = Math.max(4, Number(area.viewDistance) || 40);
-            const worldDensity = fogStrength === null ? 0 : (.15 + 1.45 * fogStrength) / distance;
+            const worldDensity = fogStrength === null ? 0 : (.15 + 1.45 * fogStrength) / (area.fogViewDistance ?? distance);
             fogState.density = Math.max(localFogDensity, worldDensity);
             fogState.color.copy(localFogDensity > worldDensity ? localFogColor : worldFogColor);
             if (!count) return;
             const nearRadius = Math.max(2.25, Math.min(24, distance * .43));
             nearDrops = nearRadius < 15 ? Math.min(count, Math.round(18 + nearRadius * 4 + 22 * strength)) : 0;
-            if (blockersDirty || groundDirty || groundGeometry !== nextGround) {
-                if (blockersDirty) indexBlockers();
-                groundGeometry = nextGround;
-                groundDirty = blockersDirty = false;
-                heights.clear();
-                puddleVersion++;
-                rainNeedsReset = true;
-            }
+            refreshLanding(nextGround);
             if (rainNeedsReset) {
-                for (let i = 0; i < count; i++) reset(i, area, i < nearDrops ? nearRadius : 24, true);
+                activeDrops = 0;
                 rainNeedsReset = false;
             }
+            // Плотность набирается за несколько кадров, без одного большого
+            // пакета запросов к грунту при включении ливня.
+            const nextActive = Math.min(count, activeDrops + (dt > 0 ? 384 : 0));
+            for (let i = activeDrops; i < nextActive; i++) reset(i, area, i < nearDrops ? nearRadius : 24, true);
+            activeDrops = nextActive;
             puddles.update(strength, puddleVersion, dt);
             const length = .18 + strength * .22;
-            for (let i = 0; i < count; i++) {
+            for (let i = 0; i < activeDrops; i++) {
                 const p = i * 6;
                 positions[p + 1] -= speeds[i] * dt;
                 const radius = i < nearDrops ? nearRadius : 24;
@@ -143,7 +166,7 @@ export function createLocationWeather(THREE, scene, { bounds, terrain, blockers,
                 if (impactDrops >= impactCapacity) break;
                 const untilImpact = (1 - ((puddles.time * .9 + impact.seed) % 1)) / .9;
                 if (untilImpact > .27) continue;
-                const p = (count + impactDrops++) * 6;
+                const p = (activeDrops + impactDrops++) * 6;
                 positions[p + 3] = impact.x - .22 * untilImpact;
                 positions[p + 4] = impact.y + 10 * untilImpact;
                 positions[p + 5] = impact.z - .14 * untilImpact;
@@ -151,13 +174,13 @@ export function createLocationWeather(THREE, scene, { bounds, terrain, blockers,
                 positions[p + 1] = positions[p + 4] + .34;
                 positions[p + 2] = positions[p + 5] - .065;
             }
-            geometry.setDrawRange(0, (count + impactDrops) * 2);
+            geometry.setDrawRange(0, (activeDrops + impactDrops) * 2);
             positionAttribute.clearUpdateRanges();
-            positionAttribute.addUpdateRange(0, (count + impactDrops) * 6);
+            positionAttribute.addUpdateRange(0, (activeDrops + impactDrops) * 6);
             positionAttribute.needsUpdate = true;
         },
         diagnostics(point) { return {attached: rain.parent === scene, drops: count, fogDensity: scene.fog?.density || 0, cachedColumns: heights.size, rainDrawCalls: count && rain.parent === scene ? 1 : 0,
-            fogStrength, nearDrops, impactDrops, ...puddles.diagnostics(),
+            fogStrength, nearDrops, impactDrops, activeDrops, ...puddles.diagnostics(),
             ...(point ? {surfaceHeight: landing(point.x, point.z), groundHeight: terrain(Math.floor(point.x), Math.floor(point.z))} : {})}; },
         dispose() { scene.remove(rain); geometry.dispose(); material.dispose(); puddles.dispose(); scene.fog = null; columns.clear(); heights.clear(); },
     };

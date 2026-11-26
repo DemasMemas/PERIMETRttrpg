@@ -6,21 +6,39 @@ export function createWorldInstanceBatches(THREE, scene, chunks) {
     const matrix = new THREE.Matrix4();
     const combined = new THREE.Matrix4();
     const color = new THREE.Color();
+    const sourceKeys = new WeakMap();
+    const sourceGroups = new Map();
     const eligible = mesh => mesh?.isInstancedMesh && mesh.visible && mesh.count > 0
         && !Array.isArray(mesh.material) && mesh.material.visible && !mesh.material.transparent;
     function sources() {
-        const groups = new Map();
+        // Камера меняет состав, но сами корзины и ключи материалов обычно те же.
+        // Не создаём массивы чанков и строки группировки в каждом кадре.
+        for (const meshes of sourceGroups.values()) meshes.length = 0;
+        function collect(mesh) {
+            if (!eligible(mesh)) return;
+            let saved = sourceKeys.get(mesh);
+            const colored = Boolean(mesh.instanceColor);
+            if (!saved || saved.geometry !== mesh.geometry || saved.material !== mesh.material
+                || saved.castShadow !== mesh.castShadow || saved.receiveShadow !== mesh.receiveShadow
+                || saved.layers !== mesh.layers.mask || saved.renderOrder !== mesh.renderOrder
+                || saved.colored !== colored) {
+                saved = {geometry: mesh.geometry, material: mesh.material, castShadow: mesh.castShadow,
+                    receiveShadow: mesh.receiveShadow, layers: mesh.layers.mask, renderOrder: mesh.renderOrder, colored,
+                    key: `${mesh.geometry.id}:${mesh.material.id}:${mesh.castShadow}:${mesh.receiveShadow}:${mesh.layers.mask}:${mesh.renderOrder}:${colored}`};
+                sourceKeys.set(mesh, saved);
+            }
+            let meshes = sourceGroups.get(saved.key);
+            if (!meshes) sourceGroups.set(saved.key, meshes = []);
+            meshes.push(mesh);
+        }
         for (const chunk of chunks.values()) {
             if (!chunk.terrainVisible) continue;
-            for (const mesh of [chunk.trees, chunk.houses, chunk.fences, chunk.farAnomalies,
-                ...Object.values(chunk.landmarks || {})]) {
-                if (!eligible(mesh)) continue;
-                const key = `${mesh.geometry.id}:${mesh.material.id}:${mesh.castShadow}:${mesh.receiveShadow}:${mesh.layers.mask}:${mesh.renderOrder}:${!!mesh.instanceColor}`;
-                if (!groups.has(key)) groups.set(key, []);
-                groups.get(key).push(mesh);
+            collect(chunk.trees); collect(chunk.houses); collect(chunk.fences); collect(chunk.farAnomalies);
+            for (const type in chunk.landmarks) {
+                if (Object.hasOwn(chunk.landmarks, type)) collect(chunk.landmarks[type]);
             }
         }
-        return groups;
+        return sourceGroups;
     }
     function prepare() {
         const groups = sources();
@@ -32,6 +50,7 @@ export function createWorldInstanceBatches(THREE, scene, chunks) {
             }
         }
         for (const [key, meshes] of groups) {
+            if (!meshes.length) { groups.delete(key); continue; }
             if (meshes.length < 2) continue;
             const count = meshes.reduce((sum, mesh) => sum + mesh.count, 0);
             let batch = batches.get(key);
@@ -56,6 +75,7 @@ export function createWorldInstanceBatches(THREE, scene, chunks) {
             const changed = batch.records.length !== meshes.length || meshes.some((mesh, i) => {
                 const record = batch.records[i];
                 return record?.source !== mesh || record.count !== mesh.count
+                    || record.matrixAttribute !== mesh.instanceMatrix || record.colorAttribute !== mesh.instanceColor
                     || record.matrixVersion !== mesh.instanceMatrix.version
                     || record.colorVersion !== mesh.instanceColor?.version
                     || mesh.matrixWorld.elements.some((value, axis) => value !== record.world[axis]);
@@ -77,6 +97,7 @@ export function createWorldInstanceBatches(THREE, scene, chunks) {
                 batch.mesh.instanceMatrix.needsUpdate = true;
                 if (batch.mesh.instanceColor) batch.mesh.instanceColor.needsUpdate = true;
                 batch.records = meshes.map(source => ({ source, count: source.count,
+                    matrixAttribute: source.instanceMatrix, colorAttribute: source.instanceColor,
                     matrixVersion: source.instanceMatrix.version, colorVersion: source.instanceColor?.version,
                     world: source.matrixWorld.elements.slice() }));
             }

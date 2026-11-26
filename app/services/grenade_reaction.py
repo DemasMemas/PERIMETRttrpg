@@ -33,6 +33,7 @@ def _resolve_for_actor(state,event,actor):
     result=CombatService.resolve_explosion(state.location_id,event['x'],event['y'],event['profile'],
         round_number=state.round_number,floor_level=event.get('floor_level',0),target_ids=[actor.id],
         damage_objects=False,create_area=False,live_shield_ids=event.get('blast_casualties',[]))
+    result['event_id']=event['id']
     if alive and CombatService._character_condition(actor.character.data or {})['state']=='dead':
         event.setdefault('blast_casualties',[]).append(actor.id)
     return {'item_name': event['item_name'], 'detonated': True,
@@ -50,6 +51,7 @@ def _finish_events(state,events):
             remaining.append(event);continue
         result=CombatService.resolve_explosion(state.location_id,event['x'],event['y'],event['profile'],
             round_number=state.round_number,floor_level=event.get('floor_level',0),target_ids=[])
+        result['event_id']=event['id']
         if result.get('area'):
             result['area']['excluded_actor_ids']=event.get('excluded_actor_ids',[])
             state.area_effects=[*(state.area_effects or []),result['area']]

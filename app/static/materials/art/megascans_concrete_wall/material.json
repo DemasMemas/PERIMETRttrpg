@@ -1,0 +1,29 @@
+{
+  "asset": "megascans_concrete_wall",
+  "sourceUrl": "https://www.fab.com/listings/c1b5e82e-e9af-40d6-8c55-470ab4d7dfb8",
+  "author": "Quixel Megascans",
+  "license": "Fab Standard License",
+  "metersPerTile": 2,
+  "resolution": "2048x512",
+  "normalFormat": "OpenGL",
+  "finish": "stains",
+  "patternMeters": [
+    8,
+    2
+  ],
+  "sourceNormalFormat": "OpenGL",
+  "maps": {
+    "color": {
+      "file": "color.jpg",
+      "sha256": "a0e6b28b78da59a0eb29f07db4aee28b2d601a99f497624e44b22b345752b681"
+    },
+    "normal": {
+      "file": "normal.jpg",
+      "sha256": "1ecc58beae14522388168c595d8c8a98262ac1fc53c1cae8040b28b1b93c96ab"
+    },
+    "arm": {
+      "file": "arm.jpg",
+      "sha256": "174c43976c6ebee8c230043a9284615a79efa67d6e2bd383c527a293ea416d94"
+    }
+  }
+}

@@ -344,7 +344,8 @@ def test_renamed_official_stress_profiles_apply_through_api_and_keep_real_advant
     identity = 'renamed-stress-profile'
     paid(client, pair, auth_headers, item, {'kind': 'self', 'actionPoints': 0}, identity, 2, general_use=True)
     assert data(pair)['health']['stress'] == 5 and data(pair)['health']['psyState'] == 50
-    response = general(client, pair, auth_headers, item, identity, deferred=identity, combat=True)
+    with exposure_roll(monkeypatch, 1):
+        response = general(client, pair, auth_headers, item, identity, deferred=identity, combat=True)
     assert response.status_code == 200, response.get_json()
     health = data(pair)['health']
     assert health['stress'] == stress and health['psyState'] == psy
@@ -468,6 +469,7 @@ def test_composite_editor_modes_delete_nested_parameter_and_edit_actual_active_e
     assert db.session.get(LobbyItemTemplate, local_id).attributes['consumable'] == edited
     assert 'max' not in db.session.get(LobbyItemTemplate, local_id).attributes['consumable']['effects'][0]['adjustments'][0]
     item = local_item(local_id)
+    item['templateVersion'] = response.get_json()['templateVersion']
     value = data(pair)
     value['inventory'] = {'pockets': [], 'backpack': [item]}
     value['health'].update(current=700, stress=5, radiation=0)

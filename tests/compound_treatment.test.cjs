@@ -59,6 +59,10 @@ function harness({ fail = false, deferred = false, self = false, failedRoll = fa
         async refreshSavedSheet() {}, showNotification: message => messages.push(message),
         Server: {
             async waitForCharacterSave() {},
+            async operateHands(_id, request) {
+                assert.equal(request.quote, true);
+                return {hand_operation:{usable:true,already_free:true}};
+            },
             characterUpdatePayload: (id, data) => ({ data, _base_data: clone(id === 1 ? actor : patient) }),
             async treatLocationCharacter(lobby, location, target, payload) {
                 assert.equal(modal.inert, true);
@@ -98,7 +102,8 @@ function harness({ fail = false, deferred = false, self = false, failedRoll = fa
             return true;
         },
     });
-    vm.runInContext(notifyUse + source.slice(start, end).replace('export ', ''), context);
+    const handCheck=source.match(/^async function prepareConsumableHand\([\s\S]*?^\}/m)[0];
+    vm.runInContext(notifyUse + handCheck + '\n' + source.slice(start, end).replace('export ', ''), context);
     const run = () => context.useCharacterInventoryItem(1, ['inventory', 'backpack', 0], {
         targetCharacterId: self ? 1 : 2, targetData: patient,
         interactionContext: { lobbyId: 1, locationId: 1, actorLocationCharacterId: 10 },

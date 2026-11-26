@@ -96,7 +96,7 @@ def _inputs(data):
                     and round(amount * 10) == amount * 10):
                 yield path, item, 'fuel', vessel.get('name')
         cell_kind = power_cells.kind(item)
-        if cell_kind and item.get('quantity', 1) == 1 and (cell_kind != 'exoskeleton' or power_cells.capacity(item)):
+        if cell_kind and power_cells.cell_count(item) > 0 and (cell_kind != 'exoskeleton' or power_cells.capacity(item)):
             yield path, item, cell_kind, None
 
 
@@ -170,10 +170,7 @@ def operate(lobby_id, location_id, user_id, generator_id, payload):
         if operation == 'refuel' and kind == 'fuel':
             _refuel(data, state, path, item, payload.get('liters', item.get('quantity', 1)))
         elif operation == 'load' and kind != 'fuel':
-            parent, index = inventory_slot(data, path)
-            if not item.get('id'):
-                item['id'] = uuid4().hex
-            batteries.append(parent.pop(index))
+            batteries.append(power_cells.take_one(data, path))
         else:
             raise ValidationError('Выберите топливо или отдельный аккумулятор')
     elif operation == 'unload':

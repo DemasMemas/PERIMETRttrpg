@@ -134,6 +134,11 @@ export function createSceneProfiler({ phases, onProgress, onComplete,
             cpuMs: cpu.average, sceneUpdateMs: sceneUpdate.average,
             roofVisibilityMs: roofVisibility.average, renderSubmitMs: renderSubmit.average,
             labelsMs: labels.average, movingFrameShare, pointer,
+            matrixUpdateMs: summarize(samples.map(sample => sample.matrixUpdateMs || 0)).average,
+            shadowScanMs: summarize(samples.map(sample => sample.shadowScanMs || 0)).average,
+            renderPrepareMs: summarize(samples.map(sample => sample.renderPrepareMs || 0)).average,
+            webglDrawMs: summarize(samples.map(sample => sample.webglDrawMs || 0)).average,
+            sunShadowUpdates: samples.filter(sample => sample.sunShadowUpdated).length,
             calls: calls.average, triangles: triangles.average, frames: samples.length,
             longFrames, longestFrameMs });
         phases[phaseIndex].restore();

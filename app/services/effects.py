@@ -15,6 +15,7 @@ EFFECT_TYPE_META = {
     "custom": {"label": "Пользовательский эффект", "group": "status"},
     "heal": {"label": "Лечение", "group": "medical"},
     "regeneration": {"label": "Регенерация", "group": "medical"},
+    "inhibitor": {"label": "Ожидание Ингибитора", "group": "medical"},
     "temporary_exhaustion": {"label": "Временное истощение", "group": "medical"},
     "temporary_hp_max": {"label": "Временный максимум ОЗ", "group": "medical"},
     "temporary_organ_health": {"label": "Временные ОЗ органов", "group": "medical"},
@@ -72,6 +73,7 @@ EFFECT_TYPE_META = {
     "next_rest_healing": {"label": "Лечение на следующем отдыхе", "group": "medical"},
     "untreated_wound": {"label": "Необработанная рана", "group": "injury"},
     "tourniquet": {"label": "Наложен жгут", "group": "medical"},
+    "necrosis": {"label": "Некроз", "group": "injury"},
     "blood_loss_freeze": {"label": "Стабилизация кровопотери", "group": "medical"},
     "bleeding_prevention": {"label": "Блок новых кровотечений", "group": "medical"},
     "infection_growth_block": {"label": "Блок нарастания заражения", "group": "medical"},
@@ -527,6 +529,35 @@ def bleeding_is_suppressed(effect, tourniquets):
     return bool(effect.get('suppressed'))
 
 
+HAND_PRESSURE_AREAS = frozenset({'head', 'leftarm', 'rightarm', 'leftleg', 'rightleg'})
+TOURNIQUET_SAFE_SECONDS = 3600
+NECROSIS_DEADLINE_SECONDS = 86400
+
+
+def manual_bleeding_pressure(health):
+    from app.services.combat import CombatService
+    from app.services.weapon_grip import functional_hand
+
+    hold = ((health.get('combatMeta') or {}).get('manualBleedingPressure'))
+    if (not isinstance(hold, dict) or not isinstance(hold.get('area'), str) or hold['area'] not in HAND_PRESSURE_AREAS
+            or hold.get('hand') not in ('left', 'right')):
+        return None
+    data = {'health': health}
+    if not CombatService._character_condition(data)['can_act'] or not functional_hand(data, hold.get('hand'), ignore_pressure=True):
+        return None
+    return hold
+
+
+def manual_pressure_areas(health):
+    tourniquets = active_tourniquet_areas(health.get('effects'))
+    return sorted({
+        tourniquet_area(effect) for effect in normalize_effect_list(health.get('effects') or [])
+        if effect['type'].startswith('bleeding_external_') and effect.get('active', True)
+        and not effect.get('closed') and not bleeding_is_suppressed(effect, tourniquets)
+        and tourniquet_area(effect) in HAND_PRESSURE_AREAS
+    })
+
+
 def _bleeding_stage_value(stage: Any) -> int:
     try:
         return BLEEDING_STAGE_ORDER.index(str(stage or "normal").lower())
@@ -537,6 +568,7 @@ def _bleeding_stage_value(stage: Any) -> int:
 def get_bleeding_state(health: Dict[str, Any]) -> Dict[str, Any]:
     effects = normalize_effect_list((health or {}).get("effects") or [])
     tourniquets = active_tourniquet_areas(effects)
+    pressure = manual_bleeding_pressure(health or {})
     combat_meta = (health or {}).get("combatMeta") or {}
     breakdown = {
         "external": {"light": 0, "medium": 0, "severe": 0, "extreme": 0, "total": 0},
@@ -553,6 +585,8 @@ def get_bleeding_state(health: Dict[str, Any]) -> Dict[str, Any]:
         base_severity = max(1, _to_int(effect.get("value", 0), rule.get("severity", 1)))
         resolved_severity = max(rule.get("severity", 1), base_severity) * stacks
         group = rule.get("kind", "external")
+        if group == 'external' and pressure and tourniquet_area(effect) == pressure['area']:
+            continue
         stage = rule.get("stage", "light")
         if group not in breakdown:
             continue
@@ -673,11 +707,63 @@ def _advance_intoxication_coma(health, effect, elapsed):
     return effect
 
 
+def apply_limb_loss(health, area, source):
+    loss_roll = random.randint(1, 6)
+    loss_extent = 'entire_limb' if loss_roll <= 2 else 'elbow_or_knee' if loss_roll <= 4 else 'hand_or_foot'
+    health['effects'] = [
+        effect for effect in normalize_effect_list(health.get('effects') or [])
+        if effect.get('type') != 'mangled_limb' or effect.get('area') != area
+    ]
+    result = {'type': 'amputation', 'area': area, 'loss_roll': loss_roll, 'loss_extent': loss_extent}
+    apply_effect_to_health(health, {
+        **result, 'name': 'Утраченная конечность', 'source': source,
+        'tick': 'manual', 'treatment_window_seconds': 3600,
+    })
+    return result
+
+
+def track_critical_exhaustion(health, *, effects=None):
+    """Учитывает только истощение, полученное во время текущего критического состояния."""
+    if effects is None:
+        effects = health.get('effects') or []
+    meta = health.get('combatMeta') or {}
+    if not any(isinstance(effect, dict) and effect.get('type') == 'critical_condition'
+               and effect.get('active', True) for effect in effects):
+        meta.pop('criticalExhaustion', None)
+        return False
+    exhaustion = _to_float(health.get('exhaustion'), 0)
+    previous = meta.get('criticalExhaustion')
+    if not isinstance(previous, dict):
+        previous = {}
+    gained = _to_float(previous.get('gained'), 0)
+    gained += max(0, exhaustion - _to_float(previous.get('last'), exhaustion))
+    health.setdefault('combatMeta', {})['criticalExhaustion'] = {'last': exhaustion, 'gained': gained}
+    return gained >= 1 - 1e-9
+
+
+def preserve_critical_exhaustion(previous, incoming):
+    """Лист не заменяет накопление, рассчитанное сервером."""
+    old_health = {
+        'effects': previous.get('effects'),
+        'exhaustion': previous.get('exhaustion'),
+        'combatMeta': {'criticalExhaustion': (previous.get('combatMeta') or {}).get('criticalExhaustion')},
+    }
+    track_critical_exhaustion(old_health)
+    tracker = (old_health.get('combatMeta') or {}).get('criticalExhaustion')
+    meta = incoming.setdefault('combatMeta', {})
+    if tracker:
+        meta['criticalExhaustion'] = tracker
+    else:
+        meta.pop('criticalExhaustion', None)
+
+
 def sync_health_derived_statuses(health: Dict[str, Any]) -> Dict[str, Any]:
     if not isinstance(health, dict):
         return health
     effects = normalize_effect_list(health.get("effects") or [])
     combat_meta = health.setdefault("combatMeta", {})
+    if 'manualBleedingPressure' in combat_meta and not manual_bleeding_pressure(health):
+        combat_meta.pop('manualBleedingPressure', None)
     health["stress"]=max(_to_float(health.get("stress"),0),min(10,max(0,_to_float(combat_meta.get("hunterStressDebt"),0))))
     tough_nut=combat_meta.get('toughNut') or {}
     health['painLevel']=max(_to_float(health.get('painLevel'),0),min(5,max(0,_to_float(tough_nut.get('minimumPain'),0))))
@@ -705,17 +791,21 @@ def sync_health_derived_statuses(health: Dict[str, Any]) -> Dict[str, Any]:
     )
     fatal_brain_health = isinstance(brain, dict) and _to_float(brain.get("current"), 1) <= 0
     fatal_skull_health = isinstance(skull, dict) and _to_float(skull.get("current"), 1) <= 0
-    if (fatal_total_health or fatal_brain_health or fatal_skull_health) and not any(
-        effect.get("type") == "death" for effect in effects
+    fatal_exhaustion = _to_float(health.get("exhaustion"), 0) >= 6
+    fatal_critical_exhaustion = track_critical_exhaustion(health, effects=effects)
+    if (fatal_total_health or fatal_brain_health or fatal_skull_health or fatal_exhaustion or fatal_critical_exhaustion) and not any(
+        effect.get("type") == "death" and effect.get("active", True) for effect in effects
     ):
         death_source = (
             "zero_brain_health" if fatal_brain_health
             else "zero_skull_health" if fatal_skull_health
-            else "zero_total_health"
+            else "zero_total_health" if fatal_total_health
+            else "critical_exhaustion" if fatal_critical_exhaustion
+            else "maximum_exhaustion"
         )
         effects.append(normalize_effect({
             "type": "death",
-            "name": "Смерть",
+            "name": "Смерть от истощения" if death_source in {"maximum_exhaustion", "critical_exhaustion"} else "Смерть",
             "source": death_source,
             "tick": "manual",
         }))
@@ -794,8 +884,13 @@ def _adjust_field(health: Dict[str, Any], field: str, delta: int, minimum: Optio
     if field=='painLevel' and delta>0 and not pain_gain_allowed(health,character_data):return
     if field == 'stress' and delta > 0 and health_blocks_new_stress(health):return
     if field=="stress":minimum=max(minimum or 0,min(10,_to_float((health.get("combatMeta") or {}).get("hunterStressDebt"),0)))
-    current = _to_float(health.get(field, 0), 0)
+    default = 36 if field == 'temperature' else 0
+    current = _to_float(health.get(field), default)
+    if field == 'exhaustion':
+        track_critical_exhaustion(health)
     health[field] = _clamp(current + delta, minimum, maximum)
+    if field == 'exhaustion':
+        track_critical_exhaustion(health)
     if field=='painLevel' and health[field]>current:
         health.setdefault('combatMeta',{})['painIncreased']=True
 
@@ -989,6 +1084,7 @@ def apply_effect_to_health(health: Dict[str, Any], raw_effect: Any, *, character
 
     if effect_type == "exhaustion":
         _adjust_field(health, "exhaustion", int(signed_value) if float(signed_value).is_integer() else signed_value, 0, 10)
+        sync_health_derived_statuses(health)
         return health
 
     if effect_type == "stress":
@@ -1098,7 +1194,7 @@ def tick_effect(effect: Dict[str, Any], phase: str = "turn_end", *, character_da
     if normalized.get("remaining") is not None:
         normalized["remaining"] = max(0, _to_int(normalized.get("remaining"), 0) - 1)
         if normalized.get('world_tick_elapsed') is not None:
-            interval = {'second': 1, 'minute': 60, 'hour': 3600}.get(normalized.get('time_unit'), 6)
+            interval = {'second': 1, 'minute': 60, 'hour': 3600, 'day':86400}.get(normalized.get('time_unit'), 6)
             normalized['world_tick_elapsed'] = 0
             normalized['remaining_seconds'] = normalized['remaining'] * interval
     return normalized
@@ -1113,11 +1209,15 @@ def apply_periodic_effects_to_health(health: Dict[str, Any], effects: Iterable[A
             continue
         if effect.get("tick") == "manual" or effect.get("tick") not in (None, phase):
             continue
+        if effect.get('remaining') is not None and _to_float(effect['remaining'], 0) <= 0:
+            continue
         magnitude = abs(_to_float(effect.get("value", 0), 0))
         if effect["type"] == "regeneration":
             _heal_health_and_zones(health, magnitude,character_data=character_data)
         elif effect["type"] == "radiation_treatment":
             _adjust_field(health, "radiation", -magnitude, 0, None)
+        elif effect['type'] == 'analgesia' and not effect.get('blocks_new_pain'):
+            _adjust_field(health, 'painLevel', -magnitude, 0, 10, character_data=character_data)
         elif effect["type"] == "blood_recovery":
             order = ["normal", "light", "medium", "severe", "critical"]
             stage = str(health.get("blood") or health.get("bloodStage") or "normal").lower()
@@ -1145,7 +1245,7 @@ def _activate_timed_modifiers(health, effect):
         item = deepcopy(raw)
         item.setdefault('source', str(effect.get('source') or '') + ':after')
         item.setdefault('tick', 'turn_end')
-        interval = {'time_elapsed':60,'movement_end':600,'hour_start':3600}.get(item['tick'],6)
+        interval = {'time_elapsed':60,'movement_end':600,'hour_start':3600,'day_start':86400}.get(item['tick'],6)
         item['remaining_seconds'] = _to_float(item['remaining'],0) * interval
         modifiers = health.setdefault('combatMeta',{}).setdefault('consumableModifiers',[])
         modifiers[:] = [m for m in modifiers if not (m.get('source') == item['source'] and m.get('stat') == item['stat'])]
@@ -1170,11 +1270,17 @@ def apply_expired_effects_to_health(health: Dict[str, Any], effects: Iterable[An
     from app.services.health import restore_organ_health
     activated: List[Dict[str, Any]] = []
     cured_fracture_areas = set()
+    activated_inhibitor = None
     for raw_effect in effects or []:
         effect = normalize_effect(raw_effect)
+        if not effect.get('active', True):
+            continue
         if effect.get("tick") == "manual" or effect.get("tick") not in (None, phase):
             continue
         if effect.get("remaining") is None or _to_int(effect.get("remaining"), 0) > 1:
+            continue
+        if effect['type'] == 'inhibitor':
+            activated_inhibitor = effect
             continue
         _activate_timed_modifiers(health, effect)
         from app.services.artifact_special import second_skin_expiry
@@ -1227,6 +1333,9 @@ def apply_expired_effects_to_health(health: Dict[str, Any], effects: Iterable[An
             _restore_limb_health_and_pool(health, area, effect.get("restore_limb_health"),character_data=character_data)
     for activated_effect in activated:
         apply_effect_to_health(health, activated_effect,character_data=character_data)
+    if activated_inhibitor:
+        from app.services.medication_cancellation import activate_inhibitor
+        activate_inhibitor(health, activated_inhibitor.get('source'))
     if cured_fracture_areas:
         health["effects"] = [
             effect for effect in normalize_effect_list(health.get("effects") or [])
@@ -1300,7 +1409,7 @@ def advance_timed_effects(
                                         recover_pain=recover_pain,
                                         character_data=character_data,simulate_medications=advance_medication_turns,
                                         advance_event_modifiers=advance_event_modifiers)
-    unit_seconds = {"second": 1, "minute": 60, "movement": 600, "hour": 3600}
+    unit_seconds = {"second": 1, "minute": 60, "movement": 600, "hour": 3600, "day":86400}
     survivors = []
     activated = []
     cured_fracture_areas = set()
@@ -1309,9 +1418,49 @@ def advance_timed_effects(
     modifiers_before = {id(m) for key in ('consumableModifiers', 'bleedingModifiers')
                         for m in ((health.get('combatMeta') or {}).get(key) or [])}
     initial_effects = normalize_effect_list(effects or [])
+    inhibitor_due = any(effect['type'] == 'inhibitor' and effect.get('active', True)
+        and _to_float(effect.get('remaining_seconds'), _to_float(effect.get('remaining'), 1) * 60) <= elapsed
+        for effect in initial_effects)
+    activated_inhibitor = None
+    cancellation_effects = normalize_effect_list(health.get('effects') or initial_effects) if inhibitor_due else []
+    amputated_areas = {
+        tourniquet_area(effect) for effect in initial_effects
+        if effect.get('type') == 'amputation' and effect.get('active', True)
+    }
+    necrotic_areas = {
+        tourniquet_area(effect) for effect in initial_effects
+        if effect.get('type') == 'necrosis' and effect.get('active', True)
+    }
     _intoxication_check(health, initial_effects)
     for raw_effect in initial_effects:
+        if inhibitor_due:
+            from app.services.medication_cancellation import is_medication
+            if is_medication(raw_effect) and raw_effect['type'] != 'inhibitor':
+                survivors.append(raw_effect)
+                continue
         effect = normalize_effect(raw_effect)
+        if effect['type'] in {'tourniquet', 'necrosis'} and effect.get('active', True):
+            area = tourniquet_area(effect)
+            if area in amputated_areas:
+                continue
+            if effect['type'] == 'tourniquet':
+                previous = max(0, _to_float(effect.get('applied_seconds'), 0))
+                applied = previous + elapsed
+                effect['applied_seconds'] = applied
+                if (applied >= TOURNIQUET_SAFE_SECONDS and area in HAND_PRESSURE_AREAS - {'head'}
+                        and area not in necrotic_areas):
+                    necrotic_areas.add(area)
+                    remaining = NECROSIS_DEADLINE_SECONDS - (applied - TOURNIQUET_SAFE_SECONDS)
+                    if remaining > 0:
+                        activated.append({
+                            'type': 'necrosis', 'area': effect.get('area'), 'source': 'tourniquet_overdue',
+                            'tick': 'time_elapsed', 'time_unit': 'hour',
+                            'remaining': math.ceil(remaining / 3600), 'remaining_seconds': remaining,
+                        })
+                    else:
+                        activated.append({'type': 'death', 'name': 'Смерть от некроза', 'source': 'tourniquet_overdue'})
+                survivors.append(effect)
+                continue
         if is_intoxication_coma(effect):
             outcome = _advance_intoxication_coma(health, effect, elapsed)
             if outcome is not None:
@@ -1360,6 +1509,7 @@ def advance_timed_effects(
                 "time_elapsed": "minute",
                 "movement_end": "movement",
                 "hour_start": "hour",
+                "day_start": "day",
             }.get(tick, "")
         if include_turn_effects and not unit and tick == "turn_end":
             unit = "second"
@@ -1382,6 +1532,12 @@ def advance_timed_effects(
             survivors.append(effect)
             continue
 
+        if effect['type'] == 'necrosis' and effect.get('active', True):
+            activated.append({'type': 'death', 'name': 'Смерть от некроза', 'source': 'tourniquet_overdue'})
+
+        if effect['type'] == 'inhibitor':
+            activated_inhibitor = effect
+            continue
         _activate_timed_modifiers(health, effect)
         from app.services.artifact_special import second_skin_expiry
         second_skin_expiry(effect, health, character_data)
@@ -1457,6 +1613,7 @@ def advance_timed_effects(
                         "time_elapsed": "minute",
                         "movement_end": "movement",
                         "hour_start": "hour",
+                        "day_start": "day",
                     }.get(tick, "")
                 if unit not in unit_seconds:
                     active_modifiers.append(modifier)
@@ -1492,6 +1649,9 @@ def advance_timed_effects(
     health["effects"] = survivors
     for effect in activated:
         apply_effect_to_health(health, effect,character_data=character_data)
+    if activated_inhibitor:
+        from app.services.medication_cancellation import activate_inhibitor
+        activate_inhibitor(health, activated_inhibitor.get('source'), cancellation_effects)
     if character_data:
         from app.services.artifact_effects import needs_clocks,sync_clocks
         from app.services.artifact_special import stat_value
@@ -1521,10 +1681,10 @@ def _pain_starts_at_deadline(effect):
 def _advance_medication_time(health, effects, elapsed_seconds, *, include_turn_effects=False, recover_pain=False, character_data=None,
                              simulate_medications=True,advance_event_modifiers=True):
     """Использует те же срабатывания и последствия, что боевые ходы, сохраняя дробный остаток."""
-    units = {"second": 1, "minute": 60, "movement": 600, "hour": 3600}
+    units = {"second": 1, "minute": 60, "movement": 600, "hour": 3600, "day":86400}
     periods = {"turn_start": 6, "turn_end": 6, "round_end": 6,
-               "time_elapsed": 60, "movement_end": 600, "hour_start": 3600}
-    periodic = {"regeneration", "radiation_treatment", "blood_recovery", "periodic_adjustment"}
+               "time_elapsed": 60, "movement_end": 600, "hour_start": 3600, "day_start":86400}
+    periodic = {"regeneration", "radiation_treatment", "blood_recovery", "periodic_adjustment", "analgesia"}
     remaining = max(0, _to_float(elapsed_seconds, 0))
     health["effects"] = identify_effects(effects or [])
     floor=minimum_pain(health,character_data) if recover_pain else 0
@@ -1567,9 +1727,12 @@ def _advance_medication_time(health, effects, elapsed_seconds, *, include_turn_e
         ordinary = [effect for effect in current if effect["id"] not in simulated_ids]
         # До срабатываний сохраняем активные блоки боли/стресса в health.
         # Отфильтрованный список нужен только для продвижения их отдельных таймеров.
+        cancellation = meta.get('medicationCancelRevision', 0)
         ordinary = advance_timed_effects(health, ordinary, step, include_turn_effects=include_turn_effects,
                                         character_data=character_data,advance_event_modifiers=advance_event_modifiers,
                                         _in_time_segments=True)
+        if meta.get('medicationCancelRevision', 0) != cancellation:
+            simulated = []
         health["effects"] = ordinary + [effect for effect, _, _ in simulated]
         due = {}
         for effect, interval, progress in simulated:
@@ -1582,7 +1745,8 @@ def _advance_medication_time(health, effects, elapsed_seconds, *, include_turn_e
             apply_periodic_effects_to_health(health, phase_effects, phase, character_data=character_data)
             apply_expired_effects_to_health(health, phase_effects, phase, character_data=character_data)
             due_ids = {effect["id"] for effect in phase_effects}
-            ticked = tick_effects(phase_effects, phase)
+            retained_ids = {effect['id'] for effect in health['effects']}
+            ticked = [effect for effect in tick_effects(phase_effects, phase) if effect['id'] in retained_ids]
             for effect in ticked:
                 interval = units.get(effect.get("time_unit"), periods[phase])
                 effect["remaining_seconds"] = _to_float(effect["remaining"], 0) * interval
@@ -1611,3 +1775,39 @@ def effect_summary(effect: Any) -> str:
     if normalized.get("remaining") is not None:
         parts.append(f"{normalized['remaining']}t")
     return " ".join(parts)
+
+
+def change_temporary_modifier(data, collection, index, operation, changes):
+    from app.services.exceptions import ConflictError, ValidationError
+    from app.services.general_consumable import _modifier_seconds
+
+    if collection not in ('consumableModifiers', 'bleedingModifiers') or type(index) is not int:
+        raise ValidationError('Выберите модификатор листа')
+    modifiers = ((data.get('health') or {}).get('combatMeta') or {}).get(collection)
+    if not isinstance(modifiers, list) or not 0 <= index < len(modifiers) or not isinstance(modifiers[index], dict):
+        raise ConflictError('Модификатор изменился. Обновите лист')
+    if operation == 'remove':
+        modifiers.pop(index)
+        return
+    if operation != 'update' or not isinstance(changes, dict) or not changes or set(changes) - {'value', 'remaining'}:
+        raise ValidationError('Измените значение или оставшийся срок модификатора')
+    modifier = modifiers[index]
+    if 'value' in changes:
+        value = changes['value']
+        if type(value) not in (int, float) or not -1_000_000 <= value <= 1_000_000:
+            raise ValidationError('Введите числовое значение модификатора')
+        modifier['value'] = value
+    if 'remaining' in changes:
+        remaining = changes['remaining']
+        if remaining is not None and (type(remaining) is not int or not 1 <= remaining <= 1_000_000):
+            raise ValidationError('Оставшийся срок должен быть целым положительным числом')
+        modifier['remaining'] = remaining
+        if remaining is None:
+            modifier.pop('remaining_seconds', None)
+        else:
+            seconds_per_unit = modifier.get('seconds_per_unit') or {
+                'second': 1, 'minute': 60, 'hour': 3600, 'day': 86400, 'movement': 600,
+            }.get(modifier.get('time_unit'))
+            modifier['remaining_seconds'] = (
+                remaining * _to_float(seconds_per_unit, 6) if seconds_per_unit else _modifier_seconds(remaining, modifier.get('tick'))
+            )

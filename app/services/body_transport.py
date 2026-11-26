@@ -64,6 +64,17 @@ def penalty(character):
     return weight if state(character)['mode'] == 'shoulder' else 1 + weight / 2 if state(character)['mode'] == 'rope' else 2 + weight
 
 
+def sheet_snapshot(character):
+    """Для листа используем тот же штраф, которым оплачивается движение."""
+    link = (((character.data or {}).get('health') or {}).get('combatMeta') or {}).get('bodyTransport')
+    if not isinstance(link, dict) or not link.get('target_character_id'):
+        return None
+    for placed in LocationCharacter.query.filter_by(character_id=character.id).all():
+        if companion(placed) is not None:
+            return {'mode': link.get('mode'), 'penalty': penalty(placed)}
+    return None
+
+
 def has_rope(data):
     from app.lobbies import _iter_carried_items, BODY_CARRY_ROPE_NAME
     return any((str(item.get('name') or '').strip().casefold() == BODY_CARRY_ROPE_NAME
@@ -200,8 +211,8 @@ def change(location_id, user_id, actor_id, target_character_id, mode):
             raise ValidationError('Сначала завершите захват.')
         if not eligible(target):
             raise ValidationError('Можно переносить только мёртвого или бессознательного персонажа. Для сознательного нужен захват.')
-        if not CombatService._is_adjacent(actor, target):
-            raise ValidationError('Подойдите к цели на соседнюю клетку одного этажа.')
+        if not CombatService._can_reach_interaction(actor, target):
+            raise ValidationError('Подойдите к цели на расстояние до 2 м на том же этаже.')
         bridge = CombatService._find_movement_path(location, target.pos_x, target.pos_y,
             actor.pos_x, actor.pos_y, target.character_id,
             ignored_character_ids=[actor.character_id, target.character_id])

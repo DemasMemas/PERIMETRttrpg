@@ -20,6 +20,56 @@ export function vestPouches(template) {
     }));
 }
 
+const vestPouchModels = [
+    ['подсумок для бронеплит', 'plate'], ['вещев', 'utility'], ['медицинск', 'medical'],
+    ['магазинн', 'magazine'], ['патронн', 'ammo'], ['гранатн', 'grenade'],
+];
+
+export const VEST_POUCH_MODELS = vestPouchModels.map(([, model]) => model);
+
+export function vestPouchModel(pouch, appearance = false) {
+    if (!pouch) return null;
+    const selected=typeof pouch.attributes?.appearance_model==='string'?pouch.attributes.appearance_model.replace(/^pouch_/, ''):null;
+    if(appearance && VEST_POUCH_MODELS.includes(selected))return selected;
+    const slots = pouch.attributes?.slots || pouch.slots;
+    if (Array.isArray(slots) && slots.some(slot => slot?.type === 'armor_plate')) return 'plate';
+    for (const name of [pouch.subcategory, pouch.name]) {
+        const label = String(name || '').trim().toLowerCase();
+        const match = vestPouchModels.find(([prefix]) => label.startsWith(prefix));
+        if (match) return match[1];
+    }
+    return pouch.type || pouch.templateId ? 'utility' : null;
+}
+
+export function isAmmoFeederTool(item) {
+    return item?.category === 'magazine'
+        && (item.attributes?.loadingTool === 'feeder' || /снаряжатель магазина|подавач/iu.test(item.name || ''));
+}
+
+export function vestAppearance(equipment, template) {
+    const vest = equipment?.vest;
+    if (!vest?.templateId && !vest?.model) return undefined;
+    const attributes = { ...template?.attributes, ...vest.attributes };
+    const pouches = vest.pouches?.length || attributes.modular ? vest.pouches || [] : attributes.pouches || [];
+    return {
+        pouches: pouches.map(pouch=>vestPouchModel(pouch,true)).filter(Boolean),
+        ...(equipment.armor && { armor: true }),
+        ...(attributes.loader_attachment && {
+            loader: vest.installedModules?.some(module => module?.slotType === 'vest_loader' && isAmmoFeederTool(module))
+                ? 'filled' : 'empty',
+        }),
+    };
+}
+
+export function beltPouchAppearance(belt) {
+    if (!belt?.templateId && !belt?.model) return undefined;
+    const pouchKinds = Array.isArray(belt.pouches)
+        ? belt.pouches.filter(pouch => pouch && Object.keys(pouch).length)
+            .slice(0, 7).map(pouch => vestPouchModel(pouch,true) || 'utility')
+        : [];
+    return { pouches: pouchKinds.length, pouchKinds };
+}
+
 export function returnPouchContents(data, pouches) {
     const items = (pouches || []).flatMap(pouch => Array.isArray(pouch?.contents) ? pouch.contents : []);
     if (!items.length) return;

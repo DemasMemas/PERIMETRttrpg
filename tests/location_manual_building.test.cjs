@@ -26,19 +26,21 @@ test('manual covering panels follow roof cutaway and stay pickable while editing
     const scene=read('locationScene.js'),start=scene.indexOf('function updateRoofVisibility(');
     const code=scene.slice(start,scene.indexOf('\n}',start)+2);
     for(const type of ['roof','ceiling']){
-        const child={isMesh:true,material:{}};
+        const child={isMesh:true,material:{opacity:1}};
         const object={type,tile_x:4,tile_y:4,properties:{dimensions:{width:2,depth:2,height:.12},elevation:2.4}};
-        const mesh={position:{y:3.4},userData:{locationObject:object},traverse:fn=>fn(child)};
+        const views=new Map(),mesh={position:{x:4.5,y:3.4,z:4.5},userData:{locationObject:object},traverse:fn=>fn(child)};
         const context=vm.createContext({firstPersonView:null,...architecture,...roof,currentLocationData:{objects:[]},camera:{position:{x:4.5,y:4,z:4.5,distanceTo:()=>4}},
             controls:{target:{x:4.5,y:1,z:4.5}},locationObjectMeshes:[mesh],roofMeshes:[],locationObjectPickCache:{key:null},
-            updateStoreyTerrainVisibility() {}, locationViewLevel:0, editMode:false,locationRoofsVisible:true,locationBuildingViewsDirty:false,getLocationBuildingViews:()=>new Map()});
+            updateStoreyTerrainVisibility(){},applyFogOfWar(){},applyLocationFloorVisibility(){},
+            updateLocationLampFixtureFloors(){},lampRenderSources:[],
+            locationViewLevel:0, editMode:false,locationRoofMode:'auto',locationBuildingViewsDirty:false,getLocationBuildingViews:()=>views});
         vm.runInContext(code,context);context.updateRoofVisibility();
         assert.equal(child.visible,false);
         context.camera.position.y=25;context.updateRoofVisibility();
         assert.equal(child.visible,true);assert.equal(child.material.opacity,1);
-        context.locationRoofsVisible=false;context.updateRoofVisibility();assert.equal(child.visible,false);
+        context.locationRoofMode='hidden';context.updateRoofVisibility();assert.equal(child.visible,false);
         context.editMode=true;context.updateRoofVisibility();assert.equal(child.visible,false);
-        context.locationRoofsVisible=true;context.updateRoofVisibility();assert.equal(child.visible,true);
+        context.locationRoofMode='auto';context.updateRoofVisibility();assert.equal(child.visible,true);
         assert.equal(child.material.opacity,1);
     }
 });

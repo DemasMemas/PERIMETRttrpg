@@ -1,6 +1,25 @@
 import {Server} from './api.js';
 import {showNotification} from './utils.js';
 
+export function renderScoutingResult(container, check, targets) {
+    const summary = document.createElement('strong');
+    summary.textContent = `Проверка · ${check.success ? 'успех' : 'провал'}`;
+    const roll = document.createElement('p');
+    roll.textContent = `Итог ${check.total} · СЛ ${check.difficulty}`;
+    const seen = document.createElement('p');
+    seen.textContent = targets.length ? `Замечено целей · ${targets.length}`
+        : check.success ? 'В этом направлении открытых целей не видно.' : 'Проверка не выявила целей.';
+    container.replaceChildren(summary, roll, seen);
+    if (!targets.length) return;
+    const list = document.createElement('ul');
+    for (const target of targets) {
+        const item = document.createElement('li');
+        item.textContent = `${target.name} · (${target.x.toFixed(1)}, ${target.y.toFixed(1)}) · этаж ${target.floor_level ?? 0}`;
+        list.append(item);
+    }
+    container.append(list);
+}
+
 export async function showTraitAction(characterId,data,kind) {
     if(kind==='scout_location')return showScouting(characterId,data);
     const scene=await import('./locationScene.js');
@@ -37,67 +56,176 @@ export async function showTraitAction(characterId,data,kind) {
     document.body.append(modal);modal.style.display='flex';
 }
 
-async function showScouting(characterId,data){
-    const scene=await import('./locationScene.js');
-    let configured=await Server.getLocationScoutPoint(characterId);
-    const locationId=window.isLocationActive?scene.getCurrentLocationId():null;
-    const state=locationId?await Server.getLocationCombatState(window.currentLobbyId,locationId):null;
-    const actor=state?.characters.find(person=>Number(person.character_id)===Number(characterId));
+async function showScouting(characterId, data) {
+    const scene = await import('./locationScene.js');
+    const locationId = window.isLocationActive ? scene.getCurrentLocationId() : null;
+    const lobbyId = window.currentLobbyId;
+    const [initialPoint, state] = await Promise.all([
+        Server.getLocationScoutPoint(characterId),
+        locationId ? Server.getLocationCombatState(lobbyId, locationId) : null,
+    ]);
+    let configured = initialPoint;
+    const actor = state?.characters.find(person => Number(person.character_id) === Number(characterId));
     document.getElementById('trait-action-modal')?.remove();
-    const modal=document.createElement('div');modal.id='trait-action-modal';modal.className='modal';
-    modal.innerHTML='<form class="modal-content" style="max-width:540px;display:grid;gap:12px"><h3>Осмотр территории</h3><div class="scout-point" role="status"></div><button type="button" class="btn btn-secondary scout-configure">Задать точку и направление на карте</button><label>Чем осматриваем <select name="instrument" class="form-control"><option value="">Без оптики</option></select></label><div class="trait-result" style="white-space:pre-line" role="status"></div><button class="btn btn-primary" type="submit">Осмотреть</button><button class="btn btn-secondary trait-close" type="button">Закрыть</button></form>';
-    const form=modal.querySelector('form'),select=form.elements.instrument,paths=[];
-    const refresh=()=>{
-        modal.querySelector('.scout-point').textContent=configured.point?`Точка ГМа · ${configured.location_name} · (${configured.point.x.toFixed(1)}, ${configured.point.y.toFixed(1)}), этаж ${configured.point.floor_level}`:actor?'Осмотр из текущего положения персонажа':'ГМ ещё не задал точку наблюдения. Попросите его открыть подлокацию и задать точку в этом листе.';
-        form.querySelector('[type="submit"]').disabled=!configured.point&&!actor;
+    const modal = document.createElement('div');
+    modal.id = 'trait-action-modal';
+    modal.className = 'modal';
+    modal.innerHTML = `
+        <form class="modal-content scout-dialog" role="dialog" aria-modal="true" aria-labelledby="scout-dialog-title">
+            <h3 id="scout-dialog-title">Осмотр территории</h3>
+            <fieldset class="scout-sources">
+                <legend>Откуда смотреть</legend>
+                <label class="scout-source">
+                    <input type="radio" name="scout_source" value="current" aria-describedby="scout-current-description">
+                    <span><strong>С места персонажа</strong>
+                    <span class="scout-source-text" id="scout-current-description">Осмотр в направлении взгляда персонажа.</span>
+                    <span class="scout-source-status scout-current-status"></span></span>
+                </label>
+                <div class="scout-point-card">
+                    <label class="scout-source">
+                        <input type="radio" name="scout_source" value="point" aria-describedby="scout-remote-description">
+                        <span><strong>Из точки на карте</strong>
+                        <span class="scout-source-text" id="scout-remote-description">Отдельный обзор из точки ГМа. Персонаж остаётся на месте.</span>
+                        <span class="scout-source-status scout-point"></span></span>
+                    </label>
+                    <button type="button" class="btn btn-secondary scout-configure"></button>
+                </div>
+            </fieldset>
+            <label class="scout-instrument">Чем смотреть <select name="instrument" class="form-control"></select></label>
+            <section class="scout-rules" aria-label="Сложность и бонусы">
+                <p class="scout-difficulty"><strong>СЛ 12</strong><span>Вычтите бонусы Внимательности, Тактики и предмета.</span></p>
+                <dl class="scout-bonuses">
+                    <div><dt>Оружие</dt><dd><strong>Дальность ÷ 5</strong><small>округляется вниз</small></dd></div>
+                    <div><dt>Обычный бинокль</dt><dd><strong>+10</strong><small>с 06:00 до 22:00</small></dd></div>
+                    <div><dt>Бинокль Ночной</dt><dd><strong>+10</strong><small>круглосуточно</small></dd></div>
+                    <div><dt>Бинокль с дальномером</dt><dd><strong>+15</strong><small>круглосуточно</small></dd></div>
+                </dl>
+            </section>
+            <div class="scout-availability" role="status"></div>
+            <div class="trait-result scout-result" role="status"></div>
+            <div class="scout-actions">
+                <button class="btn btn-secondary trait-close" type="button">Закрыть</button>
+                <button class="btn btn-primary" type="submit"></button>
+            </div>
+        </form>`;
+    const form = modal.querySelector('form');
+    const {scout_source: source, instrument} = form.elements;
+    const [currentSource, pointSource] = source;
+    const sources = form.querySelector('.scout-sources');
+    const submit = form.querySelector('[type="submit"]');
+    const configure = modal.querySelector('.scout-configure');
+    const resultText = modal.querySelector('.trait-result');
+    const binoculars = [];
+    const visit = (value, path) => {
+        if (Array.isArray(value)) {
+            value.forEach((item, index) => visit(item, [...path, index]));
+            return;
+        }
+        if (!value || typeof value !== 'object') return;
+        if (value.templateId && value.category === 'misc' && /^Бинокль/.test(value.name || '')) {
+            binoculars.push({name: value.name, path});
+        }
+        for (const key of ['contents', 'pouches', 'storedItem']) visit(value[key], [...path, key]);
     };
-    const configure=modal.querySelector('.scout-configure');configure.hidden=!window.isGM||!locationId;
-    configure.onclick=async()=>{
-        modal.style.display='none';
-        const sheet=document.getElementById('character-sheet-modal'),display=sheet?.style.display;
-        if(sheet)sheet.style.display='none';
-        try{configured=await Server.setLocationScoutPoint(characterId,await scene.chooseScoutObservationPoint());refresh();}
-        catch(error){showNotification(error.message,'system');}
-        finally{if(sheet)sheet.style.display=display;modal.style.display='flex';}
-    };
-    for(const [index,weapon] of (data.weapons||[]).entries()){
-        const range=Number(weapon.range??weapon.attributes?.range)||0;
-        select.add(new Option(`${weapon.name||'Оружие'} · дальность ${range}`,`weapon:${index}`));
+    for (const root of ['inventory', 'equipment']) {
+        for (const [key, value] of Object.entries(data[root] || {})) visit(value, [root, key]);
     }
-    if(actor?.drawn_weapon_index!=null)select.value=`weapon:${actor.drawn_weapon_index}`;
-    const visit=(value,path)=>{
-        if(Array.isArray(value)){value.forEach((item,index)=>visit(item,[...path,index]));return;}
-        if(!value||typeof value!=='object')return;
-        if(value.templateId&&value.category==='misc'&&/^Бинокль/.test(value.name||'')){paths.push(path);select.add(new Option(value.name,`item:${paths.length-1}`));}
-        for(const key of ['contents','pouches','storedItem'])visit(value[key],[...path,key]);
-    };
-    for(const root of ['inventory','equipment'])for(const [key,value] of Object.entries(data[root]||{}))visit(value,[root,key]);
-    if(!configured.point&&actor){
-        // Из текущего положения используются только оружие в руках или бинокль.
-        for(const option of [...select.options])if(option.value.startsWith('weapon:')&&option.value!==`weapon:${actor.drawn_weapon_index}`)option.remove();
-        select.options[0].textContent='Оружие в руках: дальность / 5';
-    }
-    modal.querySelector('.trait-close').onclick=()=>modal.remove();
-    modal.onclick=event=>{if(event.target===modal)modal.remove();};
-    form.onsubmit=async event=>{
-        event.preventDefault();const button=form.querySelector('[type="submit"]');button.disabled=true;
-        try{
-            const [type,index]=select.value.split(':'),instrument=type==='item'?{item_path:paths[Number(index)]}:type==='weapon'?{weapon_index:Number(index)}:{};
-            let details;
-            if(configured.point){
-                details=await Server.scoutFromPoint(characterId,instrument);
-                modal.remove();window.closeCharacterSheet?.();
-                await window.enterLocation(details.location_id,{scoutView:details});
-                scene.setLocationViewLevel(details.point.floor_level);
-                showNotification(`Осмотр: ${details.check.total} против СЛ ${details.check.difficulty} — ${details.check.success?'успех':'провал'}`,'system');
-            }else{
-                const result=await Server.performLocationCombatAction(window.currentLobbyId,locationId,{location_character_id:actor.location_character_id,action_key:'scout_location',attribute_choice:type==='item'?instrument:{}});
-                scene.setCombatState(result.state);details=result.narrative_action;scene.setScoutedCharacters(details.targets||[],characterId);
-                const check=details.check;
-                modal.querySelector('.trait-result').textContent=`Осмотр: ${check.total} против СЛ ${check.difficulty} — ${check.success?'успех':'провал'}\n${details.targets.map(target=>`${target.name} · (${target.x.toFixed(1)}, ${target.y.toFixed(1)}), этаж ${target.floor_level||0}`).join('\n')||'Новых открытых целей не обнаружено'}`;
+
+    const refresh = (preferredSource = source.value) => {
+        currentSource.disabled = !actor;
+        pointSource.disabled = !configured.point;
+        source.value = preferredSource === 'point' && configured.point ? 'point'
+            : actor ? 'current' : configured.point ? 'point' : '';
+
+        const point = source.value === 'point' ? configured.point : null;
+        const blocked = state?.status === 'active' && (!point || point.location_id === locationId);
+        const saved = configured.point;
+        modal.querySelector('.scout-current-status').textContent = actor
+            ? `Миниатюра размещена · этаж ${actor.floor_level ?? 0}`
+            : 'Сначала разместите персонажа в открытой подлокации.';
+        modal.querySelector('.scout-point').textContent = saved
+            ? `Точка ГМа · ${configured.location_name} · (${saved.x.toFixed(1)}, ${saved.y.toFixed(1)}) · этаж ${saved.floor_level}`
+            : 'Точку ещё не задали.';
+        modal.querySelector('.scout-availability').textContent = blocked ? 'Осмотр территории доступен до начала боя.' : '';
+        submit.disabled = !source.value || blocked;
+        submit.textContent = point ? 'Открыть обзор' : actor ? 'Осмотреться на месте' : 'Начать осмотр';
+        configure.hidden = !window.isGM || !locationId || state?.status === 'active';
+        configure.textContent = saved ? 'Изменить точку на карте' : 'Поставить точку на карте';
+
+        const previousInstrument = instrument.value;
+        const drawnWeapon = actor ? (data.weapons || [])[actor.drawn_weapon_index] : null;
+        instrument.replaceChildren(new Option(
+            !point && drawnWeapon ? `${drawnWeapon.name || 'Оружие'} · в руках` : 'Без оптики', '',
+        ));
+        if (point) {
+            for (const [index, weapon] of (data.weapons || []).entries()) {
+                const range = Number(weapon.range ?? weapon.attributes?.range) || 0;
+                instrument.add(new Option(`${weapon.name || 'Оружие'} · дальность ${range}`, `weapon:${index}`));
             }
-        }catch(error){showNotification(error.message||'Осмотр не выполнен','system');}
-        finally{button.disabled=false;}
+        }
+        binoculars.forEach((item, index) => instrument.add(new Option(item.name, `item:${index}`)));
+        if ([...instrument.options].some(option => option.value === previousInstrument)) instrument.value = previousInstrument;
+        instrument.disabled = !source.value || blocked;
     };
-    refresh();document.body.append(modal);modal.style.display='flex';
+    sources.addEventListener('change', () => {
+        resultText.textContent = '';
+        refresh();
+    });
+    instrument.addEventListener('change', () => { resultText.textContent = ''; });
+    configure.onclick = async () => {
+        modal.style.display = 'none';
+        const sheet = document.getElementById('character-sheet-modal');
+        const display = sheet?.style.display;
+        if (sheet) sheet.style.display = 'none';
+        try {
+            const point = await scene.chooseScoutObservationPoint();
+            if (!point || !modal.isConnected) return;
+            configured = await Server.setLocationScoutPoint(characterId, point);
+            resultText.textContent = '';
+            refresh('point');
+        } catch (error) {
+            resultText.textContent = error.message;
+        } finally {
+            if (sheet) sheet.style.display = display;
+            modal.style.display = 'flex';
+            configure.focus();
+        }
+    };
+    modal.querySelector('.trait-close').onclick = () => modal.remove();
+    modal.onclick = event => { if (event.target === modal) modal.remove(); };
+    form.onsubmit = async event => {
+        event.preventDefault();
+        if (submit.disabled) return;
+        submit.disabled = sources.disabled = instrument.disabled = configure.disabled = true;
+        resultText.textContent = 'Выполняется осмотр…';
+        try {
+            const [type, index] = instrument.value.split(':');
+            const choice = type === 'item' ? {item_path: binoculars[Number(index)].path}
+                : type === 'weapon' ? {weapon_index: Number(index)} : {};
+            if (source.value === 'point') {
+                const details = await Server.scoutFromPoint(characterId, choice);
+                if (!modal.isConnected) return;
+                modal.remove();
+                window.closeCharacterSheet?.();
+                await window.enterLocation(details.location_id, {scoutView: {...details, returnLocationId: locationId}});
+                scene.setLocationViewLevel(details.point.floor_level);
+            } else {
+                const result = await Server.performLocationCombatAction(lobbyId, locationId, {
+                    location_character_id: actor.location_character_id, action_key: 'scout_location', attribute_choice: choice,
+                });
+                scene.setCombatState(result.state);
+                const {check, targets} = result.narrative_action;
+                scene.setScoutedCharacters(targets, characterId);
+                renderScoutingResult(resultText, check, targets);
+            }
+        } catch (error) {
+            resultText.textContent = error.message || 'Осмотр не выполнен';
+        } finally {
+            sources.disabled = configure.disabled = false;
+            refresh();
+        }
+    };
+    refresh();
+    document.body.append(modal);
+    modal.style.display = 'flex';
 }

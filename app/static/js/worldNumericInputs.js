@@ -8,6 +8,41 @@ export function syncNumericInput(input, value) {
     else input.value = value;
 }
 
+export function bindRepeatedStep(button, { step, commit = () => {}, cancel = () => {} }) {
+    let pointer = null, timer = null, changed = false;
+    const finish = (event, confirmed) => {
+        if (event.pointerId !== pointer) return;
+        clearTimeout(timer);
+        pointer = null;
+        if (confirmed && changed) commit();
+        else cancel();
+    };
+    const repeat = () => {
+        if (!button.isConnected) {
+            finish({ pointerId: pointer }, false);
+            return;
+        }
+        if (button.disabled || step() === false) return;
+        changed = true;
+        timer = setTimeout(repeat, 85);
+    };
+    button.addEventListener('pointerdown', event => {
+        if (!event.isPrimary || event.button !== 0 || pointer !== null) return;
+        event.preventDefault();
+        pointer = event.pointerId;
+        button.setPointerCapture(pointer);
+        changed = step() !== false;
+        if (changed) timer = setTimeout(repeat, 300);
+    });
+    button.addEventListener('pointerup', event => finish(event, true));
+    button.addEventListener('pointercancel', event => finish(event, false));
+    button.addEventListener('lostpointercapture', event => finish(event, false));
+    // Клавиатура и вспомогательные технологии активируют кнопку событием click.
+    button.addEventListener('click', event => {
+        if (event.detail === 0 && step() !== false) commit();
+    });
+}
+
 // Shared by the world editor and the location inspector. Empty drafts are not zero.
 export function readNumericInput(input, { report = false, precision } = {}) {
     const draft = input.value.trim().replace(',', '.');

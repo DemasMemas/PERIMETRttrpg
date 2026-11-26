@@ -12,6 +12,35 @@ const subtypeUrl = `data:text/javascript;base64,${Buffer.from(subtypeSource).toS
 const moduleUrl = `data:text/javascript;base64,${Buffer.from(
     source.replace("'./locationGrassSubtype.js'", `'${subtypeUrl}'`)).toString('base64')}`;
 
+test('параллельные полосы совпадают с цельной текстурой и отбрасываются после правки клеток', async () => {
+    const { createLocationTerrainPixels } = await import(moduleUrl);
+    const { prepareLocationTerrainPixelImage } = await import('../app/static/js/locationTerrainPixelWork.js');
+    const terrains = ['grass', 'water', 'shallow_water', 'sand', 'rock'];
+    const tiles = Array.from({ length: 17 }, (_, z) => Array.from({ length: 16 }, (_, x) => ({
+        terrain: terrains[(z + x) % terrains.length], grass_subtype: z % 2 ? 'forest' : 'plain',
+    })));
+    const run = async (bands, { onResult }) => {
+        assert.equal(bands.length, 3);
+        for (const task of [...bands].reverse()) {
+            const image = createLocationTerrainPixels(task.locationTiles, task.pixelsPerTile,
+                true, task.rowStart, task.rowCount);
+            onResult(task, { image });
+        }
+    };
+    const parallel = await prepareLocationTerrainPixelImage(tiles, 32, { run, concurrency: 3 });
+    const plain = createLocationTerrainPixels(tiles, 32, true);
+    assert.deepEqual(parallel.data, plain.data);
+    assert.deepEqual(parallel.grassBlendData, plain.grassBlendData);
+    assert.ok(parallel.matches(tiles));
+    tiles[5][0].terrain = 'rock';
+    assert.equal(parallel.matches(tiles), false);
+    const controller = new AbortController();
+    const canceled = await prepareLocationTerrainPixelImage(tiles, 32, {
+        signal: controller.signal, run: async () => controller.abort(),
+    });
+    assert.equal(canceled, null);
+});
+
 test('terrain texture varies by soil and blends adjacent cells continuously', async () => {
     const { createLocationTerrainPixels, updateLocationTerrainPixels } = await import(moduleUrl);
     const tiles = [[...['grass', 'sand', 'swamp', 'rock'].map(terrain => ({ terrain }))]];
@@ -347,7 +376,7 @@ test('land overlay follows slope geometry and water has a solid backing', () => 
 });
 
 test('local terrain minification uses mipmaps only where the WebGL context supports them', () => {
-    const start = scene.indexOf('const image = createLocationTerrainPixels(tiles, 32, true);',
+    const start = scene.indexOf('const image = preparedImage || createLocationTerrainPixels(tiles, 32, true);',
         scene.indexOf('function rebuildLocationTerrainSurface('));
     const last = 'terrainGrassBlendTexture.needsUpdate = true;';
     const end = scene.indexOf(last, start) + last.length;
@@ -366,7 +395,7 @@ test('local terrain minification uses mipmaps only where the WebGL context suppo
             ${setup}
             return [terrainSurfaceTexture, terrainGrassBlendTexture];
         })()`, { THREE, renderer: { capabilities: { isWebGL2 } },
-            tiles: [], createLocationTerrainPixels: () => image });
+            tiles: [], preparedImage: null, createLocationTerrainPixels: () => image });
     };
     for (const texture of build(1536, true)) {
         assert.equal(texture.minFilter, 4);

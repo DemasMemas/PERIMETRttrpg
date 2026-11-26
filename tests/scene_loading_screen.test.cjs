@@ -10,6 +10,59 @@ const helpers = main.slice(main.indexOf('let sceneLoadingGeneration = 0;'),
 const worldLoad = main.slice(main.indexOf('function resumeWorldMapLoad()'),
     main.indexOf('function setLocationViewActive('));
 
+test('подготовка контактных теней остаётся внутри ожидания первого кадра и не включается для покинутой сцены', async () => {
+    const local = fs.readFileSync(path.join(__dirname, '../app/static/js/locationScene.js'), 'utf8');
+    const warm = local.slice(local.indexOf('function warmLocationFirstFrame('),
+        local.indexOf('export function prepareInitialLocationFrame('));
+    const steps = [];
+    const modelFrames = [];
+    let finishFade, finishModels;
+    const fadeReady = new Promise(resolve => { finishFade = resolve; });
+    const modelsReady = new Promise(resolve => { finishModels = resolve; });
+    const context = vm.createContext({
+        portableLightRenderer: {async warm() { steps.push('lights'); }},
+        locationStoreyFade: {async warm() { steps.push('fade'); await fadeReady; }},
+        locationContactShadows: {async prepare() { steps.push('contacts'); }},
+        currentLocationData: {}, renderer: {}, scene: {}, camera: {},
+        characterModels: new Map([[1, {model: {}}]]), locationObjectMeshes: [], roofMeshes: [], locationRenderBatches: null,
+        whenLocationModelReady: () => modelsReady,
+        getLocationBuildingViews: () => new Map(), console, setTimeout, clearTimeout,
+        requestAnimationFrame: callback => { modelFrames.push(callback); return modelFrames.length; },
+        cancelAnimationFrame() {},
+    });
+    vm.runInContext(warm, context);
+    const first = context.warmLocationFirstFrame();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(steps, [], 'материалы очков и противогазов должны загрузиться до прогрева');
+    finishModels();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(steps, [], 'поза и приборы должны получить обычный кадровый update');
+    modelFrames.shift()();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(steps, ['lights', 'fade']);
+    finishFade();
+    await first;
+    assert.deepEqual(steps, ['lights', 'fade', 'contacts']);
+    steps.length = 0;
+    context.locationStoreyFade.warm = async () => {
+        steps.push('fade');
+        context.currentLocationData = {};
+    };
+    const next = context.warmLocationFirstFrame();
+    await new Promise(resolve => setImmediate(resolve));
+    modelFrames.shift()();
+    await next;
+    assert.deepEqual(steps, ['lights', 'fade'], 'поздняя подготовка не трогает следующую сцену');
+    steps.length = 0;
+    context.whenLocationModelReady = () => new Promise(() => {});
+    const controller = new AbortController();
+    const cancelled = context.warmLocationFirstFrame(controller.signal);
+    await new Promise(resolve => setImmediate(resolve));
+    controller.abort();
+    await cancelled;
+    assert.deepEqual(steps, [], 'отмена прерывает ожидание неответившей модели');
+});
+
 function harness() {
     const classes = new Set();
     const screen = { classList: {

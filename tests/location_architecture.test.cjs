@@ -9,6 +9,23 @@ const createSceneContext = values => vm.createContext(sceneContext(values));
 const read = name => fs.readFileSync(path.join(__dirname, '../app/static/js', name), 'utf8');
 const load = async name => import(`data:text/javascript;base64,${Buffer.from(read(name)).toString('base64')}`);
 
+test('Замена крыши использует верхний этаж и сохраняет контур над провалами перекрытий', async () => {
+    const {upperRoofFootprints}=await load('locationArchitecture.js');
+    const floor=(level,width=12)=>({type:'floor',tile_x:6,tile_y:6,properties:{level,offset_x:-.5,offset_z:-.5,dimensions:{width,depth:12,height:.12}}});
+    const body={x:0,z:0,width:12,depth:12,level:2};
+    const roof={type:'roof',tile_x:1,tile_y:1,properties:{level:2,offset_x:0,offset_z:0,
+        roof_section:{level:2,origin:[1.5,1.5],owner:0,bodies:[body]}}};
+    assert.deepEqual(upperRoofFootprints([floor(0),floor(1),floor(2,4),roof]),
+        {level:2,rects:[{x:0,z:0,width:12,depth:12}]});
+    const fresh=upperRoofFootprints([floor(0),floor(1,4)]);
+    assert.equal(fresh.level,1);assert.equal(fresh.rects.length,1);assert.equal(fresh.rects[0].width,4);
+    const moved=structuredClone(roof);moved.tile_x+=20;moved.tile_y+=10;moved.properties.rotation=Math.PI/2;
+    const transformed=upperRoofFootprints([floor(2,4),moved]);
+    assert.equal(transformed.level,2);assert.equal(transformed.rects[0].width,12);assert.equal(transformed.rects[0].depth,12);
+    assert.ok(Math.abs(transformed.rects[0].x-20)<1e-8);
+    assert.ok(Math.abs(transformed.rects[0].z-1)<1e-8);
+});
+
 test('floor fit follows a complete rotated wall contour on the selected level', async () => {
     const { floorFitPlan, floorVisualPose, structurePose } = await load('locationArchitecture.js');
     const make = (type, x, z, width, depth, angle, level = 1) => {
@@ -261,7 +278,7 @@ test('door frame follows its wall height and color while its panel stays separat
     assert.equal(standalone.color, '#4e3829');
     const scene = read('locationScene.js');
     assert.match(scene, /const frame = doorFrameStyle\(obj, relatedObjects \|\| \[\]\)/);
-    assert.match(scene, /new THREE\.MeshStandardMaterial\(\{ color: frame\.color \}\)/);
+    assert.match(scene, /const frameMaterial = makeLining\(frame\.color\)/);
     assert.match(scene, /new THREE\.BoxGeometry\(jamb, trim\.postHeight, frame\.depth\)/);
 });
 
@@ -275,6 +292,12 @@ test('house wall wear is slight and localized to the base, corners, and entrance
     assert.equal(clean, 1);
     assert.ok(base < clean && corner < clean && entrance < houseWallWear(-0.45, 0.3, -2, 2));
     assert.ok(Math.min(base, corner, entrance) >= 0.85);
+    // На общем краю двух этажей окраска не образует новый тёмный цоколь.
+    for (const x of [-2, -1, 0, 1, 2]) {
+        assert.equal(houseWallWear(x, 0, -2, 2, [], 2.4),
+            houseWallWear(x, 2.4, -2, 2));
+    }
+    assert.equal(houseWallWear(0, 0, -2, 2, [], 4.8), 1);
 });
 
 test('interior floor finds a nearby doorway without including distant doors', async () => {

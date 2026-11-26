@@ -9,6 +9,13 @@ from app.services.character_traits import background_is,facial_profile
 from app.services.exceptions import ValidationError
 
 
+BINOCULARS = {
+    'Бинокль': (10, False),
+    'Бинокль Ночной': (10, True),
+    'Бинокль с дальномером и увеличенной кратностью': (15, True),
+}
+
+
 def observation_point(character_id,user_id,point=None):
     """Точку и направление задаёт ГМ; получить её может только управляющий листом."""
     from app.services.character import CharacterService
@@ -80,18 +87,18 @@ def inspect(actor,choice,*,remote=False):
         parent,index=inventory_slot(data,choice['item_path']);item=parent[index]
         from app.models.templates import ItemTemplate
         template=db.session.get(ItemTemplate,item.get('templateId')) if type(item.get('templateId')) is int else None
-        if not (template and template.category=='misc' and template.name.startswith('Бинокль')
+        if not (template and template.category=='misc' and template.name in BINOCULARS
                 and item.get('name')==template.name and item.get('category')==template.category):
             raise ValidationError('Выберите бинокль из каталога')
-        item_bonus=(template.attributes or {}).get('scouting_bonus')
-        if item_bonus not in {15,25}:raise ValidationError('Выберите бинокль с бонусом осмотра 15 или 25')
-        night_optic=template.name in {'Бинокль Ночной','Бинокль с дальномером и увеличенной кратностью'}
+        item_bonus, night_optic = BINOCULARS[template.name]
+        if not night_optic and not 6 * 60 <= actor.location.lobby.game_time_minutes < 22 * 60:
+            raise ValidationError('Обычный бинокль работает с 06:00 до 22:00. Для осмотра ночью выберите другую оптику.')
     awareness=C._base_skill_modifier(data,'skills.physical.awareness');tactics=C._base_skill_modifier(data,'skills.other.tactics')
     from app.services.weather_rules import at_character
     check=C._narrative_skill_check(data,'skills.physical.awareness.visual',
         darkness=C._is_dark_at_character(actor.location,actor) and not night_optic,
         weather=at_character(actor.location,actor))
-    difficulty=20-awareness-tactics-item_bonus
+    difficulty=12-awareness-tactics-item_bonus
     total=check['total']-awareness
     success=not check.get('automatic_failure') and total>=difficulty
     targets=[]

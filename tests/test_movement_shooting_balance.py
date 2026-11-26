@@ -1,4 +1,5 @@
 from itertools import product
+from math import pi
 
 import pytest
 from sqlalchemy.orm.attributes import flag_modified
@@ -6,7 +7,7 @@ from sqlalchemy.orm.attributes import flag_modified
 from app.extensions import db
 from app.models import Lobby, LobbyCharacter, Location, LocationCharacter, LocationCombatState, LocationObject, User
 from app.services.combat import CombatService
-from app.services.exceptions import ValidationError
+from app.services.exceptions import ShotDifficultyWarning, ValidationError
 
 
 @pytest.mark.parametrize('shooter,target,evading', product([None, 'walk', 'run', 'sprint'], [None, 'walk', 'run', 'sprint'], [False, True]))
@@ -91,6 +92,40 @@ def shoot(arena, **kwargs):
                                         **kwargs)
 
 
+def test_shot_difficulty_warning_uses_final_check_before_spending_or_rolling(arena, monkeypatch):
+    from app.models import DeferredCombatAction
+    from app.services.combat import weather_at
+
+    _, _, actor, target = arena
+    data = actor.character.data
+    data['equipment'] = {'helmet': {'accuracyPenalty': 4}}
+    actor.movement_mode_this_turn = 'run'
+    flag_modified(actor.character, 'data')
+    db.session.commit()
+    monkeypatch.setattr('app.services.combat.weather_at',
+                        lambda *args: {**weather_at(*args), 'accuracy': -1})
+    rolls = []
+    monkeypatch.setattr('app.services.combat.random.randint', lambda *_: rolls.append(10) or 10)
+    payload = {'fire_mode': 'unaimed', 'target_character_id': target.character_id,
+               'action_points': 2, 'pending_action_id': 'confirmed-high-difficulty'}
+
+    with pytest.raises(ShotDifficultyWarning) as warning:
+        shoot(arena, **payload, shot_warning_threshold=15)
+    difficulty = warning.value.difficulty
+    assert 15 <= difficulty <= 20
+    with pytest.raises(ShotDifficultyWarning):
+        shoot(arena, **payload, shot_warning_threshold=int(difficulty))
+    assert actor.action_points_current == 20
+    assert actor.character.data['weapons'][0]['ammo'] == 20
+    assert not rolls
+    assert db.session.get(DeferredCombatAction, payload['pending_action_id']) is None
+
+    result = shoot(arena, **payload)['attack']['results'][0]
+    assert result['difficulty'] - result['stress_check_modifier'] == difficulty
+    assert actor.action_points_current == 18
+    assert actor.character.data['weapons'][0]['ammo'] == 19
+
+
 def cover(arena, height):
     item = LocationObject(location_id=arena[1].id, type='cover', name='Wall', tile_x=5, tile_y=1,
                           properties={'height': height, 'cover_hp': 100, 'cover_max_hp': 100})
@@ -115,12 +150,78 @@ def test_aimed_shot_at_covered_zone_is_rejected_before_spending_resources(arena)
 @pytest.mark.parametrize('height', [1.1, 1.6])
 def test_unaimed_shot_at_partially_covered_target_has_no_disadvantage(arena, monkeypatch, height):
     _, _, _, target = arena
+    target.facing_x, target.facing_y = -1, 0
     cover(arena, height)
     monkeypatch.setattr('app.services.combat.random.randint', lambda *_: 10)
     result = shoot(arena, fire_mode='unaimed', target_character_id=target.character_id, action_points=2)
     assert result['attack']['cover']['accuracy_penalty'] == 0
     assert result['attack']['shooting_disadvantage'] is False
     assert len(result['attack']['results'][0]['rolls']) == 1
+
+
+@pytest.mark.parametrize('is_open', [False, True])
+def test_window_exposes_chest_but_keeps_wall_below_the_opening(arena, monkeypatch, is_open):
+    _, location, actor, target = arena
+    target.pos_x = 8
+    wall = LocationObject(location_id=location.id, type='wall', name='Стена', tile_x=4, tile_y=1,
+        properties={'rotation': pi / 2, 'dimensions': {'width': 4, 'depth': .25, 'height': 2.5}})
+    window = LocationObject(location_id=location.id, type='window', name='Окно', tile_x=4, tile_y=1,
+        properties={'rotation': pi / 2, 'elevation': 1.4, 'is_open': is_open,
+                    'dimensions': {'width': 1.5, 'depth': .15, 'height': 1},
+                    'cover_base_physical_protection': 80})
+    db.session.add_all([wall, window])
+    db.session.flush()
+
+    cover = CombatService._cover_analysis(location.id, actor, target)
+    assert 'chest' not in cover['zones']
+    assert cover['zones']['left_leg']['object_id'] == wall.id
+
+    actor.aimed_target_character_id = target.character_id
+    actor.aimed_weapon_index = 0
+    cost = CombatService._weapon_ergonomics_profile(actor, actor.character.data['weapons'][0], 0)['aimed_shot_action_points']
+    monkeypatch.setattr('app.services.combat.random.randint', lambda low, high: high)
+    attack = shoot(arena, fire_mode='aimed', target_character_id=target.character_id,
+                   target_zone='chest', action_points=cost)
+    shot, = attack['attack']['results']
+    assert shot['zone'] == 'chest' and shot['damage'] > 0
+    assert not shot.get('cover_hit')
+
+
+def test_direct_shot_at_closed_glass_damages_it_without_losing_penetration(arena, monkeypatch):
+    _, location, actor, target = arena
+    target.pos_x = 6
+    window = LocationObject(location_id=location.id, type='window', name='Стекло', tile_x=4, tile_y=1,
+        properties={'rotation': pi / 2, 'is_open': False, 'cover_hp': 50, 'cover_base_physical_protection': 80})
+    db.session.add(window)
+    actor.character.data['weapons'][0]['attributes'] = {'damage': 10, 'armor_piercing': 7}
+    flag_modified(actor.character, 'data')
+    db.session.commit()
+
+    monkeypatch.setattr('app.services.combat.random.randint', lambda low, high: high)
+    attack = shoot(arena, fire_mode='unaimed', target_object_id=window.id, action_points=2)
+    shot, = attack['attack']['results']
+    assert shot['cover_penetrated'] and shot['cover_protection'] == 0
+    assert shot['cover_damage']['hp'] == 40
+    assert shot['target_behind_cover_result']['armor_piercing'] == 7
+
+
+def test_closed_hatch_intercepts_shot_at_opening_instead_of_surrounding_floor(arena):
+    _, location, actor, target = arena
+    actor.floor_level = 1
+    target.pos_x = 4
+    slab = LocationObject(location_id=location.id, type='floor', name='Перекрытие', tile_x=1, tile_y=1,
+        properties={'level': 1, 'building_id': 'hatch-test', 'dimensions': {'width': 7, 'depth': 3, 'height': .15}})
+    hatch = LocationObject(location_id=location.id, type='hatch', name='Люк', tile_x=2, tile_y=1,
+        properties={'level': 1, 'building_id': 'hatch-test', 'is_open': False,
+                    'dimensions': {'width': 3, 'depth': 2, 'height': .12}})
+    db.session.add_all([slab, hatch])
+    db.session.flush()
+
+    cover = CombatService._cover_analysis(location.id, actor, target)
+    assert cover['zones']['chest']['object_id'] == hatch.id
+
+    hatch.properties = {**hatch.properties, 'is_open': True}
+    assert CombatService._cover_analysis(location.id, actor, target)['grade'] == 'none'
 
 
 @pytest.mark.parametrize('mode', ['unaimed', 'area'])

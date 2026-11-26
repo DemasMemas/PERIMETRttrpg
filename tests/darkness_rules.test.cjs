@@ -17,5 +17,7 @@ test('world darkness runs from 22:00 through 05:59', async () => {
 test('Лист учитывает условные модификаторы зрения и стрельбы в темноте', () => {
     const sheet = fs.readFileSync(path.join(__dirname, '../app/static/js/characterSheet.js'), 'utf8');
     assert.match(sheet, /darkness \? 'darkness_awareness' : 'light_awareness'/);
-    assert.match(sheet, /awarenessMode === 'visual' \? 'darkness_visual_immunity' : 'darkness_shooting_immunity'/);
+    assert.match(sheet, /darkness && usesNightVision\(data\) \? 0/);
+    const passives = fs.readFileSync(path.join(__dirname, '../app/services/equipment_passives.py'), 'utf8');
+    assert.match(passives, /stat=='awareness_penalty' else 'darkness_accuracy'/);
 });

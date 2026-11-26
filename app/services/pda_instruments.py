@@ -22,7 +22,7 @@ def readings(source):
                     from app.extensions import db
                     from app.models import Location
                     scene=db.session.get(Location,position['location_id'])
-                    radiation=C._location_tile_radiation(scene,position['x'],position['y'])
+                    radiation=C._location_tile_radiation(scene,position['x'],position['y'],position.get('level',0))
                 else:
                     from app.services.map import MapService
                     tile=MapService.get_tile_data(source['character'].lobby_id,position['tile_x'],position['tile_y'])

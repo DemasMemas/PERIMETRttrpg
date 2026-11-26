@@ -54,6 +54,12 @@ module.exports=async({page,request,token,lobby,base,safeSession})=>{
     const fighter=state.characters.find(c=>c.character_id===actor.id);
     await request(loc+'/combat/adjust',{location_character_id:spawned.location_character_id,action_points:2-fighter.action_points_current},token);
     await start('cover-m19');await click(await project(41.5,height,49.7));
+    await page.until("window.locationCombatState?.current_character?.deferred_action?.remaining_action_points===3",
+        'Установка ждёт оплаты оставшихся 3 ОД');
+    state=await request(loc+'/combat',null,token,'GET');
+    assert.equal(state.current_character.location_character_id,spawned.location_character_id);
+    assert.ok(state.current_character.free_actions_current>0,'Ход сохраняется, пока есть СД');
+    await request(loc+'/combat/end_turn',{location_character_id:spawned.location_character_id},token);
     await page.until(`__coverEvents.some(e=>e.object?.properties?.crafted_cover==='recipe-m19'&&e.object.id!==${wood.id})`,'Боевое длительное действие завершило установку');
     state=await request(loc+'/combat',null,token,'GET');
     const after=state.characters.find(c=>c.character_id===actor.id);

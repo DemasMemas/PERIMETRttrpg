@@ -78,6 +78,37 @@ def test_place_replay_and_move_by_another_adjacent_character_preserve_instance(s
     assert obj.properties['rotation']==1.2
 
 
+def test_regular_workbench_can_be_moved_by_an_adjacent_player(station_game):
+    pair = station_game
+    obj = LocationObject(location_id=pair['location'].id, tile_x=5, tile_y=4,
+                         name='Станок Бронника', type='household_workbench',
+                         properties={'dimensions': {'width': 1.4, 'depth': .6, 'height': .9}})
+    db.session.add(obj)
+    db.session.commit()
+    request = payload(pair, operation='move', object_id=obj.id, object_revision=obj.revision,
+                      x=4, y=6, floor_level=0)
+    _, moved, created = operate(pair['lobby'].id, pair['location'].id, pair['actor_user']['id'], request)
+    assert not created
+    assert moved.id == obj.id
+    assert (moved.tile_x, moved.tile_y) == (4, 6)
+    assert moved.properties['dimensions'] == {'width': 1.4, 'depth': .6, 'height': .9}
+
+
+@pytest.mark.parametrize('legacy', [False, True])
+def test_climb_plan_crosses_a_portable_workbench(station_game, legacy):
+    from app.services.combat import CombatService
+
+    pair = station_game
+    _, obj = place(pair)
+    if legacy:
+        obj.properties = {**obj.properties, 'traversal_category': 'blocked'}
+        db.session.flush()
+    plan = CombatService._object_climb_plan(pair['location'], pair['actor_location'], obj)
+    assert plan['special_action'] == 'climb'
+    assert plan['climbs'] == [{'base_cost': 5, 'category': 'low'}]
+    assert plan['path'][-1][0] > obj.tile_x
+
+
 def test_place_legacy_distillery_keeps_its_instance(station_game):
     pair=station_game;character=pair['actor_character']
     data=deepcopy(character.data)
@@ -280,3 +311,97 @@ def test_crafting_consumes_one_station_charge_and_checks_spoil_once(station_game
     repeated=call('finish',job_id=started.json['result']['id'],chosen_loss=[])
     assert repeated.status_code==200 and repeated.json['result']['replayed']
     assert obj.properties['station_tools'][0]['uses']==2
+
+
+@pytest.mark.parametrize('portable', [False, True])
+def test_station_repair_uses_bench_tools_and_keeps_one_receipt(station_game, client, auth_headers, portable):
+    from app.services.equipment_catalog import load_catalog
+
+    pair = station_game
+    character = pair['actor_character']
+    actor = pair['actor_location']
+    name = 'Набор инструментов Оружейника (Расширенные) 40/40'
+    kit = ItemTemplate(**next(row for row in load_catalog() if row['name'] == name))
+    db.session.add(kit)
+    db.session.flush()
+    properties = {'craft_workbench': 'Станок Оружейника', 'level': 0, 'offset_x': .5}
+    if portable:
+        tool = item_from_template(kit)
+        tool['uses'] = 2
+        properties.update(portable_station='recipe-m42', station_tools=[tool])
+    obj = LocationObject(location_id=actor.location_id, name='Верстак', type='household_workbench',
+                         tile_x=6, tile_y=4, properties=properties)
+    db.session.add(obj)
+    data = deepcopy(character.data)
+    data.setdefault('skills', {}).setdefault('other', {})['engineering'] = {'base': 20}
+    data['weapons'] = [{'id': 'damaged-weapon', 'name': 'Испытуемое оружие', 'category': 'weapon',
+                        'durability': 60, 'maxDurability': 100}]
+    character.data = data
+    db.session.commit()
+
+    url = f'/lobbies/{pair["lobby"].id}/locations/{actor.location_id}/stations/{obj.id}/repair'
+    headers = auth_headers(pair['actor_user'])
+    options = client.get(url, query_string={'character_id': character.id}, headers=headers)
+    assert options.status_code == 200, options.json
+    assert options.json['targets'][0]['preview'] == 'Прочность 60 → 80 из 95 · 15 мин.'
+    entry = options.json['targets'][0]
+    assert entry['before'] == {'durability': 60, 'maximum': 100}
+    assert entry['requirements']['engineering'] == 20
+    assert entry['requirements']['engineering_required'] is not None
+    assert entry['result']['maximum_before'] == 100
+    assert entry['result']['maximum_after'] == 95
+    assert character.data['weapons'][0]['durability'] == 60
+    payload = {'operation_id': 'repair-once', 'character_id': character.id,
+               'character_revision': character.revision, 'object_revision': obj.revision,
+               'item_path': ['weapons', 0], 'item_id': 'damaged-weapon'}
+    applied = client.post(url, headers=headers, json=payload)
+    assert applied.status_code == 200, applied.json
+    remaining = 1 if portable else 49
+    assert applied.json['result']['tool_uses'] == remaining
+    assert character.data['weapons'][0]['durability'] == 80
+    assert client.post(url, headers=headers, json=payload).json['result']['replayed']
+    assert (obj.properties['station_tools'][0]['uses'] if portable else obj.properties['station_repair_uses']) == remaining
+    history = character.data['health']['combatMeta']['actionJournal']
+    assert len([row for row in history if row['label'] == 'Ремонт на станке']) == 1
+
+    data = deepcopy(character.data)
+    data['skills']['other']['engineering'] = {'base': 5, 'bonus': 0}
+    character.data = data
+    db.session.commit()
+    blocked = client.get(url, query_string={'character_id': character.id}, headers=headers)
+    entry = blocked.json['targets'][0]
+    assert entry['requirements']['engineering'] == 5
+    assert entry['before']['durability'] == 80
+    assert entry['result']['after'] > 80
+    assert 'Инженерия' in entry['error']
+    assert character.data['weapons'][0]['durability'] == 80
+
+    actor.pos_x = 3.4
+    db.session.commit()
+    distant = client.get(url, query_string={'character_id': character.id}, headers=headers)
+    assert distant.status_code == 400
+
+
+def test_station_gas_mask_shows_durability_and_no_repair(station_game,client,auth_headers):
+    pair=station_game;actor=pair['actor_location'];character=pair['actor_character']
+    obj=LocationObject(location_id=actor.location_id,name='Станок Бронника',type='household_workbench',
+        tile_x=6,tile_y=4,properties={'craft_workbench':'Станок Бронника','level':0,'offset_x':.5})
+    db.session.add(obj)
+    data=deepcopy(character.data)
+    data.setdefault('equipment',{})['gasMask']={'id':'unrepairable-mask','name':'Противогаз',
+        'category':'gas_mask','durability':29,'maxDurability':50,'stage':1,'currentStageDurability':500}
+    character.data=data;db.session.commit()
+    before=deepcopy(character.data)
+    url=f'/lobbies/{pair["lobby"].id}/locations/{actor.location_id}/stations/{obj.id}/repair'
+    headers=auth_headers(pair['actor_user'])
+    response=client.get(url,query_string={'character_id':character.id},headers=headers)
+    assert response.status_code==200,response.json
+    item=next(entry for entry in response.json['targets'] if entry['id']=='unrepairable-mask')
+    assert item['before']=={'kind':'gas_mask','durability':29,'maximum':50}
+    assert 'Противогазы нельзя чинить' in item['error']
+    assert 'result' not in item and 'requirements' not in item
+    response=client.post(url,headers=headers,json={'character_id':character.id,'operation_id':'gas-mask-denied',
+        'character_revision':character.revision,'object_revision':obj.revision,
+        'item_path':['equipment','gasMask'],'item_id':'unrepairable-mask'})
+    assert response.status_code==400,response.json
+    assert character.data==before

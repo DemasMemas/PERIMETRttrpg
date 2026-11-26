@@ -7,6 +7,22 @@ import { TERRAIN_MATERIALS, TERRAIN_ATLAS_CELL, TERRAIN_REPEAT_TILES,
 const resources = new WeakMap();
 const WINTER_TEXTURE_SIZE = 1024;
 
+function baseAtlasTextureData(atlas) {
+    atlas.baseTextureData ??= atlas.promise.then(ready => {
+        if (!ready) return null;
+        const {width, height} = atlas.textures[0].image;
+        const layerBytes = width * height * 4;
+        const data = new Uint8Array(layerBytes * atlas.textures.length);
+        for (const [layer, texture] of atlas.textures.entries()) {
+            const pixels = texture.image.getContext('2d').getImageData(0, 0, width, height).data;
+            // У исходного атласа flipY выключен, порядок строк тот же.
+            data.set(pixels, layer * layerBytes);
+        }
+        return {data, width, height, depth: atlas.textures.length};
+    });
+    return atlas.baseTextureData;
+}
+
 function mixedWinterTextureData(atlas) {
     atlas.mixedWinterData ??= atlas.promise.then(ready => {
         if (!ready) return null;
@@ -151,8 +167,10 @@ function sharedAtlases(THREE) {
 
 // The tiny nearest-filtered lookup stores material IDs, never color or PBR pixels.
 // A world layer spans the map, so adjacent chunks use precisely the same lookup.
-export function createTerrainMaterialLayer(THREE, { world = false, onSeasonalSurface, winterTextureArray = false } = {}) {
+export function createTerrainMaterialLayer(THREE, { world = false, onSeasonalSurface,
+    winterTextureArray = false, baseTextureArray = false } = {}) {
     const atlas = sharedAtlases(THREE);
+    const packedBase = baseTextureArray && !world;
     // Keep CPU images shared, but give a disposable local renderer its own
     // texture wrappers. Otherwise cached textures retain every renderer's
     // onTextureDispose listener, its WebGL context and its detached canvas.
@@ -164,6 +182,7 @@ export function createTerrainMaterialLayer(THREE, { world = false, onSeasonalSur
         if (!disposed) [...textures, ...snowTextures, ...iceTextures].forEach(texture => { texture.needsUpdate = true; });
     });
     const uniforms = { terrainAtlasColor: { value: textures[0] },
+        terrainBaseLayers: { value: null },
         terrainWetColor: { value: null },
         terrainSnowColorRoughness: { value: snowTextures[0] },
         terrainSnowNormal: { value: snowTextures[1] },
@@ -171,7 +190,7 @@ export function createTerrainMaterialLayer(THREE, { world = false, onSeasonalSur
         terrainIceNormal: { value: iceTextures[1] },
         terrainWinterLayers: { value: null },
         terrainAtlasNormal: { value: textures[1] }, terrainAtlasArm: { value: textures[2] },
-        terrainAtlasReady: atlas.ready, terrainKinds: { value: null },
+        terrainAtlasReady: packedBase ? {value:0} : atlas.ready, terrainKinds: { value: null },
         terrainMaterialDarkness: { value: textures[0] }, terrainMaterialHasDarkness: { value: 0 },
         terrainKindsSize: { value: new THREE.Vector2(1, 1) } };
     let texture = null;
@@ -219,6 +238,18 @@ export function createTerrainMaterialLayer(THREE, { world = false, onSeasonalSur
         }).catch(() => { wetColorLoading = false; });
     }
     const mixedWinter = () => winterTextureArray && !world && seasonal.snow && seasonal.ice;
+    const ready = packedBase ? baseAtlasTextureData(atlas).then(image => {
+        if (disposed || !image) return false;
+        const layers = new THREE.DataArrayTexture(image.data, image.width, image.height, image.depth);
+        layers.minFilter = THREE.LinearMipmapLinearFilter;
+        layers.magFilter = THREE.LinearFilter;
+        layers.generateMipmaps = true;
+        layers.anisotropy = 4;
+        layers.needsUpdate = true;
+        uniforms.terrainBaseLayers.value = layers;
+        uniforms.terrainAtlasReady.value = 1;
+        return true;
+    }) : atlas.promise;
     function prepareMixedWinterTextures() {
         mixedWinterTextureData(atlas).then(data => {
             if (disposed || !data) return;
@@ -235,7 +266,7 @@ export function createTerrainMaterialLayer(THREE, { world = false, onSeasonalSur
         });
     }
     const layer = {
-        ready: atlas.promise,
+        ready,
         setShoreGrass(detail) {
             uniforms.terrainShoreEarth={value:detail.earth};
             uniforms.terrainShoreForest={value:detail.forest};
@@ -290,11 +321,12 @@ export function createTerrainMaterialLayer(THREE, { world = false, onSeasonalSur
             disposed = true;
             texture?.dispose(); texture = null; uniforms.terrainKinds.value = null;
             if (!world) [...textures, ...snowTextures, ...iceTextures].forEach(texture => texture.dispose());
+            uniforms.terrainBaseLayers.value?.dispose();
             uniforms.terrainWinterLayers.value?.dispose();
             uniforms.terrainWetColor.value?.dispose();
             materials.clear();
         },
-        diagnostics() { return { ready: atlas.ready.value === 1, error: atlas.error,
+        diagnostics() { return { ready: uniforms.terrainAtlasReady.value === 1, error: atlas.error,
             atlasBytes: TERRAIN_ATLAS_CELL ** 2 * TERRAIN_ATLAS_COLUMNS * TERRAIN_ATLAS_ROWS * 4 * 4,
             snowBytes: Math.ceil(2 * 1024 ** 2 * 4 * 4 / 3),
             iceBytes: Math.ceil(2 * 512 ** 2 * 4 * 4 / 3),
@@ -306,7 +338,7 @@ export function createTerrainMaterialLayer(THREE, { world = false, onSeasonalSur
             material.extensions = { ...material.extensions, derivatives: true, shaderTextureLOD: true };
             const previousCompile = material.onBeforeCompile;
             const previousKey = material.customProgramCacheKey?.bind(material);
-            material.customProgramCacheKey = () => `${previousKey?.() || ''}:terrain-pbr-v21:${world}:${sides}:${smooth}:${shore}:${waterSides}:${iceGlaze}:${seasonal.snow}:${seasonal.ice}:${mixedWinter()}:${Boolean(uniforms.terrainWetColor.value)}:${grassBlend}`;
+            material.customProgramCacheKey = () => `${previousKey?.() || ''}:terrain-pbr-v22:${world}:${sides}:${smooth}:${shore}:${waterSides}:${iceGlaze}:${seasonal.snow}:${seasonal.ice}:${mixedWinter()}:${Boolean(uniforms.terrainWetColor.value)}:${grassBlend}:${packedBase}`;
             material.onBeforeCompile = shader => {
                 previousCompile?.(shader);
                 Object.assign(shader.uniforms, uniforms);
@@ -334,7 +366,7 @@ export function createTerrainMaterialLayer(THREE, { world = false, onSeasonalSur
                         ${smooth ? 'vTerrainOwner = vec3(terrainTileCoord, terrainTop);' : ''}
                         #include <project_vertex>`);
                 shader.fragmentShader = shader.fragmentShader
-                    .replace('#include <common>', `#include <common>\n${fragmentHelpers(sides, smooth, world, iceGlaze, mixedWinter(), uniforms.terrainWetColor.value ? [swampId, leafId] : null)}
+                    .replace('#include <common>', `#include <common>\n${fragmentHelpers(sides, smooth, world, iceGlaze, mixedWinter(), uniforms.terrainWetColor.value ? [swampId, leafId] : null, packedBase, seasonal)}
                         ${shore?'uniform sampler2D terrainShoreEarth; uniform sampler2D terrainShoreForest; uniform float terrainShoreGrassReady;':''}`)
                     // Inject after map/color, before scene darkness and static light callbacks.
                     .replace('#include <color_fragment>', `#include <color_fragment>\n${fragmentSample(sides, smooth, waterSides, shore, world, iceGlaze, grassBlend)}`)
@@ -349,10 +381,10 @@ export function createTerrainMaterialLayer(THREE, { world = false, onSeasonalSur
                         }`)
                     .replace('#include <aomap_fragment>', `#include <aomap_fragment>
                         reflectedLight.indirectDiffuse *= mix(1.0, mix(1.0, terrainArm.r, 0.7), terrainCoverage);`);
-                if(!seasonal.snow)shader.fragmentShader=shader.fragmentShader
+                if(!packedBase&&!seasonal.snow)shader.fragmentShader=shader.fragmentShader
                     .replace('uniform sampler2D terrainSnowColorRoughness;','#define terrainSnowColorRoughness terrainAtlasColor\n')
                     .replace('uniform sampler2D terrainSnowNormal;','#define terrainSnowNormal terrainAtlasNormal\n');
-                if(!seasonal.ice)shader.fragmentShader=shader.fragmentShader
+                if(!packedBase&&!seasonal.ice)shader.fragmentShader=shader.fragmentShader
                     .replace('uniform sampler2D terrainIceColorRoughness;','#define terrainIceColorRoughness terrainAtlasColor\n')
                     .replace('uniform sampler2D terrainIceNormal;','#define terrainIceNormal terrainAtlasNormal\n');
             };
@@ -362,19 +394,29 @@ export function createTerrainMaterialLayer(THREE, { world = false, onSeasonalSur
     return layer;
 }
 
-function fragmentHelpers(sides, smooth, world, iceGlaze, mixedWinter, wetIds) {
+function fragmentHelpers(sides, smooth, world, iceGlaze, mixedWinter, wetIds, packedBase, seasonal) {
     const winterLayer = { SnowColorRoughness: 0, SnowNormal: 1, IceColorRoughness: 2, IceNormal: 3 };
-    const winterSample = (kind, channel) => mixedWinter
-        ? `textureGrad(terrainWinterLayers, vec3(uv, ${winterLayer[kind + channel].toFixed(1)}), dx, dy)`
-        : `terrainSnowSample(terrain${kind}${channel}, uv, dx, dy)`;
+    const winterSample = (kind, channel) => {
+        if (mixedWinter) return `textureGrad(terrainWinterLayers, vec3(uv, ${winterLayer[kind + channel].toFixed(1)}), dx, dy)`;
+        if (packedBase && !seasonal[kind.toLowerCase()]) {
+            return `textureGrad(terrainBaseLayers, vec3(uv, ${channel === 'Normal' ? '1.0' : '0.0'}), dx, dy)`;
+        }
+        return `terrainSnowSample(terrain${kind}${channel}, uv, dx, dy)`;
+    };
+    const atlasArgument = packedBase ? 'float layer' : 'sampler2D atlas';
+    const atlasGrad = packedBase ? 'textureGrad(terrainBaseLayers, vec3(terrainAtlasUv(id, uv), layer),'
+        : 'texture2DGradEXT(atlas, terrainAtlasUv(id, uv),';
+    const [colorLayer, normalLayer, armLayer] = packedBase ? ['0.0', '1.0', '2.0']
+        : ['terrainAtlasColor', 'terrainAtlasNormal', 'terrainAtlasArm'];
     return `
         varying vec3 vTerrainMaterialPosition;
         varying vec3 vTerrainMaterialNormal;
         ${iceGlaze ? 'float terrainIceCrack; float terrainIceOpacity;' : ''}
         ${smooth ? 'varying vec3 vTerrainOwner;' : ''}
+        ${packedBase ? 'uniform highp sampler2DArray terrainBaseLayers;' : `
         uniform sampler2D terrainAtlasColor;
         uniform sampler2D terrainAtlasNormal;
-        uniform sampler2D terrainAtlasArm;
+        uniform sampler2D terrainAtlasArm;`}
         ${wetIds ? 'uniform sampler2D terrainWetColor;' : ''}
         ${mixedWinter ? 'uniform highp sampler2DArray terrainWinterLayers;' : `uniform sampler2D terrainSnowColorRoughness;
         uniform sampler2D terrainSnowNormal;
@@ -400,11 +442,11 @@ function fragmentHelpers(sides, smooth, world, iceGlaze, mixedWinter, wetIds) {
         vec3 terrainLinear(vec3 color) {
             return mix(color / 12.92, pow((color + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), color));
         }
-        vec4 terrainAtlasSample(sampler2D atlas, float id, vec2 uv, vec2 dx, vec2 dy) {
+        vec4 terrainAtlasSample(${atlasArgument}, float id, vec2 uv, vec2 dx, vec2 dy) {
             // Derivatives must use continuous UVs, not fract(atlasUv): otherwise
             // every repeat boundary selects the coarsest mip of the entire atlas.
             #if defined(GL_EXT_shader_texture_lod) || __VERSION__ >= 300
-                return texture2DGradEXT(atlas, terrainAtlasUv(id, uv),
+                return ${atlasGrad}
                     dx * ${((TERRAIN_ATLAS_CELL - 2 * TERRAIN_ATLAS_GUTTER) / TERRAIN_ATLAS_CELL).toFixed(5)}
                         / vec2(${TERRAIN_ATLAS_COLUMNS.toFixed(1)}, ${TERRAIN_ATLAS_ROWS.toFixed(1)}),
                     dy * ${((TERRAIN_ATLAS_CELL - 2 * TERRAIN_ATLAS_GUTTER) / TERRAIN_ATLAS_CELL).toFixed(5)}
@@ -501,7 +543,7 @@ function fragmentHelpers(sides, smooth, world, iceGlaze, mixedWinter, wetIds) {
                 arm = vec3(1.0, clamp(snow.a, 0.88, 0.98), 0.0);
                 return;
             }
-            vec3 albedo = terrainAtlasSample(terrainAtlasColor, id, uv, dx, dy).rgb;
+            vec3 albedo = terrainAtlasSample(${colorLayer}, id, uv, dx, dy).rgb;
             ${wetIds ? `if (id == ${wetIds[0].toFixed(1)} || id == ${wetIds[1].toFixed(1)}) {
                 bool leaf = id == ${wetIds[1].toFixed(1)};
                 vec2 scale = vec2(.484375,.96875);
@@ -513,8 +555,8 @@ function fragmentHelpers(sides, smooth, world, iceGlaze, mixedWinter, wetIds) {
                 albedo = mix(detailed, albedo, smoothstep(.14,.29,footprint));
             }` : ''}
             color = terrainLinear(albedo);
-            mapNormal = terrainAtlasSample(terrainAtlasNormal, id, uv, dx, dy).xyz * 2.0 - 1.0;
-            arm = terrainAtlasSample(terrainAtlasArm, id, uv, dx, dy).rgb;
+            mapNormal = terrainAtlasSample(${normalLayer}, id, uv, dx, dy).xyz * 2.0 - 1.0;
+            arm = terrainAtlasSample(${armLayer}, id, uv, dx, dy).rgb;
         }
         void terrainAccumulate(float id, float weight, vec2 uv, vec2 dx, vec2 dy, inout vec3 color,
             inout vec3 mapNormal, inout vec3 arm, inout float coverage) {

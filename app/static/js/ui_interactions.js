@@ -220,6 +220,11 @@ function initCharacterPanelLayout(panel) {
 }
 
 export function initDraggablePanels() {
+    const launchers = {
+        'panel-common-tools': 'common-tools-toggle',
+        'panel-characters': 'characters-toggle',
+        'panel-participants': 'participants-toggle',
+    };
     document.querySelectorAll('.draggable-panel').forEach(panel => {
         if (panel.dataset.draggableInitialized === 'true') return;
         const panelId = panel.id;
@@ -251,16 +256,16 @@ export function initDraggablePanels() {
         panel._disposeDrag = makeDraggable(panel, header, panelId);
         panel.dataset.draggableInitialized = 'true';
         if (panelId === 'panel-characters') initCharacterPanelLayout(panel);
-        if (panelId === 'panel-common-tools') {
-            const launcher = document.getElementById('common-tools-toggle');
+        const launcher = document.getElementById(launchers[panelId]);
+        if (launcher) {
             const setOpen = open => {
                 panel.hidden = !open;
-                launcher?.setAttribute('aria-expanded', String(open));
-                launcher?.classList.toggle('is-active', open);
-                if (!open) window.cancelCommonMapTool?.();
+                launcher.setAttribute('aria-expanded', String(open));
+                launcher.classList.toggle('is-active', open);
+                if (!open && panelId === 'panel-common-tools') window.cancelCommonMapTool?.();
             };
-            setOpen(saved?.open === true);
-            launcher?.addEventListener('click', () => {
+            setOpen(saved?.open ?? (panelId !== 'panel-common-tools'));
+            launcher.addEventListener('click', () => {
                 const open = panel.hidden;
                 setOpen(open);
                 savePanelState(panelId, { open });
@@ -275,7 +280,7 @@ export function initDraggablePanels() {
         if (modalContent.dataset.draggableInitialized === 'true') return;
         const modal = modalContent.closest('.modal');
         const panelId = modal?.id;
-        if (!panelId || panelId === 'character-sheet-modal') return;
+        if (!panelId || panelId === 'character-sheet-modal' || modal.hasAttribute('data-no-drag')) return;
         makeDraggable(modalContent, modalContent, panelId);
         modalContent.dataset.draggableInitialized = 'true';
     });
@@ -384,7 +389,7 @@ function handleKeyDown(e) {
             return;
         }
         if (!modalOpen && ['KeyQ', 'KeyE'].includes(e.code)
-            && window.rotateWorldObjectPlacement?.(e.code === 'KeyE' ? 1 : -1)) {
+            && window.rotateWorldObjectPlacement?.(e.code === 'KeyE' ? 1 : -1, 0)) {
             window.startMapRotationHold?.(e,
                 (direction, fraction) => window.rotateWorldObjectPlacement(direction, fraction),
                 () => window.getWorldObjectRotationContext?.());
@@ -394,7 +399,7 @@ function handleKeyDown(e) {
         }
         if (!modalOpen && !e.altKey && !e.ctrlKey && !e.metaKey
             && ['KeyQ', 'KeyE'].includes(e.code)
-            && window.rotateLocationPlacement?.(e.code === 'KeyE' ? 1 : -1)) {
+            && window.rotateLocationPlacement?.(e.code === 'KeyE' ? 1 : -1, 0)) {
             window.startMapRotationHold?.(e,
                 (direction, fraction) => window.rotateLocationPlacement(direction, fraction),
                 () => window.getLocationRotationContext?.(),

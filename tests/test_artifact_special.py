@@ -33,6 +33,57 @@ def use(data, identity='use-one'):
     return execute(SimpleNamespace(), data, {'item_id': 'reactive-artifact', 'operation_id': identity}, 1)
 
 
+def _rename_catalog_copy(carrier, name):
+    item = carrier['equipment']['armor']['containers'][0]['item']
+    item['attributes']['catalog_name'] = item['name']
+    item['name'] = name
+    return item
+
+
+def test_renamed_catalog_copy_keeps_special_ability_and_regular_display_name():
+    carrier = value(name='Ядро твари')
+    _rename_catalog_copy(carrier, 'Ядро для опыта')
+    advance(carrier, DAY)
+    assert snapshot(carrier)[0]['available']
+    result = use(carrier)
+    assert result['healed'] == 100
+    assert result['name'] == 'Особое свойство: Ядро для опыта'
+    assert carrier['health']['radiation'] == 0
+
+
+def test_authored_artifact_with_stock_name_cannot_use_catalog_special_ability():
+    carrier = value(name='Ядро твари')
+    item = carrier['equipment']['armor']['containers'][0]['item']
+    item['attributes']['artifact_properties'] = {'positive': [], 'negative': []}
+    # Даже у совпавшего имени и старой записи свойства нет привязки к особому правилу.
+    item['attributes']['catalog_name'] = item['name']
+    advance(carrier, DAY)
+    assert snapshot(carrier) == []
+    with pytest.raises(ValidationError):
+        use(carrier)
+    assert carrier['health']['current'] == 100
+    assert carrier['health']['radiation'] == 10
+
+
+def test_named_auras_use_catalog_rules_and_describe_the_actual_artifact():
+    from app.services.artifact_effects import ignition_aura_range
+    from app.services.artifact_jamming import aura
+
+    carrier = equipped('Железное сердце')
+    item = _rename_catalog_copy(carrier, 'Сердце разведчика')
+    assert aura(carrier) == ('Сердце разведчика', 5)
+    item['name'] = 'Железное сердце'
+    item['attributes']['artifact_properties'] = {'positive': [], 'negative': []}
+    assert aura(carrier) == (None, 0)
+
+    carrier = equipped('Ядро возгорания')
+    item = _rename_catalog_copy(carrier, 'Жар под стеклом')
+    assert ignition_aura_range(carrier) == 5
+    item['name'] = 'Ядро возгорания'
+    item['attributes']['artifact_properties'] = {'positive': [], 'negative': []}
+    assert ignition_aura_range(carrier) == 0
+
+
 @pytest.mark.parametrize('level,required,capacity,cost', [(8, 2*DAY, 0, 2), (9, 2*DAY, 1, 2),
                                                        (14, 2*DAY, 1, 2), (15, DAY, 2, 1), (20, DAY, 2, 1)])
 def test_survival_thresholds_require_full_accumulated_time(level, required, capacity, cost):
@@ -710,10 +761,13 @@ def test_second_fire_gift_refreshes_bonus_but_does_not_erase_first_health_cost()
 
 
 @pytest.mark.parametrize('in_combat,ap,protected', [(False, 0, True), (True, 1, False), (True, 2, True)])
-def test_gravity_sphere_is_optional_and_spent_only_on_impact(grenade_game, monkeypatch, in_combat, ap, protected):
+@pytest.mark.parametrize('renamed', [False, True])
+def test_gravity_sphere_is_optional_and_spent_only_on_impact(grenade_game, monkeypatch, in_combat, ap, protected, renamed):
     actor = grenade_game['actor_location']
     user_id = grenade_game['actor_user']['id']
     actor.character.data = ready(level=9, name='Сфера притяжения')
+    if renamed:
+        _rename_catalog_copy(actor.character.data, 'Плавное падение')
     actor.character.data['health']['current'] = 700
     actor.action_points_current = ap
     if not in_combat:
@@ -734,7 +788,8 @@ def test_gravity_sphere_is_optional_and_spent_only_on_impact(grenade_game, monke
     monkeypatch.setattr('app.services.combat.random.randint', lambda low, high: low)
     result = CombatService.resolve_fall(actor, 16)
     if protected:
-        assert result['artifact'] == 'Сфера притяжения' and result['roll'] is None
+        assert result['artifact'] == ('Плавное падение' if renamed else 'Сфера притяжения')
+        assert result['roll'] is None
         assert result['legs'] == [] and not result['shock'] and not result['fracture_both_legs']
         assert actor.character.data['health'] == before and actor.posture != 'prone'
         assert actor.action_points_current == 0
@@ -969,9 +1024,12 @@ def test_heavy_attack_pays_ap_when_armed_and_only_spends_on_melee_hit(grenade_ga
     assert snapshot(actor.character.data)[0]['remaining_uses'] == 1
 
 
-def test_gravity_hit_prepares_spends_on_hit_and_replaces_attack_with_chest_damage(grenade_game, monkeypatch):
+@pytest.mark.parametrize('renamed', [False, True])
+def test_gravity_hit_prepares_spends_on_hit_and_replaces_attack_with_chest_damage(grenade_game, monkeypatch, renamed):
     actor, target = grenade_game['actor_location'], grenade_game['target_location']
     actor.character.data = ready(name='Ядро тяготения')
+    if renamed:
+        _rename_catalog_copy(actor.character.data, 'Удар тяготения')
     target.pos_x, target.pos_y = actor.pos_x + 1, actor.pos_y
     target.character.data = {'health':{'current':700, 'max':700, 'zones':{'chest':{'current':150,'max':150}}}}
     db.session.commit()
@@ -983,7 +1041,7 @@ def test_gravity_hit_prepares_spends_on_hit_and_replaces_attack_with_chest_damag
     assert not miss['hit'] and snapshot(actor.character.data)[0]['remaining_uses'] == 2
     old_x = target.pos_x
     hit = CombatService._resolve_attack(target, actor, {'hit_difficulty':12}, melee=True, attack_type='Удар кулаком', aimed_zone='head', forced_roll=20)
-    assert hit['hit'] and hit['artifact_hit'] == 'Ядро тяготения'
+    assert hit['hit'] and hit['artifact_hit'] == ('Удар тяготения' if renamed else 'Ядро тяготения')
     assert (hit['zone'], hit['base_damage'], hit['armor']) == ('chest', 100, 5)
     assert hit['crushing_non_penetration'] and 0 < hit['damage'] <= 100
     assert target.pos_x == pytest.approx(old_x+5)

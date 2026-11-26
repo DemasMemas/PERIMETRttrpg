@@ -222,6 +222,7 @@ export function addNaturalGrassInstances(THREE, group, placements, assets, getHe
                 (bounds[2] + bounds[5]) / 2), Math.hypot(bounds[3] - bounds[0],
                 bounds[4] - bounds[1], bounds[5] - bounds[2]) / 2 + 0.02);
             mesh.userData.naturalGrassKind = kind;
+            mesh.userData.cacheInstanceBindings = true;
             mesh.userData.naturalGrassChunk = key;
             mesh.frustumCulled = true;
             mesh.castShadow = false;
@@ -232,6 +233,19 @@ export function addNaturalGrassInstances(THREE, group, placements, assets, getHe
         }
     }
     return naturalGrassSummary(group, assets);
+}
+
+export function updateNaturalGrassDistance(group, focus, distance) {
+    if (!group || !focus) return;
+    for (const mesh of group.children) {
+        if (!mesh.userData.naturalGrassKind || !mesh.boundingSphere) continue;
+        const { center, radius } = mesh.boundingSphere;
+        const x = group.position.x + mesh.position.x + center.x - focus.x;
+        const z = group.position.z + mesh.position.z + center.z - focus.z;
+        // Полоса в три метра удерживает участок при мелких колебаниях камеры.
+        const limit = distance + radius + (mesh.visible ? 3 : 0);
+        mesh.visible = distance === 0 || x * x + z * z <= limit * limit;
+    }
 }
 
 function naturalGrassSummary(group, assets) {

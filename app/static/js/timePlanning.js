@@ -62,11 +62,12 @@ export function initTimePlanning(lobbyId, socket) {
     function renderCreate() {
         createRoot.hidden = !state.is_gm;
         if (!state.is_gm) return;
-        createRoot.innerHTML = `<div class="time-plan-request"><h3>Запросить распределение времени</h3>
+        createRoot.innerHTML = `<div class="time-plan-request"><h3>Новый запрос плана</h3>
+            <p>Кому отправить</p>
             <div class="time-plan-owners">${state.owners.map(owner => `<label><input type="checkbox" data-owner-id="${owner.id}"
-                ${createDraft.owners.has(owner.id) ? 'checked' : ''}> ${escapeHtml(owner.name)}</label>`).join('')}</div>
-            <label>Окно, минут <input id="time-plan-window" type="number" min="1" max="10080" value="${createDraft.minutes}"></label>
-            <button type="button" class="btn btn-primary" data-time-action="create">Отправить запрос</button></div>`;
+                ${createDraft.owners.has(owner.id) ? 'checked' : ''}> ${escapeHtml(owner.name)}</label>`).join('') || 'Нет владельцев персонажей для запроса.'}</div>
+            <label>Сколько выделить, мин <input id="time-plan-window" type="number" min="1" max="10080" value="${createDraft.minutes}"></label>
+            <button type="button" class="btn btn-primary" data-time-action="create" ${state.owners.length ? '' : 'disabled'}>Запросить план</button></div>`;
     }
 
     function activityMarkup(plan, entry, index) {
@@ -121,7 +122,8 @@ export function initTimePlanning(lobbyId, socket) {
             <div class="time-plan-activity-list">${entries.map((entry,index) => activityMarkup(plan,entry,index)).join('')}</div>
             ${state.is_gm ? `<div class="time-plan-actions">
                 ${plan.confirmed && plan.overflow_minutes ? `<button type="button" class="btn btn-sm btn-primary" data-time-action="approve_overflow" ${plan.overflow_state === 'approved' ? 'disabled' : ''}>Согласовать превышение</button>
-                <button type="button" class="btn btn-sm btn-secondary" data-time-action="deny_overflow" ${plan.overflow_state === 'denied' || approvedBeyondWindow ? 'disabled title="Сначала снимите утверждение активности сверх лимита"' : ''}>Отклонить превышение</button>` : ''}</div>`
+                <button type="button" class="btn btn-sm btn-secondary" data-time-action="deny_overflow" ${plan.overflow_state === 'denied' || approvedBeyondWindow ? 'disabled title="Сначала снимите утверждение активности сверх лимита"' : ''}>Отклонить превышение</button>` : ''}
+                <button type="button" class="btn btn-sm btn-danger" data-time-action="delete">Удалить план</button></div>`
                 : `<div class="time-plan-actions"><button type="button" class="btn btn-sm btn-secondary" data-time-action="add">+ Активность</button>
                 ${plan.activities.some(entry => entry.approved) ? '' : '<button type="button" class="btn btn-sm btn-secondary" data-time-action="save">Сохранить черновик</button>'}
                 <button type="button" class="btn btn-sm btn-primary" data-time-action="confirm">Подтвердить план</button></div>`}
@@ -180,6 +182,11 @@ export function initTimePlanning(lobbyId, socket) {
                     owner_ids:ownerIds,window_minutes:createDraft.minutes});
                 requestId = null;createDraft.owners.clear();
                 showNotification('Запрос отправлен', 'success');
+            } else if (action === 'delete' && plan && state.is_gm) {
+                if (!window.confirm(`Удалить план персонажа «${plan.character_name}»? Игровое время и результаты уже выполненных бросков сохранятся.`)) return;
+                await Server.deleteTimePlan(lobbyId, plan.id, {revision: plan.revision});
+                drafts.delete(plan.id);
+                showNotification('План удалён', 'success');
             } else if (action === 'add' && plan) {
                 const entries = drafts.get(plan.id) || plan.activities.map(item => ({...item}));
                 entries.push({id:crypto.randomUUID(),name:'',duration_minutes:30,note:''});
@@ -216,7 +223,12 @@ export function initTimePlanning(lobbyId, socket) {
         await refresh().catch(error => showNotification(error.message));
     });
     modal.querySelector('.time-plans-close').addEventListener('click', () => { modal.style.display = 'none'; });
-    modal.addEventListener('click', event => { if (event.target === modal) modal.style.display = 'none'; });
+    let pressedBackdrop = false;
+    modal.addEventListener('pointerdown', event => { pressedBackdrop = event.target === modal; });
+    modal.addEventListener('click', event => {
+        if (pressedBackdrop && event.target === modal) modal.style.display = 'none';
+        pressedBackdrop = false;
+    });
     modal.addEventListener('input', event => {
         if (event.target.id === 'time-plan-window') {
             createDraft.minutes = Number(event.target.value);requestId = null;

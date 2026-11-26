@@ -118,7 +118,7 @@ class Garment:
             self.finish.extend([finish(0, 0), finish(len(rings) - 2, 0)])
         return first
 
-    def extend_opening(self, outline, rings, plane, direction, finish):
+    def extend_opening(self, outline, rings, plane, direction, finish, *, shoulder_join=False):
         """Продолжает существующий контур, сохраняя общие вершины на стыке."""
         u, v = plane
         points = [self.vertices[i] for i in outline]
@@ -134,19 +134,36 @@ class Garment:
         angles = [math.atan2((p[v] - center_v) / radius_v, (p[u] - center_u) / radius_u) for p in points]
         previous = outline
         for row, (center, width, depth, weights) in enumerate(rings):
-            current = []
+            ring_points = []
             for angle in angles:
                 point = list(center)
                 point[u] += math.cos(angle) * width
                 point[v] += math.sin(angle) * depth
-                current.append(len(self.vertices))
-                self.vertices.append(point)
-                self.weights.append(weights)
-            for i in range(len(current)):
-                n = (i + 1) % len(current)
-                self.faces.append((previous[i], previous[n], current[n], current[i]))
-                self.finish.append(finish(row, angles[i]))
-            previous = current
+                ring_points.append(point)
+            steps = (.33, .67, 1) if shoulder_join and row == 0 else (1,)
+            for t in steps:
+                current = []
+                for index, end in enumerate(ring_points):
+                    current.append(len(self.vertices))
+                    if t == 1:
+                        self.vertices.append(end)
+                        self.weights.append(weights)
+                    else:
+                        start = points[index]
+                        point = list(Vector(start).lerp(Vector(end), t))
+                        # Боковая стенка плавно выходит из проймы к округлой головке рукава.
+                        rounding = math.sin(math.pi * t) * max(0, math.sin(angles[index]))
+                        point[0] += direction * .008 * rounding
+                        point[2] += .004 * rounding
+                        self.vertices.append(point)
+                        start_weights = self.weights[outline[index]]
+                        self.weights.append({bone: (1 - t) * start_weights.get(bone, 0) + t * weights.get(bone, 0)
+                                             for bone in dict.fromkeys((*start_weights, *weights))})
+                for i in range(len(current)):
+                    n = (i + 1) % len(current)
+                    self.faces.append((previous[i], previous[n], current[n], current[i]))
+                    self.finish.append(finish(row, angles[i]))
+                previous = current
         self.faces.append(tuple(previous))
         self.finish.append(finish(len(rings) - 1, 0))
 
@@ -203,9 +220,14 @@ def surface_inlays(obj, axes, areas, on_surface):
 upper_ring_segments = 20
 
 
-def tailored_upper(garment, profile, sleeves, finish, sleeve_finish):
+def ease(value, start, end):
+    t = max(0, min(1, (value - start) / (end - start)))
+    return t * t * (3 - 2 * t)
+
+
+def tailored_upper(garment, profile, sleeves, finish, sleeve_finish, port_start=4):
     sides_count = upper_ring_segments
-    port_rows = [4, 5, 6, 7]
+    port_rows = list(range(port_start, port_start + 4))
     first = garment.loft(ellipse_rings(profile), sides_count, finish, close=False,
         omit=lambda row, column: row in port_rows[:-1] and column in (18, 19, 0, 1, 8, 9, 10, 11))
     torso_faces = list(garment.faces)
@@ -226,17 +248,33 @@ def tailored_upper(garment, profile, sleeves, finish, sleeve_finish):
         for index in outline:
             weights = garment.weights[index]
             garment.weights[index] = {**{bone: weight * .77 for bone, weight in weights.items()}, upper: .23}
-        rings = [((x * sign, y, z), a, b,
-                  {upper: 1 - blend, lower: blend}) for x, y, z, a, b, blend in sleeves]
-        garment.extend_opening(outline, rings, (1, 2), sign, sleeve_finish)
+        elbow = abs((rig.matrix_world @ rig.data.bones[lower].head_local).x)
+        rings, rows = [], []
+        for row, (x, y, z, a, b, _) in enumerate(sleeves):
+            if row:
+                previous = sleeves[row - 1]
+                for distance in (elbow - .012, elbow + .010, elbow + .042):
+                    if previous[0] < distance < x:
+                        t = (distance - previous[0]) / (x - previous[0])
+                        py, pz, pa, pb = [start + (end - start) * t
+                                          for start, end in zip(previous[1:5], (y, z, a, b))]
+                        blend = ease(distance, elbow - .052, elbow + .070)
+                        rings.append(((distance * sign, py, pz), pa, pb,
+                                      {upper: 1 - blend, lower: blend}))
+                        rows.append(row)
+            blend = ease(x, elbow - .052, elbow + .070)
+            rings.append(((x * sign, y, z), a, b, {upper: 1 - blend, lower: blend}))
+            rows.append(row)
+        garment.extend_opening(outline, rings, (1, 2), sign,
+            lambda row, angle: sleeve_finish(rows[row], angle), shoulder_join=True)
     return torso_faces
 
 
 gorka_sleeve = [
     (.272, -.061, 1.424, .078, .076, .12), (.302, -.068, 1.432, .073, .071, .25),
     (.355, -.074, 1.432, .068, .066, .75), (.436, -.077, 1.429, .067, .065, 1),
-    (.481, -.080, 1.432, .066, .064, 1), (.552, -.085, 1.432, .057, .054, 1),
-    (.596, -.087, 1.433, .054, .051, 1),
+    (.481, -.080, 1.432, .066, .064, 1), (.541, -.083, 1.432, .059, .056, 1),
+    (.568, -.085, 1.432, .052, .049, 1),
 ]
 
 
@@ -245,7 +283,8 @@ def shirt(gorka):
         [canvas, panel, zipper] if gorka else [fabric, rib])
     profile = [
         (.967, .236, .161), (.986, .240, .163), (1.04, .230, .151),
-        (1.12, .222, .140), (1.22, .241, .157), (1.36, .269, .165),
+        (1.086, .2254, .1447), (1.12, .222, .140), (1.165, .2306, .1477),
+        (1.22, .241, .157), (1.36, .269, .165),
         (1.445, .261, .148), (1.485, .209, .126), (1.518, .095, .082), (1.549, .075, .069),
     ]
     sleeves = [
@@ -261,14 +300,46 @@ def shirt(gorka):
         ]
         sleeves = gorka_sleeve
     tailored_upper(garment, profile, sleeves,
-        lambda row, angle: int(row >= 6 if gorka else row in (0, 8)),
-        lambda row, angle: int(row == len(sleeves) - 1 or (gorka and (row < 2 or row in (3, 4) and math.sin(angle) < .3))))
+        lambda row, angle: int(row >= 6 if gorka else row in (0, 10)),
+        lambda row, angle: int(row == len(sleeves) - 1 or (gorka and (row < 2 or row in (3, 4) and math.sin(angle) < .3))),
+        port_start=4 if gorka else 6)
     if gorka:
-        hood = [((0, y, z), a, b, {'Chest': 1}) for z, y, a, b in [
-            (1.36, .089, .119, .037), (1.42, .105, .132, .044),
-            (1.49, .079, .116, .050), (1.535, .052, .089, .036),
-        ]]
-        garment.loft(hood, 14, lambda ring, angle: 1)
+        # Передняя кромка поднимается вместе с бедром в глубоком приседе.
+        for row, influence in enumerate((.83, .65, .34, .07)):
+            for column in range(upper_ring_segments):
+                index = row * upper_ring_segments + column
+                x, y, z = garment.vertices[index]
+                bend = influence * ease(.038 - y, 0, .16)
+                left = ease(x, -.08, .08)
+                garment.weights[index] = {'Hips': 1 - bend, 'UpperLeg.L': bend * left,
+                                          'UpperLeg.R': bend * (1 - left)}
+                radius = .043 * bend / .83
+                garment.vertices[index] = (x * (1 + .18 * bend), y - radius, z)
+    else:
+        # Под ремнём ткань движется с тазом. Выше промежуточные кольца
+        # распределяют сгиб живота до начала проймы.
+        for row in range(3, 6):
+            height = profile[row][0]
+            torso_blend = ease(height, 1.086, 1.22)
+            for column in range(upper_ring_segments):
+                index = row * upper_ring_segments + column
+                garment.weights[index] = {'Body': 1 - torso_blend,
+                    **{bone: weight * torso_blend for bone, weight in body_weights(height).items()}}
+        # Нижняя кромка лежит поверх брюк даже после поворота бедра.
+        # Расширение затухает к талии и не меняет плечи и посадку рукавов.
+        for row, extra in enumerate((.015, .012, .006)):
+            for column in range(upper_ring_segments):
+                index = row * upper_ring_segments + column
+                x, y, z = garment.vertices[index]
+                dx, dy = Vector((x, y + .047)).normalized() * extra
+                if row == 0:
+                    z -= .037 * max(0, (y + .047) / profile[0][2])
+                # Кромка и пояс брюк следуют за тазом, а не за наклоном спины.
+                garment.weights[index] = {'Body': 1}
+                garment.vertices[index] = (x + dx, y + dy, z)
+        garment.extend_opening(list(range(upper_ring_segments)), [
+            ((0, -.047, .946), .160, .103, {'Body': 1}),
+        ], (0, 1), -1, lambda row, angle: 1)
     obj = garment.object()
     if gorka:
         areas = [(-.009, .009, profile[0][0], profile[-1][0], 2)]
@@ -283,37 +354,61 @@ def shirt(gorka):
 
 
 def coat_skirt(garment, trench):
-    # Каждая пола охватывает бедро снаружи. Разрезы спереди и сзади
-    # дают ногам двигаться независимо при шаге и глубоком приседе.
+    # Спереди полы раздельные. Сзади они сходятся в одну спинку с общими вершинами.
     count = upper_ring_segments // 2
     hem = .557 if trench else .500
-    rows = [(.916, .247, .169, .13, .13), (.889, .252, .173, .23, .23),
-            (.850, .259, .171, .43, .43), (.798, .265, .166, 1, 1),
-            (.710, .274, .165, 1, 1), (.586, .279, .158, 1, .75),
-            (hem + .012, .281, .156, 1, .62 if trench else .43),
-            (hem, .279, .154, 1, .60 if trench else .39)]
+    rows = [(.916, .251, .159, .13, 0), (.889, .262, .156, .23, 0),
+            (.850, .259, .149, .49, .49), (.798, .249, .143, 1, 1),
+            (.710, .241, .132, 1, 1), (.586, .228, .116, 1, .75),
+            (hem + .012, .225, .111, 1, .62 if trench else .43),
+            (hem, .223, .110, 1, .60 if trench else .39)]
+    rear_seam = {}
     for side, sign in sides:
         previous = [(-count // 2 + sign * i) % upper_ring_segments for i in range(count + 1)]
         for row, (height, width, depth, split, bend) in enumerate(rows):
             current = []
             for i in range(count + 1):
                 t = i / count
-                angle = (2 * t - 1) * (math.pi / 2 + .67 * split)
+                rear = max(0, 2 * t - 1)
+                if i == count and row in rear_seam:
+                    current.append(rear_seam[row])
+                    continue
+                angle = (2 * t - 1) * (math.pi / 2 + .54 * split)
                 center = .12 * split
                 fold = .005 * split * math.cos(3 * angle + (0 if trench else .4))
                 front = max(0, -math.sin(angle))
                 edge = abs(2 * t - 1)**6
                 overlap = .063 * split * front * edge
                 x = sign * (max(.004 + .012 * split, center + (width - center) * math.cos(angle)) + fold - overlap)
-                edge_room = 1 + .20 * split * edge
-                clearance = .045 * max(0, 1 - abs(height - .895) / .17)
+                edge_room = 1 + .08 * split * edge
+                clearance = .021 * max(0, 1 - abs(height - .895) / .17)
                 y = -.047 - .034 * split + (depth + fold) * math.sin(angle) * edge_room - clearance * front
                 if sign > 0:
                     y -= .011 * front * edge * split
                 z = height + .009 * split * (1 - math.sin(math.pi * t))
+                leg_weight = split if row >= 2 else 0
+                weights = {'Body': 1 - leg_weight, 'UpperLeg.' + side: bend, 'LowerLeg.' + side: leg_weight - bend}
+                if rear:
+                    curve = rear * math.pi / 2
+                    x = sign * (width * math.cos(curve) if i < count else 0)
+                    # У бёдер ткань лежит поверх брюк, между ногами сохраняется небольшая складка.
+                    drape = .033 + .020 * ease(height, .72, .88)
+                    drape += .015 * (1 - ease(abs(height - .775), 0, .105)) * math.sin(math.pi * rear)
+                    pleat = .010 * ease(rear, .56, 1)
+                    y = -.047 - .034 * split + math.sin(curve)**.72 * (depth + drape - pleat)
+                    z = height
+                    blend = .5 + .5 * ease(abs(x), 0, .105)
+                    pants_upper = 1 - .18 * (1 - ease(abs(height - .798), 0, .078))
+                    upper = bend + (pants_upper * leg_weight - bend) * ease(height, .72, .79) * rear
+                    weights = {'Body': 1 - leg_weight}
+                    for leg, influence in ((side, blend), ('R' if side == 'L' else 'L', 1 - blend)):
+                        weights['UpperLeg.' + leg] = influence * upper
+                        weights['LowerLeg.' + leg] = influence * (leg_weight - upper)
+                if i == count:
+                    rear_seam[row] = len(garment.vertices)
                 current.append(len(garment.vertices))
                 garment.vertices.append((x, y, z))
-                garment.weights.append({'Body': 1 - split, 'UpperLeg.' + side: bend, 'LowerLeg.' + side: split - bend})
+                garment.weights.append(weights)
             for i in range(count):
                 face = (previous[i], current[i], current[i + 1], previous[i + 1])
                 garment.faces.append(face if sign > 0 else face[::-1])
@@ -425,8 +520,7 @@ def coat(trench):
         (1.36, .247 if trench else .254, .149), (1.445, .244, .131),
         (1.485, .207, .118), (1.518, .102, .088), (1.552, .076, .073),
     ]
-    sleeves = [*gorka_sleeve[:4], (.481, -.080, 1.432, .064, .061, 1),
-               (.553, -.085, 1.432, .060, .054, 1), (.596, -.087, 1.433, .056, .051, 1)]
+    sleeves = [*gorka_sleeve[:4], (.481, -.080, 1.432, .064, .061, 1), *gorka_sleeve[5:]]
     torso = tailored_upper(garment, profile, sleeves, lambda row, angle: int(row == 8),
         lambda row, angle: int(row >= len(sleeves) - 2))
     for i in range(upper_ring_segments * 2):
@@ -436,6 +530,9 @@ def coat(trench):
     garment.finish[:len(torso)] = [finish for finish, face in zip(garment.finish, torso) for _ in range(len(face) - 2)]
     coat_skirt(garment, trench)
     coat_details(garment, triangles, trench)
+    garment.extend_opening(list(range(upper_ring_segments)), [
+        ((0, -.047, .950), .165, .109, {'Body': 1}),
+    ], (0, 1), -1, lambda row, angle: 1)
     result = garment.object()
     for polygon in result.data.polygons:
         polygon.use_smooth = polygon.material_index != 3
@@ -446,10 +543,22 @@ def trousers(style):
     names = {'jeans': 'Джинсы', 'gorka': 'Штаны Горка', 'tactical': 'Тактические штаны', 'hunting': 'Охотничьи штаны'}
     gorka = style == 'gorka'
     pants = Garment(names[style], [denim, denim_seam] if style == 'jeans' else [canvas, panel, zipper])
-    first = pants.loft([((0, -.05, z), a, b, {'Body': 1}) for z, a, b in [
-        (.889, .211, .135), (.934, .223, .142), (.97, .225, .143),
-        (1.004, .211, .128), (1.024, .211, .127),
-    ]], 24, lambda ring, angle: int(ring == 3), close=False)
+    pelvis = [
+        (.889, .209, .132, .61), (.913, .215, .135, .44), (.934, .222, .142, .27),
+        (.955, .225, .143, .13), (.97, .225, .143, .04), (1.004, .211, .128, 0), (1.024, .211, .127, 0),
+    ]
+    first = pants.loft([((0, -.05, z), a, b, {'Body': 1}) for z, a, b, _ in pelvis],
+                      24, lambda ring, angle: int(ring == len(pelvis) - 2), close=False)
+    for row, (_, _, _, influence) in enumerate(pelvis):
+        for i in range(24):
+            index = first + row * 24 + i
+            x = pants.vertices[index][0]
+            bend = influence * ease(abs(x), 0, .16)
+            pants.weights[index] = {'Body': 1 - bend, 'UpperLeg.' + ('L' if x > 0 else 'R'): bend}
+    belt_rim = first + (len(pelvis) - 1) * 24
+    pants.extend_opening(list(range(belt_rim, belt_rim + 24)), [
+        ((0, -.05, 1.021), .164, .099, {'Body': 1}),
+    ], (0, 1), 1, lambda row, angle: 1)
     crotch = []
     for i in range(1, 7):
         t = i / 7
@@ -469,7 +578,8 @@ def trousers(style):
         ]
         upper, lower = 'UpperLeg.' + side, 'LowerLeg.' + side
         rings = [((.12 * sign, y, z), a * (1.09 if gorka else 1), b * (1.10 if gorka else 1),
-                  {upper: blend, lower: 1 - blend}) for z, y, a, b, blend in reversed(rows)]
+                  {upper: .82, 'Body': .18} if row == 0 else {upper: blend, lower: 1 - blend})
+                 for row, (z, y, a, b, blend) in enumerate(reversed(rows))]
         pants.extend_opening(outline, rings, (0, 1), -1, lambda row, angle: int(
             (row == len(rings) - 1 or (2 <= row <= 4 and math.sin(angle) < -.14)) if gorka
             else style == 'jeans' and math.cos(angle) * sign > .985))
@@ -603,9 +713,69 @@ def neck_skin(head):
     return neck.object()
 
 
+def hands_with_forearms():
+    hands = separate(source['Casual_Body'], 'Кисти', {'Skin'})
+    world = hands.matrix_world
+    local = world.inverted()
+    mesh = bmesh.new()
+    mesh.from_mesh(hands.data)
+    # Исходник заканчивается у ладони. Восстанавливаем узкое запястье и участок предплечья.
+    bmesh.ops.remove_doubles(mesh, verts=[v for v in mesh.verts if abs((world @ v.co).x) < .605],
+                            dist=.00001)
+    deform = mesh.verts.layers.deform.verify()
+    for side, sign in sides:
+        rim = [edge.link_loops[0] for edge in mesh.edges if edge.is_boundary
+               and all(.57 < (world @ v.co).x * sign < .601 for v in edge.verts)]
+        outline = dict.fromkeys(loop.vert for loop in rim)
+        wrist = rig.data.bones['Wrist.' + side]
+        lower = rig.data.bones['LowerArm.' + side]
+        wrist_group = hands.vertex_groups[wrist.name].index
+        lower_group = hands.vertex_groups[lower.name].index
+        wrist_center = rig.matrix_world @ wrist.head_local
+        forearm_center = rig.matrix_world @ lower.head_local
+        rim_center = sum((world @ v.co for v in outline), Vector()) / len(outline)
+        axis = (wrist_center - forearm_center).normalized()
+        # Сдвигаем пятку ладони к пальцам. Дальняя часть ладони и пальцы остаются на месте.
+        for vertex in mesh.verts:
+            point = world @ vertex.co
+            distance = sign * point.x
+            if .57 < distance < .675:
+                vertex.co = local @ (point + .027 * (1 - ease(distance, .595, .675)) * axis)
+        sections = [
+            (wrist_center + .041 * axis, .80, .84),
+            (wrist_center + .029 * axis, .70, .50),
+            (wrist_center + .007 * axis, .83, .06),
+            (wrist_center - .040 * axis, .97, 0),
+        ]
+        rings = [{} for _ in sections]
+        for vertex in outline:
+            offset = world @ vertex.co - rim_center
+            offset = offset - axis * offset.dot(axis)
+            for ring, (center, width, weight) in zip(rings, sections, strict=True):
+                point = mesh.verts.new(local @ (center + width * offset), vertex)
+                values = point[deform]
+                values.clear()
+                values[lower_group] = 1 - weight
+                if weight:
+                    values[wrist_group] = weight
+                ring[vertex] = point
+        for loop in rim:
+            a, b = loop.vert, loop.link_loop_next.vert
+            for ring in rings:
+                next_a, next_b = ring[loop.vert], ring[loop.link_loop_next.vert]
+                face = mesh.faces.new((b, a, next_a, next_b))
+                face.material_index = loop.face.material_index
+                face.smooth = loop.face.smooth
+                a, b = next_a, next_b
+    mesh.normal_update()
+    mesh.to_mesh(hands.data)
+    mesh.free()
+    return hands
+
+
 calm, wounded, hair = faces()
 parts = {
-    'base': [separate(source['Casual_Body'], 'Кисти', {'Skin'}), boots(), neck_skin(calm[0])],
+    'base': [hands_with_forearms(), boots(), neck_skin(calm[0])],
     'top_sweater': [shirt(False)], 'top_gorka': [shirt(True)],
     'top_leather_coat': [coat(False)], 'top_trench_coat': [coat(True)],
     'bottom_jeans': [trousers('jeans')], 'bottom_gorka': [trousers('gorka')],
@@ -636,6 +806,20 @@ def change_bone(name, matrix):
     bpy.context.view_layer.update()
 
 
+def align_pelvis(axis, remaining):
+    # Выравниваем линию тазобедренных суставов до постановки ног.
+    world = rig.matrix_world
+    across = world @ bones['UpperLeg.L'].head - world @ bones['UpperLeg.R'].head
+    across -= axis * across.dot(axis)
+    target = Vector((1, 0, 0))
+    angle = math.atan2(axis.dot(across.cross(target)), across.dot(target))
+    spine = bones['Hips'].matrix.copy()
+    pivot('Body', axis, angle * (1 - remaining))
+    # Бёдра закреплены на Body, а Hips начинает цепочку позвоночника.
+    spine.translation = bones['Hips'].head
+    change_bone('Hips', spine)
+
+
 def pivot(name, axis, angle):
     bone = bones[name]
     rotation = Matrix.Rotation(angle, 4, world_to_rig @ Vector(axis))
@@ -648,6 +832,20 @@ def aim(name, direction, next_name=None):
     target = (world_to_rig @ Vector(direction)).normalized()
     rotation = (endpoint - bone.head).normalized().rotation_difference(target).to_matrix().to_4x4()
     change_bone(name, Matrix.Translation(bone.head) @ rotation @ Matrix.Translation(-bone.head) @ bone.matrix)
+
+
+def align_spine_roll(name, next_name=None):
+    bone = bones[name]
+    world = rig.matrix_world.to_3x3()
+    endpoint = bones[next_name].head if next_name else bone.tail
+    axis = (world @ (endpoint - bone.head)).normalized()
+    across = Vector((1, 0, 0))
+    bind_to_pose = world @ bone.matrix.to_3x3() @ bone.bone.matrix_local.to_3x3().inverted() @ world_to_rig
+    current = bind_to_pose @ across
+    current -= axis * current.dot(axis)
+    target = across - axis * across.dot(axis)
+    angle = math.atan2(axis.dot(current.cross(target)), current.dot(target))
+    pivot(name, axis, angle)
 
 
 def aim_chain(upper, lower, end_name, target, pole):
@@ -776,6 +974,22 @@ def boot_levels():
     return side_levels(parts['base'][1])
 
 
+def crouch_spine(joints):
+    # Наклон распределён между тазом, поясницей и грудью. Захваченный
+    # наклон шеи не переносится на более короткую шею этого рига.
+    for name in ('Hips', 'Abdomen', 'Torso', 'Chest', 'Neck', 'Head'):
+        bones[name].matrix_basis = Matrix.Identity(4)
+    bpy.context.view_layer.update()
+    torso = joints['Neck'] - joints['Hips']
+    lean = max(.47, min(.65, math.atan2(-torso.y, torso.z)))
+    for name, child, share in [('Hips', 'Abdomen', .38), ('Abdomen', 'Torso', .70),
+                               ('Torso', 'Chest', 1), ('Chest', 'Neck', .92)]:
+        pitch = lean * share
+        aim(name, (0, -math.sin(pitch), math.cos(pitch)), child)
+    aim('Neck', (0, -.44, .90), 'Head')
+    aim('Head', (0, -.04, 1))
+
+
 def upright(joints, support, crouching):
     center = (support['LeftFoot'] + support['RightFoot']) * .5
     body = bones['Body'].matrix.copy()
@@ -789,29 +1003,31 @@ def upright(joints, support, crouching):
     height = -.43 if crouching else .031
     body.translation += world_to_rig @ Vector((shift.x * .88, .05 + shift.y * .88, height + joints['Hips'].z))
     change_bone('Body', body)
-    for bone, start, end, child, straighten in [('Abdomen', 'Hips', 'Spine1', 'Torso', .07),
-                                               ('Torso', 'Spine1', 'Neck', 'Chest', .145),
-                                               ('Neck', 'Neck', 'Head', 'Head', .25)]:
-        direction = joints[end] - joints[start]
-        if not crouching:
+    if crouching:
+        align_pelvis(Vector((0, 0, 1)), .16)
+        crouch_spine(joints)
+    else:
+        for bone, start, end, child, straighten in [('Abdomen', 'Hips', 'Spine1', 'Torso', .07),
+                                                   ('Torso', 'Spine1', 'Neck', 'Chest', .145),
+                                                   ('Neck', 'Neck', 'Head', 'Head', .25)]:
+            direction = joints[end] - joints[start]
             direction.x = 0
             # Выпрямляем грудь и шею, сохраняя небольшие движения исходного idle.
             direction.y += direction.z * straighten
-        aim(bone, direction, child)
-    if crouching:
-        aim('Head', (0, -.02, 1))
+            aim(bone, direction, child)
     supports = {}
     for side, sign in sides:
         prefix = 'Left' if side == 'L' else 'Right'
         thigh, shin = 'UpperLeg.' + side, 'LowerLeg.' + side
         offset = (support[prefix + 'Foot'] - center) * .88
         ankle = Vector((offset.x, .05 + offset.y, ankles[side].z + (offset.z if crouching else 0)))
-        knee = joints[prefix + 'Leg'] - joints[prefix + 'UpLeg']
+        knee = Vector((sign * .24, -1, 0)) if crouching else joints[prefix + 'Leg'] - joints[prefix + 'UpLeg']
         aim_chain(thigh, shin, None, ankle, knee)
         toe = support[prefix + 'ToeBase'] - support[prefix + 'Foot']
         if not crouching:
             toe.z = 0
-        match_boot(side, ankle, toe, .53 if crouching else 0)
+        contact = rig.matrix_world @ bones[shin].tail if crouching else ankle
+        match_boot(side, contact, toe, .53 if crouching else 0)
         if crouching:
             match_arm(side, joints, prefix)
         else:
@@ -830,7 +1046,8 @@ def upright(joints, support, crouching):
     for side, (ankle, toe, knee) in supports.items():
         ankle.z -= levels[side] - ground
         aim_chain('UpperLeg.' + side, 'LowerLeg.' + side, None, ankle, knee)
-        match_boot(side, ankle, toe, .53 if crouching else 0)
+        contact = rig.matrix_world @ bones['LowerLeg.' + side].tail if crouching else ankle
+        match_boot(side, contact, toe, .53 if crouching else 0)
 
 
 def plant_prone_hands(floor, relaxed=False, rest_on_elbows=False):
@@ -853,11 +1070,65 @@ def plant_prone_hands(floor, relaxed=False, rest_on_elbows=False):
             pivot(wrist, (0, 0, 1), sign * .38)
 
 
+def ready_prone(joints, support):
+    ground_move(joints, support, resting=True)
+    world = rig.matrix_world
+    # Продольная ось корпуса идёт от таза к груди с небольшим подъёмом.
+    for name, child, slope in [('Hips', 'Abdomen', .018), ('Abdomen', 'Torso', .025),
+                               ('Torso', 'Chest', .035), ('Chest', 'Neck', .095)]:
+        aim(name, (0, -1, slope), child)
+        align_spine_roll(name, child)
+    aim('Neck', (0, -.56, .83), 'Head')
+    align_spine_roll('Neck', 'Head')
+    aim('Head', (0, -.07, 1))
+    align_spine_roll('Head')
+    floor = (world @ bones['Body'].head).z - .23
+    for side, sign in sides:
+        thigh, shin = 'UpperLeg.' + side, 'LowerLeg.' + side
+        ankle = world @ bones[shin].tail
+        toe = Vector((sign * .12, .8, -.58))
+        pole = world @ bones[shin].head - world @ bones[thigh].head
+        for _ in range(3):
+            gap = boot_levels()[side] - floor
+            if abs(gap) < .002:
+                break
+            ankle.z -= gap
+            aim_chain(thigh, shin, None, ankle, pole)
+            match_boot(side, world @ bones[shin].tail, toe, .50)
+    for side, sign in sides:
+        arm, forearm, wrist = ('UpperArm.' + side, 'LowerArm.' + side, 'Wrist.' + side)
+        aim_at_height(arm, forearm, (sign * .84, .24, 0), floor + .086)
+        height = floor + .039
+        for _ in range(3):
+            aim_at_height(forearm, wrist, (sign * .10, -1, 0), height)
+            wanted = Matrix.Rotation(-sign * math.pi / 2, 4, world_to_rig @ Vector((0, 0, 1)))
+            wanted @= bones[wrist].bone.matrix_local
+            bones[wrist].matrix_basis = Matrix.Identity(4)
+            bpy.context.view_layer.update()
+            # Раскладываем разворот ладони между предплечьем и кистью,
+            # сохраняя длины костей и контакт запястья с манжетой.
+            axis = (bones[wrist].head - bones[forearm].head).normalized()
+            twist = wanted.to_quaternion() @ bones[wrist].matrix.to_quaternion().inverted()
+            if twist.w < 0:
+                twist.negate()
+            roll = 2 * math.atan2(Vector((twist.x, twist.y, twist.z)).dot(axis), twist.w)
+            pivot(forearm, world.to_3x3() @ axis, max(-1.10, min(1.10, roll)))
+            wanted.translation = bones[wrist].head
+            change_bone(wrist, wanted)
+            gap = side_levels(parts['base'][0])[side] - floor
+            if abs(gap) < .002:
+                break
+            height -= gap
+
+
 def ground_move(joints, support, resting=False):
     torso = joints['Neck'] - joints['Spine1']
     tilt = math.pi / 2 if resting else min(math.pi / 2, max(0, math.atan2(-torso.y, torso.z)))
     pivot('Root', (1, 0, 0), tilt)
-    aim('Torso', (torso.x, -1, .04) if resting else torso, 'Chest')
+    if resting:
+        align_pelvis(Vector((0, -1, 0)), 0)
+        aim('Abdomen', (0, -1, .04), 'Torso')
+    aim('Torso', (0, -1, .04) if resting else torso, 'Chest')
     aim('Neck', joints['Head'] - joints['Neck'], 'Head')
     # В игровой позе на животе взгляд направлен вдоль земли.
     look_ahead = min(1, max(0, (tilt - 1.18) / .37))
@@ -971,13 +1242,30 @@ def grounded_back(joints, support):
         palm.translation = bones[wrist].head
         change_bone(wrist, palm)
         pivot(wrist, (0, -1, 0), sign * palm_angle)
+        wanted = bones[wrist].matrix.to_quaternion()
+        fingers = world.to_3x3() @ (bones['Middle1.' + side].head - bones[wrist].head)
+        bones[wrist].matrix_basis = Matrix.Identity(4)
+        bpy.context.view_layer.update()
+        # Поворачиваем предплечье вокруг его оси, сохраняя положение локтя и запястья.
+        # Ладонь покоится на боку. Полный разворот на 150° скручивает сетку под манжетой.
+        axis = (bones[wrist].head - bones[forearm].head).normalized()
+        twist = wanted @ bones[wrist].matrix.to_quaternion().inverted()
+        if twist.w < 0:
+            twist.negate()
+        roll = 2 * math.atan2(Vector((twist.x, twist.y, twist.z)).dot(axis), twist.w)
+        limit = math.radians(60)
+        pivot(forearm, world.to_3x3() @ axis, max(-limit, min(limit, roll)))
+        aim(wrist, fingers, 'Middle1.' + side)
+        palm_change = bones[wrist].matrix.to_quaternion() @ wanted.inverted()
+        curl_rotation = world.to_3x3() @ palm_change.to_matrix() @ world_to_rig
+        flex_axis = curl_rotation @ Vector((math.cos(palm_angle), 0, -sign * math.sin(palm_angle)))
         for finger, flex in [('Index', .14), ('Middle', .20), ('Ring', .27), ('Pinky', .34)]:
             for segment, scale in [(1, .42), (2, 1), (3, .65)]:
                 name = f'{finger}{segment}.{side}'
                 bones[name].matrix_basis = Matrix.Identity(4)
                 bpy.context.view_layer.update()
-                pivot(name, (math.cos(palm_angle), 0, -sign * math.sin(palm_angle)), flex * scale)
-        pivot('Thumb1.' + side, (0, 0, 1), sign * .24)
+                pivot(name, flex_axis, flex * scale)
+        pivot('Thumb1.' + side, curl_rotation @ Vector((0, 0, 1)), sign * .24)
 
     floor = mesh_floor(parts['top_sweater'] + parts['top_gorka'] + parts['bottom_jeans']
                        + parts['bottom_gorka'] + parts['base'][:1])
@@ -1712,7 +2000,17 @@ def gas_mask_models():
             fitted = obj.shape_key_add(name='bare_head_strap')
             for index, point in bare_points.items():
                 fitted.data[index].co = point
-        if style != 'respirator':
+        if style == 'respirator':
+            if not bare_points:
+                obj.shape_key_add(name='Basis')
+            fitted = obj.shape_key_add(name='under_glasses')
+            for vertex in fitted.data:
+                x, y, z = vertex.co
+                nose = ease(z, 1.652, 1.701) * ease(-y, .108, .132) * (1 - ease(abs(x), .045, .080))
+                if nose:
+                    vertex.co.z -= .028 * nose
+                    vertex.co.y += face_depth(x, vertex.co.z) - face_depth(x, z)
+        else:
             if not bare_points:
                 obj.shape_key_add(name='Basis')
             fitted = obj.shape_key_add(name='under_headwear')
@@ -2298,7 +2596,7 @@ def visor_helmets():
                 .15, .30, .45, .60, .76, .88, .94, .977, 1)
     output = []
     for style, (width, depth, crown, brow, ears, nape) in shells.items():
-        textile = style in {'gusar', 'volk_a'}
+        textile = style == 'gusar'
         shell = bake_material('helmet_' + style + '_shell', canvas_maps if textile else grain,
                               .18 if textile else .07, .86 if textile else .58)
         shell.use_backface_culling = False
@@ -2334,7 +2632,7 @@ def visor_helmets():
             bridge(a, b, 1 if row == 0 else 0, closed=True)
         face(dome_rows[-1], 0)
 
-        if textile:
+        if style in {'gusar', 'volk_a'}:
             for center in (-.74, .74, math.pi):
                 a = ring([dome(center - .019, phase, radius, .0011) for phase, radius in profile[1:-1]])
                 b = ring([dome(center + .019, phase, radius, .0011) for phase, radius in profile[1:-1]])
@@ -2377,6 +2675,8 @@ def visor_helmets():
             bridge(a, b, 1)
 
         top, bottom, rise, shield_width, front_y, side_y = shields[style]
+        shield_start = len(helmet.vertices)
+        fixed_brow = set()
 
         def shield(s, t, offset=0):
             side = abs(s)
@@ -2425,9 +2725,11 @@ def visor_helmets():
                 bracket = ring([shield(s, 0, .0032) for s in sections])
                 seated = ring([dome(s * 1.07, .083, 1.003, -.0015) for s in sections])
                 bridge(seated, bracket, 2)
+                fixed_brow.update(bracket + seated)
                 for s in (-.87, -.44, .44, .87):
                     rivet(shield(s, .063, .004), (s * .75, -1, 0), .0042)
 
+        movable = set(range(shield_start, len(helmet.vertices))) - fixed_brow
         for sign in (-1, 1):
             # Шарниры находятся на боковинах. Лоб остаётся гладким.
             outer = shield(sign * .98, .08)
@@ -2436,7 +2738,9 @@ def visor_helmets():
                      pivot + Vector((sign * .004, .016, -.016)), outer + Vector((0, -.004, -.013))]
             if sign < 0:
                 panel.reverse()
-            face(ring(panel), 2 if style != 'shz_13m' else 0)
+            hinge_panel = ring(panel)
+            movable.update(hinge_panel)
+            face(hinge_panel, 2 if style != 'shz_13m' else 0)
             rivet(pivot, (sign, -.14, 0), .013 if style != 'shz_13m' else .010, 2)
             rivet(pivot + Vector((sign * .005, 0, 0)), (sign, -.14, 0), .005)
             if style in {'gusar', 'volk_a'}:
@@ -2453,6 +2757,14 @@ def visor_helmets():
                     rivet(vent + Vector((sign * .0055, u * .0055, v * .0055)), (sign, 0, 0), .0022, 3)
 
         obj = helmet.object()
+        obj.shape_key_add(name='Basis')
+        raised = obj.shape_key_add(name='raised_visor')
+        pivot = dome(1.24, .30, .976, .005)
+        pivot.x = 0
+        hinge_rotation = Matrix.Rotation(math.radians(-66), 3, 'X')
+        for index in movable:
+            point = raised.data[index]
+            point.co = pivot + hinge_rotation @ (point.co - pivot)
         mesh = obj.data
         tint = mesh.color_attributes.new(name='Color', type='BYTE_COLOR', domain='CORNER')
         mesh.color_attributes.active_color = tint
@@ -2822,6 +3134,628 @@ def balaclava_models():
     return result
 
 
+def cosmetic_models():
+    head = {'Head': 1}
+    rubber = material('cosmetic_rubber', '313436')
+    brass = material('cosmetic_brass', 'c8a261', .43)
+    steel = material('cosmetic_steel', 'a0a5a8', .44)
+    trim = material('cosmetic_trim', '626461', .64)
+    headband = material('cosmetic_headband', '313436', .89)
+    hand_skin = parts['base'][0].data.materials.get('Skin')
+    gssh_webbing = material('cosmetic_gssh_webbing', '3a3b32', .95)
+    for metal in (brass, steel):
+        metal.node_tree.nodes.get('Principled BSDF').inputs['Metallic'].default_value = .44
+    result = []
+
+    def loft(item, center, axis, profile, weights, segments=12):
+        axis = Vector(axis).normalized()
+        up = Vector((0, 0, 1)) if abs(axis.z) < .95 else Vector((0, 1, 0))
+        across = up.cross(axis).normalized()
+        up = axis.cross(across)
+        rings = [[Vector(center) + distance * axis + width * math.cos(angle) * across + height * math.sin(angle) * up
+                  for angle in (math.tau * i / segments for i in range(segments))]
+                 for distance, width, height, _ in profile]
+        for index, (a, b) in enumerate(zip(rings, rings[1:])):
+            for i in range(segments):
+                j = (i + 1) % segments
+                item.quad((a[i], a[j], b[j], b[i]), [weights] * 4, profile[index + 1][3])
+        item.quad(tuple(reversed(rings[0])), [weights] * segments, profile[0][3])
+        item.quad(rings[-1], [weights] * segments, profile[-1][3])
+
+    def cord(item, points, radius, weights, finish, closed=False):
+        points = list(map(Vector, points))
+        first = len(item.vertices)
+        rings = []
+        for i, point in enumerate(points):
+            prev = points[i - 1] if closed or i else point
+            nxt = points[(i + 1) % len(points)] if closed or i + 1 < len(points) else point
+            tangent = (nxt - prev).normalized()
+            anchor = Vector((0, 0, 1)) if abs(tangent.z) < .95 else Vector((0, 1, 0))
+            normal = tangent.cross(anchor).normalized()
+            across = tangent.cross(normal)
+            rings.append([point + radius * (normal * math.cos(i * math.tau / 6) + across * math.sin(i * math.tau / 6))
+                          for i in range(6)])
+            item.vertices.extend(rings[-1])
+            item.weights.extend([weights[i] if isinstance(weights, list) else weights] * 6)
+        for k in range(len(rings) - 1 + int(closed)):
+            a = first + k * 6
+            b = first + (k + 1) % len(rings) * 6
+            for i in range(6):
+                j = (i + 1) % 6
+                item.faces.append((a + i, a + j, b + j, b + i))
+                item.finish.append(finish)
+
+    def add(item):
+        obj = item.object()
+        obj.parent = rig
+        obj.matrix_world = Matrix.Identity(4)
+        result.append(obj)
+        return obj
+
+    def fit_shape(obj, name, points):
+        if not obj.data.shape_keys:
+            obj.shape_key_add(name='Basis')
+        key = obj.shape_key_add(name=name)
+        for vertex, point in zip(key.data, points, strict=True):
+            vertex.co = point
+
+    def surface_of(objects):
+        vertices, triangles, weights = [], [], []
+        for obj in objects:
+            base = len(vertices)
+            obj.data.calc_loop_triangles()
+            triangles.extend(tuple(base + i for i in tri.vertices) for tri in obj.data.loop_triangles)
+            vertices.extend(obj.matrix_world @ v.co for v in obj.data.vertices)
+            weights.extend({obj.vertex_groups[g.group].name: g.weight for g in v.groups} for v in obj.data.vertices)
+        tree = BVHTree.FromPolygons(vertices, triangles, all_triangles=True)
+
+        def trace(start, direction, limit=.5):
+            point, _, triangle, _ = tree.ray_cast(Vector(start), Vector(direction), limit)
+            if triangle is None:
+                return None, {}
+            a, b, c = triangles[triangle]
+            barycentric = barycentric_transform(point, vertices[a], vertices[b], vertices[c],
+                                                Vector((1, 0, 0)), Vector((0, 1, 0)), Vector((0, 0, 1)))
+            combined = {}
+            for index, share in zip((a, b, c), barycentric):
+                for bone, weight in weights[index].items():
+                    combined[bone] = combined.get(bone, 0) + weight * max(0, share)
+            return point, combined
+
+        return trace
+
+    # Используем поверхность и веса пальцев модели, чтобы перчатка сгибалась точно вместе с кистью.
+    hands = parts['base'][0]
+    normal_to_world = hands.matrix_world.inverted().to_3x3().transposed()
+    hand_points = [hands.matrix_world @ v.co for v in hands.data.vertices]
+    hand_weights = [{hands.vertex_groups[g.group].name: g.weight for g in v.groups} for v in hands.data.vertices]
+    vertex_keys = [tuple(round(axis, 5) for axis in point) for point in hand_points]
+    vertex_normals = {}
+    # У исходной кисти вершины на границах граней раздвоены из-за жёстких нормалей.
+    # Общая нормаль на шве сохраняет замкнутую поверхность после добавления толщины.
+    for vertex, key in zip(hands.data.vertices, vertex_keys, strict=True):
+        vertex_normals.setdefault(key, Vector((0, 0, 0)))
+        vertex_normals[key] += normal_to_world @ vertex.normal
+    for normal in vertex_normals.values():
+        normal.normalize()
+    hand_surface = surface_of([hands])
+    ochre = material('glove_work_binding', 'a67e3b', .91)
+    wrist_webbing = material('glove_work_cuff', '444847', .92)
+    wrap_tape = material('glove_wrap_tape', '4e6063', .72)
+    wrap_cloth = material('glove_wrap_fold', '888477', .95)
+    knuckle_rubber = material('glove_knuckle_rubber', '353936', .71)
+    knuckle_shell = material('glove_knuckle_shell', '383f42', .62)
+
+    def glove_panel(item, sign, center, radii, lift, finish, lobed=False):
+        # Каждая вершина сидит на поверхности кисти и получает её локальные веса.
+        rows = []
+        segments = 20
+        for ring, height in ((1, .0005), (.84, lift * .60), (.48, lift), (.12, lift)):
+            outline = []
+            for step in range(segments):
+                angle = math.tau * step / segments
+                across = math.sin(angle) * radii[1] * ring
+                x = sign * (center[0] + math.cos(angle) * radii[0] * ring)
+                point, weights = hand_surface((x, center[1] + across, 1.57), (0, 0, -1), .18)
+                if point is None:
+                    outline.append(None)
+                    continue
+                contour = .0017 * (1 + math.cos(across * math.tau / .020)) if lobed else 0
+                point.z += .0058 + height + contour * (1 - ring)
+                outline.append(len(item.vertices))
+                item.vertices.append(point)
+                item.weights.append(weights)
+            rows.append(outline)
+        for outer, inner in zip(rows, rows[1:]):
+            for i in range(segments):
+                j = (i + 1) % segments
+                face = (outer[i], outer[j], inner[j], inner[i])
+                if None in face:
+                    continue
+                item.faces.append(face if sign > 0 else face[::-1])
+                item.finish.append(finish)
+        if None not in rows[-1]:
+            tip = tuple(rows[-1])
+            item.faces.append(tip if sign > 0 else tip[::-1])
+            item.finish.append(finish)
+
+    def wrap_turn(item, sign, distance, width, slope, lift, finish):
+        rows = []
+        segments = 28
+        for edge, rounding in ((-1, 0), (-.77, .0010), (.73, .0011), (1, .0004)):
+            outline = []
+            for i in range(segments):
+                angle = math.tau * i / segments
+                normal = Vector((0, math.cos(angle), math.sin(angle)))
+                x = distance + slope * math.cos(angle + .23) + width * edge / 2
+                center = Vector((sign * x, -.091, 1.428))
+                point, weights = hand_surface(center + .14 * normal, -normal, .175)
+                if point is None:
+                    outline.append(None)
+                    continue
+                outline.append(len(item.vertices))
+                item.vertices.append(point + normal * (.0050 + lift + rounding))
+                item.weights.append(weights)
+            rows.append(outline)
+        for inner, outer in zip(rows, rows[1:]):
+            for i in range(segments):
+                j = (i + 1) % segments
+                face = (inner[i], inner[j], outer[j], outer[i])
+                if None in face:
+                    continue
+                item.faces.append(face if sign > 0 else face[::-1])
+                item.finish.append(finish)
+
+    for style, tone, accent, thickness, edge in [
+        ('medical', '829998', '6c8282', .0028, .87), ('work', '747975', None, .0041, .87),
+        ('leather', '434039', '2d2b29', .0035, .87), ('fingerless', '4b4238', '32302b', .0041, .723),
+        ('wraps', '969080', None, .0038, .705), ('military', '63674a', None, .0046, .87),
+        ('military_m2', '42484a', None, .0051, .87),
+    ]:
+        military = style.startswith('military')
+        textile = military or style in ('work', 'wraps')
+        shaded = military or style == 'work'
+        main = material('cosmetic_glove_' + style, tone, .67 if style in ('medical', 'leather') else .87)
+        detail = material('cosmetic_glove_' + style + '_detail', accent) if accent else main
+        materials = [main, detail, hand_skin]
+        if style == 'work':
+            materials += [ochre, wrist_webbing]
+        if style == 'wraps':
+            materials += [wrap_cloth, wrap_tape]
+        if military:
+            materials += [knuckle_rubber if style == 'military' else knuckle_shell]
+        item = Garment('gear_gloves_' + style, materials)
+        shades = []
+        vertices, cloth_faces, bare_vertices = {}, set(), set()
+        for face in hands.data.polygons:
+            if max(abs(hand_points[i].x) for i in face.vertices) <= edge:
+                cloth_faces.add(face.index)
+            else:
+                bare_vertices.update(vertex_keys[i] for i in face.vertices)
+        for face in hands.data.polygons:
+            indices = list(face.vertices)
+            middle = sum((hand_points[i] for i in indices), Vector()) / len(indices)
+            covered = face.index in cloth_faces
+            for i in indices:
+                key = vertex_keys[i]
+                if key in vertices:
+                    continue
+                p = hand_points[i]
+                offset = 0 if key in bare_vertices else thickness
+                if shaded:
+                    distance = abs(p.x)
+                    if military:
+                        shades.append(.76 + .24 * ease(distance, .620, .651))
+                    else:
+                        # Серые кончики и ладонь переходят в тёмную ткань без границ отдельных граней.
+                        tip = ease(distance, .736 - .013 * ease(-p.y, .085, .155), .776)
+                        palm = .54 * (1 - ease(p.z, 1.419, 1.442))
+                        shades.append(.30 + .68 * max(tip, palm))
+                vertices[key] = len(item.vertices)
+                item.vertices.append(p + vertex_normals[key] * offset)
+                item.weights.append(hand_weights[i])
+            item.faces.append(tuple(vertices[vertex_keys[i]] for i in indices))
+            item.finish.append(int(not textile and abs(middle.x) < .611) if covered else 2)
+        for side, sign in sides:
+            if style == 'wraps':
+                wrap_turn(item, sign, .626, .030, .008, .000, 3)
+                wrap_turn(item, sign, .650, .035, -.013, .0015, 4)
+                wrap_turn(item, sign, .677, .031, .009, .001, 3)
+                wrap_turn(item, sign, .618, .020, .005, .003, 4)
+            if style == 'work':
+                glove_panel(item, sign, (.623, -.084), (.013, .026), .0018, 3)
+                glove_panel(item, sign, (.623, -.084), (.010, .022), .0031, 4)
+                glove_panel(item, sign, (.679, -.068), (.027, .0024), .0006, 3)
+            if military:
+                m2 = style == 'military_m2'
+                glove_panel(item, sign, (.679 if m2 else .677, -.090), (.026 if m2 else .021, .041),
+                            .010 if m2 else .007, 3, lobed=True)
+        mesh = add(item).data
+        for face in mesh.polygons:
+            face.use_smooth = face.material_index != 2
+        if textile:
+            uv = mesh.uv_layers.new(name='Cloth')
+            for face in mesh.polygons:
+                axis = max(range(3), key=lambda axis: abs(face.normal[axis]))
+                for index in face.loop_indices:
+                    p = mesh.vertices[mesh.loops[index].vertex_index].co
+                    uv.data[index].uv = (p[(axis + 1) % 3] * 14, p[(axis + 2) % 3] * 14)
+            for cloth in [main, *([wrap_cloth] if style == 'wraps' else [])]:
+                nodes, links = cloth.node_tree.nodes, cloth.node_tree.links
+                texture = nodes.new('ShaderNodeTexImage')
+                texture.image = canvas_maps[1]
+                relief = nodes.new('ShaderNodeNormalMap')
+                relief.inputs['Strength'].default_value = .24
+                links.new(texture.outputs['Color'], relief.inputs['Color'])
+                links.new(relief.outputs['Normal'], nodes.get('Principled BSDF').inputs['Normal'])
+        if shaded:
+            colors = mesh.color_attributes.new(name='Color', type='BYTE_COLOR', domain='POINT')
+            mesh.color_attributes.active_color = colors
+            shades.extend([1] * (len(mesh.vertices) - len(shades)))
+            for attribute, shade in zip(colors.data, shades, strict=True):
+                attribute.color = (shade, shade, shade, 1)
+            nodes, links = main.node_tree.nodes, main.node_tree.links
+            vertex_color = nodes.new('ShaderNodeVertexColor')
+            vertex_color.layer_name = colors.name
+            tint = nodes.new('ShaderNodeMix')
+            tint.data_type = 'RGBA'
+            tint.blend_type = 'MULTIPLY'
+            tint.inputs[0].default_value = 1
+            base_color = nodes.get('Principled BSDF').inputs['Base Color']
+            tint.inputs[7].default_value = base_color.default_value
+            links.new(vertex_color.outputs['Color'], tint.inputs[6])
+            links.new(tint.outputs[2], base_color)
+
+    face = surface_of(parts['face_calm'])
+    hair_surface = surface_of(parts['hair_short'])
+
+    def face_depth(x, z):
+        point, _ = face((x, -.32, z), (0, 1, 0))
+        return point.y if point is not None else -.142
+
+    protective_frames = {
+        'stekiko': (.93, .84, .0027, .009, '505754', '4b5350', 0),
+        'armlife': (.965, .91, .0032, .012, '494f45', '434a42', 2),
+        'spasbrat': (.985, .96, .0036, .015, '625b48', '514c40', 3),
+        'voenzhizn': (1.0, 1.0, .0041, .018, '555b3b', '485249', 4),
+    }
+    pilot_metal = material('cosmetic_pilot_frame', '77796e', .39)
+    pilot_metal.node_tree.nodes.get('Principled BSDF').inputs['Metallic'].default_value = .48
+    for style, width, height, tint, opacity, shape, band in [
+        ('deglass', .029, .015, '373037', .83, .58, False),
+        ('caucasus', .027, .017, '373e45', .84, .47, False),
+        ('pilot', .033, .025, '323a36', .78, 1.0, False),
+        ('welding', .024, .022, '202d22', .92, 1.0, True),
+        ('stekiko', .032, .019, 'a9c9cb', .22, .70, False),
+        ('armlife', .032, .020, '727e91', .48, .68, True),
+        ('spasbrat', .030, .018, 'c5a477', .52, .76, False),
+        ('voenzhizn', .032, .021, '839883', .30, .66, True),
+    ]:
+        glass = material('cosmetic_lens_' + style, tint, .20)
+        glass.node_tree.nodes.get('Principled BSDF').inputs['Alpha'].default_value = opacity
+        glass.surface_render_method = 'BLENDED'
+        glass.use_backface_culling = True
+        frame = pilot_metal if style == 'pilot' else brass if style == 'caucasus' else rubber
+        if style in protective_frames:
+            scale_x, scale_z, rim, strap_width, frame_tone, strap_tone, vent_count = protective_frames[style]
+            frame = material('cosmetic_goggle_' + style + '_frame', frame_tone, .82)
+            elastic = material('cosmetic_goggle_' + style + '_elastic', strap_tone, .95)
+            item = Garment('gear_glasses_' + style, [frame, glass, rubber, elastic])
+            columns = [
+                (0, 1.720, 1.694), (.011, 1.720, 1.688), (.020, 1.720, 1.676),
+                (.037, 1.722, 1.672), (.056, 1.724, 1.674), (.073, 1.725, 1.679),
+                (.078, 1.721, 1.687), (.079, 1.714, 1.695),
+            ]
+            columns = [(x * scale_x, 1.699 + (top - 1.699) * scale_z, 1.699 + (bottom - 1.699) * scale_z)
+                       for x, top, bottom in columns]
+            columns = [(-x, top, bottom) for x, top, bottom in columns[:0:-1]] + columns
+
+            def visor_point(x, z):
+                plane = -.178 - .008 * (vent_count / 4) + .030 * (abs(x) / .080) ** 2
+                return Vector((x, min(plane, face_depth(x, z) - rim - .0016), z))
+
+            pane = [[visor_point(x, bottom + (top - bottom) * step / 4) for step in range(5)]
+                    for x, top, bottom in columns]
+            for a, b in zip(pane, pane[1:]):
+                for i in range(4):
+                    item.quad((a[i], b[i], b[i+1], a[i+1]), [head] * 4, 1)
+            edge = [row[0] for row in pane] + [row[-1] for row in reversed(pane)]
+            cord(item, edge, rim, head, 0, True)
+            seal = [Vector((p.x, min(p.y + .006 + .002 * vent_count, face_depth(p.x, p.z) - .0008), p.z))
+                    for p in edge]
+            for i, a in enumerate(edge):
+                j = (i + 1) % len(edge)
+                item.quad((a, seal[i], seal[j], edge[j]), [head] * 4, 2)
+            belt = []
+            for i in range(23):
+                angle = -.52 + (math.pi + 1.04) * i / 22
+                direction = Vector((math.cos(angle), math.sin(angle), 0))
+                center = Vector((0, -.048, 1.702))
+                surface, _ = face(center + .17 * direction, -direction, .17)
+                belt.append(surface + .004 * direction if surface is not None else center + .093 * direction)
+            end_left = visor_point(-.080 * scale_x, 1.702)
+            end_right = visor_point(.080 * scale_x, 1.702)
+            belt = [end_right, *belt, end_left]
+            for a, b in zip(belt, belt[1:]):
+                up = Vector((0, 0, strap_width / 2))
+                item.quad((a - up, b - up, b + up, a + up), [head] * 4, 3)
+            for point, sign in ((end_left, -1), (end_right, 1)):
+                loft(item, point + Vector((sign * .0015, .006, 0)), (0, 1, 0),
+                     [(-.005, .003, strap_width * .60, 0), (.009, rim + .0015, strap_width * .69, 0),
+                      (.014 + .0015 * vent_count, .003, strap_width * .57, 0)],
+                     head, 8)
+                for i in range(vent_count):
+                    vent = point + Vector((sign * (.003 + rim), .010 + i * .0038, 0))
+                    cord(item, [vent + Vector((0, 0, -strap_width * .26)),
+                                vent + Vector((0, 0, strap_width * .26))], .0009, head, 2)
+            if vent_count >= 3:
+                adjuster = belt[len(belt) // 2] + Vector((0, .0015, 0))
+                loft(item, adjuster, (0, 1, 0), [(-.001, .013, strap_width * .64, 2),
+                                                (.003, .012, strap_width * .55, 2)], head, 8)
+            add(item)
+            continue
+        item = Garment('gear_glasses_' + style, [frame, glass, trim])
+        frame_radius = .0036 if band else .0023
+        if style == 'caucasus':
+            frame_radius = .0015
+        lens_offset = .010 if style == 'welding' else .0025
+        eye_x, eye_z = .043, 1.697
+        inner = []
+
+        def lens_point(x, z):
+            plane = -.170 + .021 * (abs(x) / .079) ** 2
+            return Vector((x, min(plane, face_depth(x, z) - frame_radius - .001) - lens_offset, z))
+
+        for _, sign in sides:
+            points = []
+            for i in range(16):
+                angle = math.tau * i / 16
+                horizontal, vertical = math.cos(angle), math.sin(angle)
+                if style == 'pilot':
+                    x = sign * (eye_x + width * (horizontal * (.94 + .06 * vertical) + .22 * max(0, -vertical)))
+                    z = eye_z + height * (.79 if vertical > 0 else 1.08) * vertical + .003 * horizontal
+                else:
+                    x = sign * (eye_x + width * math.copysign(abs(horizontal) ** shape, horizontal))
+                    z = eye_z + height * math.copysign(abs(vertical) ** shape, vertical)
+                points.append(lens_point(x, z))
+            center = lens_point(sign * eye_x, eye_z)
+            mids = [lens_point((center.x + p.x) / 2, (center.z + p.z) / 2) for p in points]
+            for i, a in enumerate(points):
+                j = (i + 1) % len(points)
+                inner_tri = (center, mids[i], mids[j])
+                outer_quad = (mids[i], a, points[j], mids[j])
+                item.quad(inner_tri if sign > 0 else inner_tri[::-1], [head] * 3, 1)
+                item.quad(outer_quad if sign > 0 else outer_quad[::-1], [head] * 4, 1)
+            cord(item, points, .0008 if style == 'caucasus' else frame_radius, head,
+                 2 if style == 'caucasus' else 0, True)
+            inner.append(points[7])
+            outer = points[1]
+            cord(item, [outer, (.086 * sign, -.122, 1.707), (.100 * sign, -.087, 1.706),
+                        (.096 * sign, -.065, 1.695)], .0017 if style == 'caucasus' else frame_radius * .76, head, 0)
+            if style == 'pilot':
+                pilot_tip = [(sign * .098, -.091, 1.706), (sign * .100, -.080, 1.706), (sign * .096, -.062, 1.692)]
+                cord(item, pilot_tip, .0026, head, 2)
+            if style == 'caucasus':
+                x = sign * (eye_x + width - .002)
+                tabs = [lens_point(x, eye_z + z) for z in (-.006, .007)]
+                for tab in tabs:
+                    loft(item, tab, (sign, 0, 0), [(-.007, .0018, .0018, 0), (.0027, .0021, .0022, 0)], head, 8)
+                cord(item, tabs, .0016, head, 0)
+            if style == 'welding':
+                back = [(x, min(y + .012, face_depth(x, z) - .001), z) for x, y, z in points]
+                for a, b, c, d in zip(points, points[1:] + points[:1], back[1:] + back[:1], back):
+                    item.quad((a, b, c, d) if sign < 0 else (d, c, b, a), [head] * 4, 0)
+        bridge_z = 1.708 if style != 'pilot' else 1.711
+        cord(item, [inner[0], (.009, face_depth(.009, bridge_z) - .003, bridge_z),
+                    (0, face_depth(0, bridge_z) - .003, bridge_z),
+                    (-.009, face_depth(-.009, bridge_z) - .003, bridge_z), inner[1]], frame_radius, head, 0)
+        if style == 'pilot':
+            cord(item, [lens_point(x, z) for x, z in [(.033, 1.717), (0, 1.721), (-.033, 1.717)]], .0017, head, 0)
+        if band:
+            strap_points = [(.098 * math.cos(i * math.pi / 12), -.072 + .138 * math.sin(i * math.pi / 12), 1.697)
+                            for i in range(13)]
+            cord(item, strap_points, .0034, head, 0)
+        add(item)
+
+    for style, tone, width, height, thickness in [
+        ('gssh', '454847', .031, .046, .025), ('proushi', '51575b', .035, .051, .029),
+        ('strelok', '626364', .029, .041, .020), ('zashush', '777057', .035, .057, .035),
+        ('tactickit', '6b7051', .033, .046, .023),
+        ('plugs', 'bc7c4a', .005, .006, .009), ('plugs_m', '7a8262', .007, .008, .012),
+    ]:
+        item = Garment('gear_headphones_' + style,
+                       [rubber, material('cosmetic_earcup_' + style, tone), trim, headband, gssh_webbing])
+        plugs = style.startswith('plugs')
+        for _, sign in sides:
+            if plugs:
+                z, y = 1.689, -.084
+                contact, _ = face((.20 * sign, y, z), (-sign, 0, 0))
+                center = (contact.x - .0025 * sign, y, z)
+            else:
+                center = (.101 * sign, -.072, 1.681)
+            profile = [(0, width * .84, height * .88, 0), (.006, width, height, 0),
+                       (thickness * .73, width * .97, height * .91, 1),
+                       (thickness, width * .65, height * .68, 1)]
+            loft(item, center, (sign, 0, 0), profile, head, 12 if plugs else 16)
+            if style == 'gssh':
+                loft(item, (.120 * sign, -.087, 1.657), (sign, 0, 0),
+                     [(0, .009, .009, 0), (.007, .007, .007, 0)], head, 12)
+            elif not plugs:
+                cord(item, [(.119 * sign, -.071, 1.697), (.115 * sign, -.067, 1.721),
+                            (.111 * sign, -.055, 1.745)], .0045, head, 2)
+                if style == 'zashush':
+                    for offset in (-.016, .004, .020):
+                        loft(item, (sign * (.101 + thickness), -.070 + offset, 1.691), (sign, 0, 0),
+                             [(0, .006, .013, 2), (.004, .004, .010, 2)], head, 6)
+                elif style in ('proushi', 'strelok'):
+                    loft(item, (sign * (.102 + thickness), -.073, 1.679), (sign, 0, 0),
+                         [(0, width * .43, height * .41, 2), (.003, width * .36, height * .35, 2)], head, 8)
+        if style == 'gssh':
+            for front in (True, False):
+                half = ([(.119, -.088, 1.709), (.107, -.115, 1.733), (.078, -.144, 1.752),
+                         (.043, -.161, 1.761), (0, -.168, 1.763)] if front else
+                        [(.119, -.054, 1.705), (.106, -.019, 1.725), (.078, .017, 1.740),
+                         (.044, .044, 1.750), (0, .052, 1.752)])
+                trace = [(-x, y, z) for x, y, z in half[:-1]] + half[::-1]
+                rows = []
+                for start, end in zip(trace, trace[1:]):
+                    for i in range(3):
+                        point = Vector(start).lerp(Vector(end), i / 3)
+                        samples = []
+                        for height in (-.0085, .0085):
+                            target = point + Vector((0, 0, height))
+                            center = Vector((0, -.043, target.z))
+                            outward = (target - center).normalized()
+                            contact, _ = face(center + .18 * outward, -outward, .18)
+                            if contact is not None:
+                                follow = 1 - ease(abs(target.x), .096, .117)
+                                target = target.lerp(contact + .004 * outward, follow)
+                            samples.append(target)
+                        rows.append(samples)
+                end = Vector(trace[-1])
+                rows.append([end + Vector((0, 0, z)) for z in (-.0085, .0085)])
+                for (a, b), (c, d) in zip(rows, rows[1:]):
+                    # Ленты входят в чашки и продолжаются под каской без отдельной сетки.
+                    item.quad((a, c, d, b), [head] * 4, 4)
+        elif not plugs:
+            first_band_vertex = len(item.vertices)
+
+            def crown_strip(trace):
+                rows = []
+                for i in range(21):
+                    x = (i - 10) * .011
+                    row = []
+                    for y in (-.064, -.047):
+                        point, _ = trace((x, y, 1.95), (0, 0, -1))
+                        # Край дужки приходит к кронштейну чашки даже за пределами волос.
+                        scalp = max(1.744, point.z - .0016) if point is not None else 1.744
+                        row.append((x, y, scalp))
+                    rows.append(row)
+                points = []
+                for (a, b), (c, d) in zip(rows, rows[1:]):
+                    upper = [(x, y, z + .0035) for x, y, z in (a, b, d, c)]
+                    points.extend([*upper[::-1], b, d, c, a, a, c, upper[3], upper[0], b, upper[1], upper[2], d])
+                return points
+
+            hair_band = crown_strip(hair_surface)
+            bare_band = crown_strip(face)
+            for i in range(0, len(hair_band), 4):
+                item.quad(hair_band[i:i + 4], [head] * 4, 3)
+        if style == 'tactickit':
+            cord(item, [(-.127, -.080, 1.662), (-.116, -.123, 1.632), (-.047, -.171, 1.621)], .004, head, 0)
+            loft(item, (-.044, -.172, 1.621), (1, 0, 0), [(-.010, .006, .006, 2), (.010, .006, .006, 2)], head, 8)
+        if style == 'plugs_m':
+            cord(item, [(-.101, -.084, 1.686), (-.101, -.069, 1.660), (-.092, -.033, 1.618),
+                        (-.064, .016, 1.591), (0, .039, 1.588), (.064, .016, 1.591),
+                        (.092, -.033, 1.618), (.101, -.069, 1.660), (.101, -.084, 1.686)], .0015, head, 0)
+        obj = add(item)
+        if not plugs:
+            fit_shape(obj, 'under_panama', ((x, y, z - .032) for x, y, z in item.vertices))
+        if not plugs and style != 'gssh':
+            after_band = first_band_vertex + len(hair_band)
+            fit_shape(obj, 'bare_headband', [*item.vertices[:first_band_vertex], *bare_band, *item.vertices[after_band:]])
+
+    hand_surface = surface_of([hands])
+
+    def fit_band(item, center, radius, clearance, limit):
+        points, weights = [], []
+        for i in range(24):
+            angle = math.tau * i / 24
+            normal = Vector((0, math.cos(angle), math.sin(angle)))
+            surface, skinning = hand_surface(center, normal, limit)
+            if surface is None or not skinning:
+                raise ValueError(f'Нет поверхности кисти для {item.name}, {tuple(center)}, {i}')
+            points.append(surface + (radius + clearance) * normal)
+            weights.append(skinning)
+        cord(item, points, radius, weights, 0, True)
+        return points, weights
+
+    for style, finish in [('silver', steel), ('gold', brass)]:
+        item = Garment('gear_ring_' + style, [finish, trim])
+        points, weights = fit_band(item, Vector((-.742, -.060, 1.439)), .0028, .0013, .027)
+        loft(item, points[6], (0, 0, 1), [(-.001, .0055, .006, 0), (.002, .006, .007, 0),
+             (.0035, .0045, .0053, 0)], weights[6], 8)
+        add(item)
+        item = Garment('gear_earrings_' + style, [finish])
+        for _, sign in sides:
+            lobe, _ = face((.2 * sign, -.081, 1.665), (-sign, 0, 0))
+            anchor = lobe + Vector((sign * .0008, 0, 0))
+            loft(item, anchor, (sign, 0, 0), [(-.0015, .003, .003, 0), (.002, .0034, .0034, 0)], head, 8)
+            radius = .009 if style == 'gold' else .007
+            points = [anchor + Vector((sign * (.002 + .22 * radius * (1 - math.cos(a))),
+                      radius * .68 * math.sin(a), radius * (math.cos(a) - 1)))
+                      for a in (math.tau * i / 16 for i in range(16))]
+            cord(item, points, .0019 if style == 'silver' else .0024, head, 0, True)
+        add(item)
+        for side, sign in sides:
+            label = 'right' if side == 'R' else 'left'
+            item = Garment('gear_bracelet_' + label + '_' + style, [finish, trim])
+            glove_fit = []
+            for x in ([.611] if style == 'silver' else [.608, .618]):
+                first = len(item.vertices)
+                center = Vector((sign * x, -.090, 1.434))
+                fit_band(item, center, .003, .0025, .075)
+                for vertex in item.vertices[first:]:
+                    outward = Vector((0, vertex.y - center.y, vertex.z - center.z)).normalized()
+                    glove_fit.append(vertex + .0075 * outward)
+            fit_shape(add(item), 'over_gloves', glove_fit)
+
+    tops = {kind: surface_of(parts['top_' + kind]) for kind in ('sweater', 'gorka', 'leather_coat', 'trench_coat')}
+
+    def necklace(style, finish, gauge, cloth):
+        item = Garment('gear_necklace_' + style, [finish, trim])
+        depth = 1.315 if style.startswith('amulet') else (1.350 if style == 'heavy' else 1.394)
+        points = [(0, .099, 1.505), (.062, .081, 1.503), (.102, -.026, 1.506),
+                  (.082, -.133, 1.477), (.058, -.179, 1.431), (.031, -.210, depth + .018), (0, -.224, depth)]
+        points.extend((-x, y, z) for x, y, z in points[-2:0:-1])
+        contour, weights = [], []
+        for start, end in zip(points, points[1:] + points[:1]):
+            for step in range(5):
+                point = Vector(start).lerp(Vector(end), step / 5)
+                # Сверху цепочка лежит на плечах. Спереди накладка повторяет грудь.
+                blend = ease(-point.y, .080, .145)
+                on_shoulder, shoulder_weights = cloth((point.x, point.y, 1.590), (0, 0, -1), .16)
+                on_chest, chest_weights = cloth((point.x, -.45, point.z), (0, 1, 0))
+                shoulder = point.copy()
+                if on_shoulder is not None:
+                    shoulder.z = on_shoulder.z + .009 + gauge
+                chest = point.copy()
+                if on_chest is not None:
+                    chest.y = on_chest.y - .013 - gauge - .009 * ease(1.45 - point.z, .0, .1)
+                landing = shoulder.lerp(chest, blend)
+                contour.append(landing)
+                skinning = {}
+                for contact, share in ((shoulder_weights, 1 - blend), (chest_weights, blend)):
+                    for bone, weight in (contact or body_weights(point.z)).items():
+                        skinning[bone] = skinning.get(bone, 0) + share * weight
+                weights.append(skinning)
+        pendant = style.startswith('amulet')
+        if pendant:
+            width = .018 if style == 'amulet_gold' else .014
+            face_z = depth - .022
+            probe = [cloth((x, -.4, face_z + dz), (0, 1, 0))[0]
+                     for x in (-width, 0, width) for dz in (-.020, 0, .020)]
+            y = min(point.y for point in probe if point is not None) - .006
+            contour[30].y = min(contour[30].y, y - .003)
+            for index in (29, 31):
+                contour[index].y = min(contour[index].y, y)
+        cord(item, contour, gauge, weights, 0, True)
+        if pendant:
+            center = (0, contour[30].y, face_z)
+            loft(item, center, (0, -1, 0),
+                 [(0, width * .89, .021, 0), (.004, width, .022, 0),
+                  (.008, width * .78, .017, 0 if style == 'amulet_gold' else 1)],
+                 weights[30], 8 if style == 'amulet_gold' else 6)
+        return item
+
+    for style, finish, gauge in [('silver', steel, .0018), ('gold', brass, .0023), ('heavy', brass, .004),
+                                  ('amulet', steel, .0023), ('amulet_gold', brass, .0027)]:
+        obj = add(necklace(style, finish, gauge, tops['sweater']))
+        for kind in ('gorka', 'leather_coat', 'trench_coat'):
+            fit_shape(obj, 'over_' + kind, necklace(style, finish, gauge, tops[kind]).vertices)
+    return result
+
+
 def portable_device_models():
     shell = material('device_shell', '494e48', .73)
     rubber = material('device_rubber', '303632', .88)
@@ -2834,14 +3768,14 @@ def portable_device_models():
     slots = [shell, rubber, metal, strap, olive, optics, reflector, amber]
     output = []
 
-    def make_device(name, bone, build, lit_color=None):
+    def make_device(name, bone, build, lit_color=None, mirror_x=False):
         materials = slots.copy()
         if lit_color:
             materials.append(material('device_' + name + '_emitter', lit_color, .42))
         device = Garment('gear_device_' + name, materials)
         weights = {bone: 1}
 
-        def loft(center, axis, profile, segments=16, capped=True):
+        def loft(center, axis, profile, segments=16, capped=True, radial_fit=None):
             axis = Vector(axis).normalized()
             up = Vector((0, 0, 1)) if abs(axis.z) < .90 else Vector((0, 1, 0))
             across = up.cross(axis).normalized()
@@ -2850,8 +3784,13 @@ def portable_device_models():
             for offset, width, height, _ in profile:
                 for i in range(segments):
                     angle = math.tau * i / segments
+                    if radial_fit:
+                        radius = radial_fit(offset, angle)
+                        w, h = radius + width, radius + height
+                    else:
+                        w, h = width, height
                     device.vertices.append(Vector(center) + offset * axis
-                                           + width * math.cos(angle) * across + height * math.sin(angle) * up)
+                                           + w * math.cos(angle) * across + h * math.sin(angle) * up)
                     device.weights.append(weights)
             for row, (_, _, _, finish) in enumerate(profile[1:]):
                 for i in range(segments):
@@ -2873,6 +3812,10 @@ def portable_device_models():
                   (depth / 2, width * .47, height * .47, finish)], 8)
 
         build(tube, casing, loft)
+        if mirror_x:
+            for vertex in device.vertices:
+                vertex.x = -vertex.x
+            device.faces = [tuple(reversed(face)) for face in device.faces]
         obj = device.object()
         obj.parent = rig
         obj.matrix_world = Matrix.Identity(4)
@@ -2885,6 +3828,17 @@ def portable_device_models():
                            (.0765, .024, 1), (.077, .022, 6), (.078, .021, 8)])
         for offset in (-.056, -.043, -.030, -.017, -.004, .009, .022):
             tube(center, axis, [(offset, .017, 1), (offset + .003, .017, 1)], 12)
+
+    def handheld_flashlight(tube, center, axis):
+        # Мелкие рёбра входят в общий профиль, сохраняя ровную поверхность хвата.
+        shaft = .0164
+        profile = [(-.104, .014, 1), (-.099, .017, 0), (-.092, .017, 0), (-.086, shaft, 1)]
+        for offset in (-.071, -.055, -.039, -.023, -.007, .009, .025, .041, .057):
+            profile.extend([(offset, shaft, 1), (offset + .001, shaft + .00055, 1),
+                            (offset + .002, shaft + .00055, 1), (offset + .003, shaft, 1)])
+        profile.extend([(.072, shaft, 1), (.078, .023, 0), (.086, .030, 0), (.096, .030, 0),
+                        (.101, .029, 2), (.1015, .024, 1), (.102, .022, 6), (.103, .021, 8)])
+        tube(center, axis, profile)
 
     def glowstick(tube, center, axis, his):
         length = .105 if his else .077
@@ -2905,6 +3859,8 @@ def portable_device_models():
                 tube(point, axis, [(-.002, .002, 4), (.002, .002, 4)], 6)
 
     hand = rig.matrix_world @ rig.data.bones['Middle2.R'].head_local + Vector((.004, 0, -.035))
+    # Ось рукояти проходит по внутренней стороне согнутых пальцев.
+    torch_grip = hand + Vector((.0166, .02, -.0171))
     belt = (-.187, -.165, 1.001)
 
     def belt_clip(casing, height):
@@ -2914,39 +3870,188 @@ def portable_device_models():
         def portable_torch(tube, casing, _loft):
             if mount == 'belt':
                 belt_clip(casing, .051)
-            flashlight(tube, center, (0, -1, 0) if mount == 'hand' else (0, 0, -1))
+                flashlight(tube, center, (0, 0, -1))
+            else:
+                handheld_flashlight(tube, torch_grip, (-.0142, .9609, .2764))
 
         make_device('flashlight_' + mount, bone, portable_torch, 'a8a89a')
+        if mount == 'hand':
+            make_device('flashlight_hand_left', 'Wrist.L', portable_torch, 'a8a89a', mirror_x=True)
         for name in ('his', 'glowstick'):
+            if name == 'his':
+                glow_grip = hand + Vector((.0098, .018, -.0204))
+                glow_axis = (.0337, -.958, -.2849)
+            else:
+                glow_grip = hand + Vector((.007, .0178, -.0204))
+                glow_axis = (.0546, -.956, -.2884)
             def portable_glow(tube, casing, _loft):
                 if mount == 'belt':
                     belt_clip(casing, .091 if name == 'his' else .066)
-                glowstick(tube, center, (0, -1, 0) if mount == 'hand' else (0, 0, 1), name == 'his')
+                glowstick(tube, glow_grip if mount == 'hand' else center,
+                          glow_axis if mount == 'hand' else (0, 0, 1), name == 'his')
 
             make_device(name + '_' + mount, bone, portable_glow, 'a8b57d')
+            if mount == 'hand':
+                make_device(name + '_hand_left', 'Wrist.L', portable_glow, 'a8b57d', mirror_x=True)
 
-    def headlamp(tube, casing, loft):
-        # Эластичный ремень и шарнирная площадка за корпусом.
-        loft((0, -.042, 1.765), (0, 0, 1),
-             [(-.012, .114, .129, 3), (-.012, .118, .133, 3), (.012, .118, .133, 3),
-              (.012, .114, .129, 3), (-.012, .114, .129, 3)], 32, capped=False)
-        casing((0, -.164, 1.768), .091, .050, .032, 3)
-        casing((0, -.180, 1.769), .089, .052, .039, 4)
-        casing((.018, -.181, 1.796), .021, .009, .017, 7)
-        tube((0, -.195, 1.768), (0, -1, 0), [(-.006, .021, 1), (.012, .028, 0),
-                                             (.020, .027, 2), (.021, .022, 6), (.022, .019, 8)])
+    def pda():
+        center = hand + Vector((.022, -.003, -.026))
+        device = Garment('gear_device_pda_hand',
+                         [shell, rubber, metal, olive, material('device_pda_hand_emitter', '273634', .36)])
+        weights = {'Wrist.R': 1}
 
-    make_device('headlamp', 'Head', headlamp, 'a8a89a')
+        def panel(x, y, width, length, corner, back, front, finish):
+            outline = [(-width/2 + corner, -length/2), (width/2 - corner, -length/2),
+                       (width/2, -length/2 + corner), (width/2, length/2 - corner),
+                       (width/2 - corner, length/2), (-width/2 + corner, length/2),
+                       (-width/2, length/2 - corner), (-width/2, -length/2 + corner)]
+            def point(pair, depth, scale=1):
+                u, v = pair
+                return center + Vector((-y - u * scale, x + v * scale, -depth))
+
+            # Скругление кромки корпуса и клавиш двумя фасками.
+            bevel = min(.002, (front - back) * .32)
+            for a, b in zip(outline, outline[1:] + outline[:1]):
+                for low, high, scale_low, scale_high in (
+                    (back, back + bevel, .94, 1),
+                    (back + bevel, front - bevel, 1, 1),
+                    (front - bevel, front, 1, .94),
+                ):
+                    device.quad([point(a, low, scale_low), point(b, low, scale_low),
+                                 point(b, high, scale_high), point(a, high, scale_high)], [weights] * 4, finish)
+            device.quad([point(pair, back, .94) for pair in reversed(outline)], [weights] * 8, finish)
+            device.quad([point(pair, front, .94) for pair in outline], [weights] * 8, finish)
+
+        panel(0, 0, .087, .158, .012, -.015, .010, 1)
+        panel(0, 0, .077, .147, .010, .005, .016, 0)
+        panel(-.013, 0, .068, .099, .009, .015, .018, 1)
+        panel(-.013, 0, .058, .085, .005, .017, .019, 4)
+        panel(.048, 0, .018, .018, .004, .015, .020, 3)
+        for side in (-1, 1):
+            panel(.048, side * .023, .012, .010, .002, .015, .019, 1)
+            for x in (-.083, .029):
+                panel(x, side * .039, .014, .008, .002, -.010, .009, 1)
+        for y in (-.012, 0, .012):
+            panel(-.068, y, .007, .003, .001, .015, .0165, 2)
+        obj = device.object()
+        obj.parent = rig
+        obj.matrix_world = Matrix.Identity(4)
+        output.append(obj)
+
+    pda()
+
+    def headlamp_body(tube, casing, x, y, z, fastener):
+        casing((x, y - .008, z), .083, .048, .023, fastener)
+        casing((x, y - .028, z), .081, .048, .041, 4)
+        casing((x + .016, y - .031, z + .025), .017, .006, .014, 7)
+        tube((x, y - .049, z), (0, -1, 0), [(-.006, .019, 1), (.006, .026, 0),
+                                            (.013, .025, 2), (.014, .020, 6), (.015, .018, 8)])
+
+    def head_surfaces(names, fit_keys=()):
+        result = []
+        for name in names:
+            obj = bpy.data.objects.get(name)
+            if not obj:
+                continue
+            mesh = obj.data
+            polygons = [poly.vertices[:] for poly in mesh.polygons]
+            result.append(BVHTree.FromPolygons([vertex.co for vertex in mesh.vertices], polygons))
+            for key in fit_keys:
+                shape = mesh.shape_keys and mesh.shape_keys.key_blocks.get(key)
+                if shape:
+                    result.append(BVHTree.FromPolygons([vertex.co for vertex in shape.data], polygons))
+        return result
+
+    masks = ('gear_gasmask_gp5', 'gear_gasmask_gp7', 'gear_gasmask_gp9v',
+             'gear_gasmask_sp10', 'gear_mp50', 'gear_mask_balaclava', 'gear_mask_ghost')
+    headwear_heights = {'beret': 1.778, 'beanie': 1.773, 'cap': 1.795, 'panama': 1.774, 'ushanka': 1.807}
+    for style, z in [(None, 1.770), ('mask', 1.786), *headwear_heights.items()]:
+        hat_names = ('gear_headwear_' + style,) if style in headwear_heights else ()
+        compatible_masks = masks if style else ()
+        surfaces = head_surfaces(('face_calm', 'face_wounded', 'hair_short', *compatible_masks, *hat_names),
+                                 ('over_gas_mask', 'over_gp5', 'under_headwear', 'soft_headwear_fit'))
+
+        def strap_lamp(tube, casing, loft):
+            def radius(offset, angle):
+                axis = Vector((math.cos(angle), math.sin(angle), 0))
+                center = Vector((0, -.042, z + offset))
+                origin = center + .45 * axis
+                radii = [(hit - center).dot(axis) for surface in surfaces
+                         if (hit := surface.ray_cast(origin, -axis, .45)[0]) is not None]
+                return max([.075, *radii])
+
+            fitted = {}
+
+            def strap_radius(offset, angle):
+                if angle not in fitted:
+                    fitted[angle] = max(radius(height, angle) for height in (-.010, -.005, 0, .005, .010))
+                return fitted[angle]
+
+            # Ремень идёт снаружи самой широкой точки по всей своей высоте.
+            loft((0, -.042, z), (0, 0, 1),
+                 [(-.010, .003, .003, 3), (-.010, .009, .009, 3), (.010, .009, .009, 3),
+                  (.010, .003, .003, 3), (-.010, .003, .003, 3)], 64, capped=False, radial_fit=strap_radius)
+            front = max(radius(height, math.tau * fraction)
+                        for height in (-.021, -.010, 0, .010, .021)
+                        for fraction in (.72, .75, .78))
+            belt_front = -.042 - strap_radius(0, math.tau * .75) - .005
+            lamp_mount = -.042 - front - .006
+            # Площадка пересекается с ремнём и задней стенкой фонаря при любой посадке ремня.
+            casing((0, (belt_front + lamp_mount) * .5, z),
+                   .066, .029, abs(belt_front - lamp_mount) + .018, 3)
+            headlamp_body(tube, casing, 0, lamp_mount, z, 3)
+
+        make_device('headlamp' + ('_' + style if style else ''), 'Head', strap_lamp, 'a8a89a')
+
+    helmets = ('68g', 'vityaz', 'udarnik', 'udarnik_m', 'pervoprohodets', 'blockpost', 'voevoda', 'kuznets',
+               'kysa_2', 'gusar', 'shz_13m', 'karbovanets', 'volk_a')
+    for style in helmets:
+        surfaces = head_surfaces(('gear_helmet_' + style,), ('raised_visor',))
+        z = 1.815
+        front = min((point.y for surface in surfaces for x in range(-10, 11) for height in range(-7, 8)
+                     if (point := surface.ray_cast(Vector((x * .004, -.50, z + height * .004)),
+                                                   Vector((0, 1, 0)), .47)[0])
+                     is not None), default=-.190)
+
+        def shroud_lamp(tube, casing, _loft):
+            casing((0, front + .008, z), .074, .056, .041, 2)
+            headlamp_body(tube, casing, 0, front - .008, z, 1)
+
+        make_device('headlamp_shroud_' + style, 'Head', shroud_lamp, 'a8a89a')
+
+    def visor_lamp(tube, casing, _loft):
+        casing((.145, -.093, 1.754), .052, .037, .059, 2)
+        headlamp_body(tube, casing, .177, -.133, 1.757, 1)
+
+    make_device('headlamp_visor', 'Head', visor_lamp, 'a8a89a')
     make_device('flashlight_visor', 'Head',
                 lambda tube, _casing, _loft: flashlight(tube, (.116, -.133, 1.753), (0, -1, 0)), 'a8a89a')
 
-    def night_vision(tube, casing, style, raised):
-        casing((0, -.168, 1.796), .070, .037, .025, 2)
-        tube((0, -.186, 1.786), (1, 0, 0), [(-.037, .013, 1), (.037, .013, 0)])
+    def shield_torch(tube, casing, _loft):
+        # Опора садится на боковой шарнир, корпус проходит снаружи стекла.
+        casing((.139, -.097, 1.752), .059, .040, .048, 2)
+        casing((.164, -.097, 1.753), .039, .049, .048, 1)
+        flashlight(tube, (.164, -.139, 1.753), (0, -1, 0))
+
+    make_device('flashlight_fixed_visor', 'Head', shield_torch, 'a8a89a')
+
+    def night_vision(tube, casing, style, raised, on_visor=False):
+        hinge_depth = -.220 if on_visor else -.186
+        if on_visor:
+            # Полка опирается на купол над стеклом и выносит шарнир за кромку забрала.
+            casing((0, -.192, 1.783), .077, .031, .075, 2)
+        else:
+            casing((0, -.168, 1.796), .070, .037, .025, 2)
+        tube((0, hinge_depth, 1.786), (1, 0, 0), [(-.037, .013, 1), (.037, .013, 0)])
         height = 1.825 if raised else 1.710
-        depth = -.206 if raised else -.215
+        depth = (-.252 if raised else -.267) if on_visor else (-.206 if raised else -.215)
         finish = 4 if style == 'pnv1p' else 0
-        casing((0, -.193, (height + 1.786) / 2), .035, abs(height - 1.786) + .017, .028, finish)
+        if on_visor:
+            arm = Vector((0, depth - hinge_depth, height + .013 - 1.786))
+            arm_length = arm.length
+            tube((0, hinge_depth, 1.786), arm, [(-.008, .0125, finish), (arm_length + .018, .0125, finish)], 8)
+        else:
+            casing((0, -.193, (height + 1.786) / 2), .035, abs(height - 1.786) + .017, .028, finish)
         if style != 'sidr':
             casing((0, depth, height + .013), .158 if style == 'supernova' else .105, .032, .033, finish)
         if style == 'supernova':
@@ -2967,8 +4072,10 @@ def portable_device_models():
 
     for style in ('pnv1p', 'sidr', 'supernova'):
         for raised in (False, True):
-            make_device(style + ('_raised' if raised else ''), 'Head',
-                        lambda tube, casing, _loft: night_vision(tube, casing, style, raised))
+            for on_visor in (False, True):
+                name = style + ('_raised' if raised else '') + ('_fixed_visor' if on_visor else '')
+                make_device(name, 'Head',
+                            lambda tube, casing, _loft: night_vision(tube, casing, style, raised, on_visor))
     return output
 
 
@@ -2998,6 +4105,125 @@ def pose_frames(samples, pose):
         frame, center = sample_pose(joints, samples[0], pose, center)
         frames.append(frame)
     return frames
+
+
+def bake_coat_drape(standing, sitting):
+    # Положение ткани рассчитывается в Blender на клипе приседания и сохраняется в морфах.
+    # Верхняя кромка подола следует за поясом, брюки и пол участвуют в коллизиях.
+    transition = standing_to_crouch_frames(standing, sitting)
+    rest = {bone.name: bone.bone.matrix_local.inverted() for bone in bones}
+    world = rig.matrix_world.copy()
+    local = world.inverted()
+    old_fps = scene.render.fps
+    scene.render.fps = clip_fps * 2
+    start_frame = 1
+    frames = [standing] * 12
+    for index, pose in enumerate(transition):
+        frames.append(pose)
+        if index + 1 < len(transition):
+            next_pose = transition[index + 1]
+            frames.append({name: matrix.lerp(next_pose[name], .5) for name, matrix in pose.items()})
+    end_of_transition = len(frames)
+    frames.extend([sitting] * 38)
+    samples = {12 + round((end_of_transition - 12 - 1) * step / 5) + 1: step
+               for step in range(1, 5)}
+    samples[len(frames)] = 5
+
+    rig.animation_data_create()
+    stash_clip('Присед для запекания подола', frames, start_frame)
+    action = rig.animation_data.nla_tracks[0].strips[0].action
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+
+    colliders = bpy.data.collections.new('Коллизии подола')
+    scene.collection.children.link(colliders)
+    trousers, = parts['bottom_gorka']
+    colliders.objects.link(trousers)
+    collision = trousers.modifiers.new('Коллизия брюк', 'COLLISION')
+    trousers.collision.thickness_outer = .012
+    trousers.collision.cloth_friction = 7
+
+    floor_mesh = bpy.data.meshes.new('Пол для симуляции подола')
+    floor_mesh.from_pydata([(-3, -3, 0), (3, -3, 0), (3, 3, 0), (-3, 3, 0)], [], [(0, 1, 2, 3)])
+    floor = bpy.data.objects.new(floor_mesh.name, floor_mesh)
+    colliders.objects.link(floor)
+    floor.modifiers.new('Коллизия пола', 'COLLISION')
+
+    try:
+        for kind, stiffness in (('top_leather_coat', .95), ('top_trench_coat', .55)):
+            coat, = parts[kind]
+            positions = [v.co.copy() for v in coat.data.vertices]
+            # Берём только цельную оболочку. Внутренняя кромка и накладные детали
+            # имеют свои вершины и остаются на скелете.
+            faces = [tuple(p.vertices) for p in coat.data.polygons
+                     if min(positions[i].z for i in p.vertices) < .945
+                     and max(positions[i].z for i in p.vertices) < .980]
+            indices = sorted({i for face in faces for i in face})
+            mapping = {source: target for target, source in enumerate(indices)}
+            mesh = bpy.data.meshes.new('Подол для симуляции')
+            mesh.from_pydata([positions[i] for i in indices], [],
+                             [tuple(mapping[i] for i in face) for face in faces])
+            mesh.update()
+            cloth = bpy.data.objects.new(mesh.name, mesh)
+            scene.collection.objects.link(cloth)
+            cloth.matrix_world = coat.matrix_world.copy()
+
+            groups = [cloth.vertex_groups.new(name=group.name) for group in coat.vertex_groups]
+            for source, target in mapping.items():
+                for group in coat.data.vertices[source].groups:
+                    groups[group.group].add([target], group.weight, 'REPLACE')
+            pin = cloth.vertex_groups.new(name='Пояс')
+            pin.add([mapping[i] for i in indices if positions[i].z >= .95], 1, 'REPLACE')
+            for i in indices:
+                _, y, z = positions[i]
+                if z < .95:
+                    # Слабое натяжение удерживает край полы поверх передней стороны бедра.
+                    front = ease(-y, .065, .17)
+                    pin.add([mapping[i]], .36 * front + .16 * ease(z, .85, .95), 'REPLACE')
+            cloth.modifiers.new('Привязка пояса', 'ARMATURE').object = rig
+            simulation = cloth.modifiers.new('Ткань', 'CLOTH')
+            simulation.settings.vertex_group_mass = pin.name
+            simulation.settings.quality = 13
+            simulation.settings.mass = .29 if stiffness > .8 else .21
+            simulation.settings.tension_stiffness = 45
+            simulation.settings.compression_stiffness = 38
+            simulation.settings.shear_stiffness = 29
+            simulation.settings.bending_stiffness = stiffness
+            simulation.settings.bending_damping = 1.2
+            simulation.settings.air_damping = 5
+            simulation.collision_settings.collection = colliders
+            simulation.collision_settings.distance_min = .008
+            simulation.collision_settings.collision_quality = 6
+            simulation.collision_settings.use_self_collision = True
+            simulation.collision_settings.self_distance_min = .005
+            simulation.point_cache.frame_end = len(frames)
+
+            coat.shape_key_add(name='Basis')
+            group_names = [group.name for group in coat.vertex_groups]
+            for frame in range(start_frame, len(frames) + 1):
+                scene.frame_set(frame)
+                if frame not in samples:
+                    continue
+                depsgraph.update()
+                points = cloth.evaluated_get(depsgraph).data.vertices
+                shape = coat.shape_key_add(name='crouch_drape_' + str(samples[frame]))
+                transforms = {bone.name: world @ bone.matrix @ rest[bone.name] @ local for bone in bones}
+                for source, target in mapping.items():
+                    matrix = Matrix(((0, 0, 0, 0),) * 4)
+                    for group in coat.data.vertices[source].groups:
+                        matrix += transforms[group_names[group.group]] * group.weight
+                    shape.data[source].co = matrix.inverted_safe() @ points[target].co
+
+            bpy.data.objects.remove(cloth, do_unlink=True)
+            bpy.data.meshes.remove(mesh)
+    finally:
+        trousers.modifiers.remove(collision)
+        bpy.data.objects.remove(floor, do_unlink=True)
+        bpy.data.meshes.remove(floor_mesh)
+        bpy.data.collections.remove(colliders)
+        rig.animation_data_clear()
+        bpy.data.actions.remove(action)
+        scene.render.fps = old_fps
+        reset()
 
 
 def directional_ankles(phase, direction, gait):
@@ -3035,15 +4261,19 @@ def locomotion_frames(samples, gait, direction='forward'):
         down = (.37 if crouching else .13 if lateral else .075) if direction != 'forward' else 0
         body.translation += world_to_rig @ Vector((joints['Hips'].x * .55, 0, -down))
         change_bone('Body', body)
-        for bone, start, end, child in [('Abdomen', 'Hips', 'Spine1', 'Torso'),
-                                       ('Torso', 'Spine1', 'Neck', 'Chest'),
-                                       ('Neck', 'Neck', 'Head', 'Head')]:
-            axis = joints[end] - joints[start]
-            if direction != 'forward' and not crouching:
-                axis.y *= .50
-                if lateral:
-                    axis.x += (.16 if direction == 'left' else -.16) * axis.z
-            aim(bone, axis, child)
+        if crouching:
+            align_pelvis(Vector((0, 0, 1)), .16)
+            crouch_spine(joints)
+        else:
+            for bone, start, end, child in [('Abdomen', 'Hips', 'Spine1', 'Torso'),
+                                           ('Torso', 'Spine1', 'Neck', 'Chest'),
+                                           ('Neck', 'Neck', 'Head', 'Head')]:
+                axis = joints[end] - joints[start]
+                if direction != 'forward':
+                    axis.y *= .50
+                    if lateral:
+                        axis.x += (.16 if direction == 'left' else -.16) * axis.z
+                aim(bone, axis, child)
         aim('Head', (0, -.05 if crouching else -.10, 1))
         for side, sign in sides:
             prefix = 'Left' if side == 'L' else 'Right'
@@ -3102,11 +4332,6 @@ def locomotion_frames(samples, gait, direction='forward'):
         support = None if direction == 'forward' else directional_ankles(index / (len(samples) - 1), direction, gait)
         frames.append(sample_pose(joints, support, stride, center)[0])
     return [*frames, frames[0]]
-
-
-def ease(value, start, end):
-    t = max(0, min(1, (value - start) / (end - start)))
-    return t * t * (3 - 2 * t)
 
 
 def pose_anchors(frame):
@@ -3198,8 +4423,9 @@ def fall_to_back(start, landed, samples, crouching):
             target = world @ hand.translation + Vector((sign * .09 * spread, .07 * spread, 0))
             elbow = elbow_start.lerp(elbow_end, reach) + Vector((sign * .15 * spread, 0, -.08 * spread))
             aim_chain(arm, forearm, wrist, target, elbow - world @ bones[arm].head)
-            hand.translation = bones[wrist].head
-            change_bone(wrist, hand)
+            # Кисть сохраняет расслабленный сгиб относительно предплечья при движении локтя.
+            bones[wrist].matrix_basis = start[wrist].lerp(landed[wrist], reach)
+            bpy.context.view_layer.update()
 
             step_start = (5 if side == 'R' else 11) if crouching else (8 if side == 'R' else 9.5)
             step = ease(index, step_start, 22 if side == 'R' else 23)
@@ -3489,15 +4715,6 @@ if '--fall-animation' in sys.argv:
                             lambda joints, support: upright(joints, support, True))
     fall = fall_to_back(stand, settled, fall_samples, False)
     crouch_fall = fall_to_back(crouch, settled, fall_samples, True)
-    def prone_pose(joints, support):
-        ground_move(joints, support, resting=True)
-        pivot('Torso', (1, 0, 0), .21)
-        pivot('Chest', (1, 0, 0), .08)
-        floor = (rig.matrix_world @ bones['Body'].head).z - .21
-        plant_prone_hands(floor, rest_on_elbows=True)
-        aim('Neck', (0, -.36, .93), 'Head')
-        aim('Head', (0, -.08, 1))
-
     def relaxed_prone_pose(joints, support):
         ground_move(joints, support, resting=True)
         pivot('Torso', (1, 0, 0), .24)
@@ -3510,9 +4727,8 @@ if '--fall-animation' in sys.argv:
         floor = mesh_floor(parts['base'] + parts['top_sweater'] + parts['bottom_jeans'])
         tilt_head(*head_drop_target(floor, 1))
 
-    ready, front_center = sample_pose(front, front, prone_pose)
+    ready, front_center = sample_pose(front, front, ready_prone)
     relaxed, _ = sample_pose(front, front, relaxed_prone_pose, front_center)
-    ready, = fit_contact_frames([ready], limbs=True, fit_head=False)
     relaxed, = fit_contact_frames([relaxed], limbs=True)
     prone_idle = prone_breath_frames(ready)
     crouch_to_prone = crouch_to_prone_frames(crouch, ready)
@@ -3580,13 +4796,18 @@ prone_samples = accad_samples('Male2_A9_Lie.bvh', range(8, 81, 2))
 prone_samples += list(reversed(prone_samples[:-1]))
 standing = pose_frames(stand_samples, lambda joints, support: upright(joints, support, False))
 sitting = pose_frames(crouch_samples, lambda joints, support: upright(joints, support, True))
-prone = pose_frames(prone_samples, lambda joints, support: ground_move(joints, support, resting=True))
+prone = pose_frames(prone_samples, ready_prone)
+bake_coat_drape(standing[0], sitting[0])
 
 reset()
-output = [export_part(kind, sources) for kind, sources in parts.items()] + [
+hands = export_part('base', parts['base'][:1])
+hands.name = 'base_hands'
+output = [hands, export_part('base', parts['base'][1:])] + [
+    export_part(kind, sources) for kind, sources in parts.items() if kind != 'base'
+] + [
     mp50_model(), mp50_ear_seals(), *gas_mask_models(), helmet_68g_model(), *tactical_helmets(), *respirator_helmets(),
-    *visor_helmets(), *soft_headwear_models(), *portable_device_models(),
-    ushanka_model(), ushanka_star_model(), *balaclava_models(),
+    *visor_helmets(), *soft_headwear_models(), ushanka_model(), ushanka_star_model(), *balaclava_models(),
+    *portable_device_models(), *cosmetic_models(),
 ]
 for sources in parts.values():
     for obj in sources:

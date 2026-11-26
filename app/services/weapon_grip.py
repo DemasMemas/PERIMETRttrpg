@@ -25,11 +25,15 @@ def primary_hand(data):
     return value if value in {'left','right'} else 'right'
 
 
-def functional_hand(data,side):
+def functional_hand(data,side,*,ignore_pressure=False):
     from app.services.combat import CombatService
     from app.services.prostheses import limb
     zones = ((data or {}).get('health') or {}).get('zones') or {}
-    from app.services.effects import normalize_effect_list
+    from app.services.effects import manual_bleeding_pressure, normalize_effect_list
+    if not ignore_pressure:
+        held = manual_bleeding_pressure((data or {}).get('health') or {})
+        if held and held['hand'] == side:
+            return False
     missing={effect.get('area') for effect in normalize_effect_list(((data or {}).get('health') or {}).get('effects') or [])
         if effect.get('active',True) and effect.get('type') in {'amputation','mangled_limb'}}
     aliases=(side+'Arm',side+'_arm')
@@ -49,20 +53,22 @@ def validate_load(data,weapon,sides):
             raise ValidationError('Вес оружия превышает допустимую нагрузку протеза')
 
 
-def draw_plan(data,weapon,choice=None,*,extra_occupied=False):
+def draw_plan(data,weapon,choice=None,*,extra_occupied=False,replace_held=False):
     from app.services.combat import CombatService
-    from app.services.portable_lights import held_hand
-    from app.services.held_items import items as held_items
+    from app.services.held_items import hand_layout
     if weapon.get('naturalWeapon') or CombatService._template_attributes(weapon).get('natural_weapon'):return None
     choices={'left_hand':(1,'left'),'right_hand':(1,'right'),'both_hands':(2,primary_hand(data))}
     if choice is not None and choice not in choices:raise ValidationError('Выберите руку для оружия')
     meta=((data.get('health') or {}).get('combatMeta') or {})
-    occupied=int(bool(meta.get('heldWaterItem')))+int(bool(held_hand(data)))+int(bool(extra_occupied or meta.get('bodyTransport')))+len(held_items(data))
+    reserved = int(bool(extra_occupied or meta.get('bodyTransport')))
+    occupied = set() if replace_held else {side for entry in hand_layout(data) if entry['kind'] != 'weapon' for side in entry['sides']}
     candidates=[choices[choice]] if choice else [(hands(data),primary_hand(data)),(1,primary_hand(data)),(1,'left' if primary_hand(data)=='right' else 'right')]
     error=None
     for count,side in candidates:
         try:
-            if count+occupied>functional_arms(data):raise ValidationError('Для оружия не хватает свободных действующих рук')
+            sides = ['left', 'right'] if count == 2 else [side]
+            if count+reserved>functional_arms(data) or occupied.intersection(sides):
+                raise ValidationError('Для оружия не хватает свободных действующих рук')
             validate_load(data,weapon,['left','right'] if count==2 else [side])
             return {'hands':count,'hand':side}
         except ValidationError as rejected:error=rejected
@@ -72,7 +78,7 @@ def draw_plan(data,weapon,choice=None,*,extra_occupied=False):
 def preserve(current, incoming):
     old = (((current or {}).get('health') or {}).get('combatMeta') or {})
     new = incoming.setdefault('health', {}).setdefault('combatMeta', {})
-    for key in ('weaponGripHands','weaponPrimaryHand','secondaryWeaponId'):
+    for key in ('weaponGripHands','weaponPrimaryHand','secondaryWeaponId','manualBleedingPressure'):
         if key in old:new[key]=old[key]
         else:new.pop(key,None)
 
@@ -316,36 +322,37 @@ def change(character_id, user_id, payload):
     if drawing:
         if actor:raise ValidationError('В бою доставайте оружие боевым действием')
         choice=('both_hands' if requested==2 else side+'_hand') if 'hand' in payload else None
-        plan=draw_plan(data,weapon,choice)
-        data['activeWeaponIndex']=index
-        data.setdefault('health',{}).setdefault('combatMeta',{}).pop('secondaryWeaponId',None)
-        for placed in LocationCharacter.query.filter_by(character_id=character.id).all():placed.drawn_weapon_index=index
+        plan=draw_plan(data,weapon,choice,replace_held=True)
+        placements = LocationCharacter.query.filter_by(character_id=character.id).all()
         if plan is None:
+            data['activeWeaponIndex'] = index
+            data.setdefault('health', {}).setdefault('combatMeta', {}).pop('secondaryWeaponId', None)
+            for placed in placements:
+                placed.drawn_weapon_index = index
             character.data=data;flag_modified(character,'data')
             return character,None,{'hands':hands(data),'hand':primary_hand(data),'weapon_index':index,'action_points':0,'natural':True}
         requested,side=plan['hands'],plan['hand']
+        from app.services.held_items import draw_weapon
+        draw_weapon(data, index, (side,) if requested == 1 else (side, 'left' if side == 'right' else 'right'), placements)
+        character.data = data
+        flag_modified(character, 'data')
+        return character, None, {'hands': requested, 'hand': side, 'weapon_index': index, 'action_points': 0}
     elif active_index is None or int(active_index) != index:
         raise ValidationError('Сначала возьмите это оружие в руки')
     before = hands(data)
     if not drawing and before == requested and (requested==2 or primary_hand(data)==side):
         return character, actor, {'hands':before, 'hand':primary_hand(data), 'weapon_index':index, 'action_points':0}
-    meta = data.setdefault('health', {}).setdefault('combatMeta', {})
-    from app.services.portable_lights import held_hand
-    from app.services.held_items import items as held_items
-    paired=bool(meta.get('secondaryWeaponId'))
-    occupied = bool(meta.get('heldWaterItem')) or bool(meta.get('bodyTransport')) or held_hand(data) or bool(held_items(data)) or bool(actor and actor.grapple_target_id)
-    if paired:raise ValidationError('Сначала освободите вторую руку')
-    if requested==1 and before==1 and primary_hand(data)!=side and occupied:
-        raise ValidationError('Выбранная рука занята')
-    if functional_arms(data) < requested or requested == 2 and occupied:
-        raise ValidationError('Для двуручного хвата нужна свободная действующая вторая рука' if requested == 2 else 'Нет действующей руки для оружия')
-    validate_load(data,weapon,['left','right'] if requested==2 else [side])
-    if actor and actor.action_points_current < 1:
-        raise ValidationError('Для смены хвата нужен 1 ОД')
-    meta['weaponGripHands'] = requested
-    meta['weaponPrimaryHand'] = side
+    from app.services.held_items import draw_weapon, switch_cost, validate_take
+    validate_take(data, actor, required_hands=requested, hand=side if requested == 1 else None)
+    sides = (side,) if requested == 1 else (side, 'left' if side == 'right' else 'right')
+    validate_load(data, weapon, sides)
+    cost = 1 + switch_cost(data, sides=sides, actor=actor) if actor else 0
+    if actor and actor.action_points_current < cost:
+        raise ValidationError(f'Для смены хвата нужно {cost} ОД')
+    placements = [actor] if actor else LocationCharacter.query.filter_by(character_id=character.id).all()
+    draw_weapon(data, index, sides, placements, actor=actor)
     character.data = data
     flag_modified(character, 'data')
     if actor:
-        actor.action_points_current -= 1
-    return character, actor, {'hands':requested, 'hand':side, 'weapon_index':index, 'action_points':1 if actor else 0}
+        actor.action_points_current -= cost
+    return character, actor, {'hands':requested, 'hand':side, 'weapon_index':index, 'action_points':cost}

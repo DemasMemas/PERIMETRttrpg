@@ -22,6 +22,46 @@ def test_generator_catalog_and_full_canister_runtime():
     assert 15 * SECONDS_PER_LITER == 3 * 24 * 3600
 
 
+@pytest.mark.parametrize('quantity', [3, 3.0])
+def test_rechargeable_stack_spends_one_and_keeps_separate_charge(quantity):
+    from app.services.power_cells import swap, eject, percentage
+    cell={'id':'stack','name':power_cells.NAME,'quantity':quantity,'attributes':{'charge_percent':70}}
+    device={'id':'device'}
+    data={'inventory':{'pockets':[cell,device]}}
+    assert power_cells.usable(cell)
+    assert swap(data,device,['inventory','pockets',0],0)==70
+    installed=device['rechargeableBattery']
+    assert installed['quantity']==1 and installed['id']!='stack'
+    assert cell['quantity']==2 and percentage(cell)==70
+    assert eject(data,device,23)
+    assert percentage(data['inventory']['pockets'][-1])==23
+    assert cell['quantity']==2 and percentage(cell)==70
+    assert len({entry['id'] for entry in data['inventory']['pockets']})==3
+
+
+def test_generator_loads_one_cell_from_stack(client,grenade_game,auth_headers):
+    pair=grenade_game;actor=pair['target_location'];character=actor.character
+    actor.pos_x=actor.pos_y=4
+    LocationCombatState.query.filter_by(location_id=actor.location_id).one().status='idle'
+    generator=LocationObject(location_id=actor.location_id,name='Электрогенератор',type='household_generator',
+        tile_x=5,tile_y=4,properties={})
+    db.session.add(generator)
+    data=deepcopy(character.data)
+    data['inventory']['pockets']=[{'id':'stack','name':power_cells.NAME,'quantity':3,'attributes':{'charge_percent':20}}]
+    character.data=data;db.session.commit()
+    url=f'/lobbies/{pair["lobby"].id}/locations/{actor.location_id}/generators/{generator.id}'
+    headers=auth_headers(pair['target_user'])
+    before=client.get(url,query_string={'character_id':character.id},headers=headers).json
+    response=client.post(url,headers=headers,json={'operation':'load','character_id':character.id,
+        'revision':before['revision'],'character_revision':before['character_revision'],
+        'path':['inventory','pockets',0],'item_id':'stack'})
+    assert response.status_code==200,response.json
+    assert len(response.json['batteries'])==1
+    assert response.json['batteries'][0]['id']!='stack'
+    assert character.data['inventory']['pockets'][0]['quantity']==2
+    assert character.data['inventory']['pockets'][0]['attributes']['charge_percent']==20
+
+
 @pytest.mark.parametrize('bottle_name', [GLASS_BOTTLE, PLASTIC_BOTTLE])
 def test_generator_charges_cells_and_powers_connected_station(client, grenade_game, auth_headers, bottle_name):
     pair = grenade_game

@@ -1,9 +1,10 @@
 """Validated ammunition transfer. Combat payment and mutation share a transaction."""
 from copy import deepcopy
+import re
 
 from app.extensions import db
 from app.services.exceptions import ConflictError, ValidationError, NotFoundError
-from app.services.magazine import inventory_slot, _attributes, _caliber, _ammo_count, _template
+from app.services.magazine import inventory_slot, is_magazine_feeder as _feeder, _attributes, _caliber, _ammo_count, _template
 from app.services.transaction import atomic_operation
 
 
@@ -21,14 +22,9 @@ def _integer(value, minimum=0):
 def _device(item):
     attributes = _attributes(item)
     name = str(item.get('name') or '').lower()
-    return item.get('category') == 'magazine' and (
+    return item.get('category') == 'magazine' and not _feeder(item, attributes) and (
         attributes.get('isLoader') or attributes.get('loadingDevice')
         or 'лента' in name or 'спидлоадер' in name)
-
-
-def _feeder(item):
-    return item.get('category') == 'magazine' and (
-        _attributes(item).get('loadingTool') == 'feeder' or 'подавач' in str(item.get('name') or '').lower())
 
 
 def _loading_caliber(item):
@@ -36,9 +32,10 @@ def _loading_caliber(item):
     if value:
         return value
     template = _template(item)
-    fallback = ((item.get('name') if item.get('category') == 'grenade' else None)
-                or item.get('subcategory') or (template.subcategory if template else None)
-                or _attributes(item).get('ammo_group'))
+    grenade_name = None
+    if item.get('category') == 'grenade':
+        grenade_name = re.sub(r'^(?:подствольная\s+)?граната\s+', '', item.get('name') or '', flags=re.I)
+    fallback = grenade_name or item.get('subcategory') or (template.subcategory if template else None) or _attributes(item).get('ammo_group')
     return _caliber({'caliber': fallback})
 
 
@@ -170,11 +167,25 @@ def loading_bindings(data, request):
     return result
 
 
+def loading_selection_matches(selection, bindings):
+    if not isinstance(selection, dict) or not isinstance(bindings, dict):
+        return selection == bindings
+    expected_source = selection.get('source_path')
+    current_source = bindings.get('source_path')
+    if not isinstance(expected_source, dict) or not isinstance(current_source, dict) or current_source.get('category') != 'ammo':
+        return selection == bindings
+    # The sheet recalculates stack weight. All identity and ammunition fields still have to match.
+    expected_source = {key: value for key, value in expected_source.items() if key != 'weight'}
+    current_source = {key: value for key, value in current_source.items() if key != 'weight'}
+    return {**selection, 'source_path': expected_source} == {**bindings, 'source_path': current_source}
+
+
 def validate_loading(data, request, *, combat=False):
     if not isinstance(request, dict):
         raise ValidationError('Не выбран способ зарядки')
     bindings = loading_bindings(data, request)
-    if request.get('selection') is not None and request['selection'] != bindings:
+    selection = request.get('selection')
+    if selection is not None and not loading_selection_matches(selection, bindings):
         raise ConflictError('Магазин или патроны изменились. Выберите их заново.')
     source = _item(data, request.get('source_path'))
     if source.get('slotType') == 'belt_cartridge':
@@ -233,7 +244,7 @@ def validate_loading(data, request, *, combat=False):
         raise ValidationError('Недостаточно патронов или места в магазине')
     if request.get('feeder_path') is not None:
         if fixed or device or not _feeder(_item(data, request['feeder_path'])):
-            raise ValidationError('Подавач не найден или неприменим')
+            raise ValidationError('Снаряжатель магазина не найден или неприменим')
     if combat:
         if request.get('full'):
             raise ValidationError('Зарядка до полного без оплаты доступна только вне боя')
@@ -253,7 +264,7 @@ def validate_loading(data, request, *, combat=False):
             minimum = 2
         elif request.get('feeder_path') is not None:
             if quantity > 20:
-                raise ValidationError('Подавач заряжает не более 20 патронов за действие')
+                raise ValidationError('Снаряжатель магазина заряжает не более 20 патронов за действие')
             minimum = 2 if quantity > 10 else 1
         elif fixed:
             from app.services.equipment_modifications import worn_rule

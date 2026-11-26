@@ -55,8 +55,8 @@ class CharacterInteractionService:
         state = LocationCombatState.query.filter_by(location_id=location_id).first()
         if state and state.status == 'active' and state.current_location_character_id != actor.id:
             raise PermissionDenied("It is not this character's turn")
-        if state and state.status == 'active' and not CombatService._is_adjacent(actor, target):
-            raise ValidationError('Цель должна находиться на соседней клетке')
+        if state and state.status == 'active' and not CombatService._can_reach_interaction(actor, target):
+            raise ValidationError('Подойдите к персонажу на расстояние до 2 м')
         return location, actor, target
 
     @staticmethod
@@ -230,7 +230,7 @@ class CharacterInteractionService:
         if not actor or (
             state
             and state.status == 'active'
-            and not CombatService._is_adjacent(actor, target)
+            and not CombatService._can_reach_interaction(actor, target)
         ):
             raise ValidationError('The characters are no longer adjacent')
 
@@ -328,7 +328,7 @@ class CharacterInteractionService:
         if not actor or not target or (
             state
             and state.status == 'active'
-            and not CombatService._is_adjacent(actor, target)
+            and not CombatService._can_reach_interaction(actor, target)
         ):
             raise ValidationError('The characters are no longer adjacent')
         CombatService.ensure_character_can_act(actor)

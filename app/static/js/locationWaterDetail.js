@@ -1,4 +1,27 @@
 import { waterLevelForTile } from './locationWaterEdge.js';
+import { normalizeWaterProfile, waterComponentsAt } from './waterProfiles.js';
+
+const SHORE_DIRECTIONS = [[0, -1], [1, 0], [0, 1], [-1, 0]];
+const SHORE_DECOR = {
+    clean:      [['stone', .24]],
+    neutral:    [['stone', .13], ['branch', .17]],
+    sandy:      [['stone', .23], ['branch', .09]],
+    peat:       [['reed', .22], ['branch', .12], ['mossStone', .05]],
+    mineral:    [['stone', .31], ['branch', .06]],
+    industrial: [['barrel', .17], ['stone', .12], ['branch', .13]],
+};
+
+function detailProfile(getTile, x, z, kind) {
+    const profile = normalizeWaterProfile(getTile(x, z).water_profile);
+    if (profile !== 'auto') return profile;
+    const components = waterComponentsAt(getTile, x, z, kind);
+    let dominant = 0;
+    for (let i = 1; i < components.length; i++) {
+        if (components[i] > components[dominant]) dominant = i;
+    }
+    if (components[dominant] >= .31) return ['sandy', 'peat', 'mineral', 'industrial'][dominant];
+    return components.every(channel => channel < .05) ? 'clean' : 'neutral';
+}
 
 function hash(x, z, salt) {
     let value = Math.imul(x + 317 + salt, 374761393) ^ Math.imul(z + 97, 668265263);
@@ -7,56 +30,57 @@ function hash(x, z, salt) {
 }
 
 export function waterDetailPlacements(tiles, regions, naturalDetail = null, shallowLevel, compactPools) {
-    const film = [];
     const silt = [];
-    const reeds = [];
-    const branches = [];
-    const stones = [];
-    const rebar = [];
+    const props = [];
+    const getTile = (x, z) => tiles[z]?.[x];
     for (let z = 0; z < tiles.length; z++) {
         for (let x = 0; x < tiles[z].length; x++) {
-            const tile = tiles[z][x];
+            const tile = getTile(x, z);
+            if (!tile) continue;
             const shallow = tile.terrain === 'shallow_water';
             if (!shallow && tile.terrain !== 'water') continue;
             const decorate = naturalDetail ?? tile.natural_detail ?? true;
-            const kind = shallow ? 'swamp' : regions.get(`${x},${z}`);
-            const point = salt => {
-                const margin = kind === 'rock' ? .32 : .20;
-                const px = x + margin + hash(x, z, salt) * (1-2*margin);
-                const pz = z + margin + hash(x, z, salt + 1) * (1-2*margin);
-                return { x: px, z: pz, y: shallow && shallowLevel ? shallowLevel(px, pz) : waterLevelForTile(tile, kind),
-                    turn: hash(x, z, salt + 2) * Math.PI * 2,
-                    size: kind === 'rock' ? .72 + hash(x, z, salt + 3) * .5 : .64 + hash(x, z, salt + 3) * .46 };
-            };
-            const bank = shallow || [[1,0],[-1,0],[0,1],[0,-1]].some(([dx,dz]) =>
-                [tiles[z+dz]?.[x+dx]?.terrain, tiles[z+dz*2]?.[x+dx*2]?.terrain]
-                    .some(type => type && type !== 'water'));
-            const peat = shallow || tile.water_profile === 'peat'
-                || kind === 'swamp' && (!tile.water_profile || tile.water_profile === 'auto');
+            const shore = SHORE_DIRECTIONS.filter(([dx, dz]) => {
+                const terrain = getTile(x + dx, z + dz)?.terrain;
+                return terrain && terrain !== 'water' && terrain !== 'shallow_water';
+            });
+            const nearBank = shallow || SHORE_DIRECTIONS.some(([dx, dz]) => [1, 2].some(distance => {
+                const terrain = getTile(x + dx * distance, z + dz * distance)?.terrain;
+                return terrain && terrain !== 'water';
+            }));
+            if (!nearBank) continue;
+            const kind = regions.get(`${x},${z}`);
+            const profile = shallow ? 'peat' : detailProfile(getTile, x, z, kind);
+            const compact = compactPools?.has(`${x},${z}`) ?? false;
             const accumulation = .12 * Math.sin(x * .91 + z * .62) + .09 * Math.cos(z * 1.21 - x * .41);
-            if (peat && bank && hash(x, z, 91) < (shallow ? .53 : .23) + accumulation) {
-                const compact = compactPools?.has(`${x},${z}`) ?? false;
-                const patch = point(93);
-                if (compact) patch.size *= .52;
-                silt.push({ ...patch, compact, duckweed: decorate });
+            if (profile === 'peat' && hash(x, z, 91) < (shallow ? .53 : .23) + accumulation) {
+                const px = x + .2 + hash(x, z, 93) * .6;
+                const pz = z + .2 + hash(x, z, 94) * .6;
+                silt.push({ x: px, z: pz, y: shallow && shallowLevel ? shallowLevel(px, pz) : waterLevelForTile(tile, kind),
+                    turn: hash(x, z, 95) * Math.PI * 2, size: (.64 + hash(x, z, 96) * .46) * (compact ? .52 : 1),
+                    compact, duckweed: decorate });
             }
-            if (!decorate) continue;
-            if (kind === 'swamp') {
-                if (bank && hash(x, z, 12) < (shallow ? .24 : .16)) reeds.push(point(30));
-                if (bank && hash(x, z, 13) < (shallow ? .18 : .10)) branches.push(point(40));
-            } else if (kind === 'rock') {
-                if (hash(x, z, 14) < 0.17) film.push({ ...point(50), kind });
-                if (hash(x, z, 15) < 0.13) stones.push(point(60));
-                if (hash(x, z, 16) < 0.08) rebar.push(point(70));
+            if (!decorate || (!shallow && !shore.length)) continue;
+            let chance = hash(x, z, 14);
+            for (const [prop, density] of SHORE_DECOR[profile]) {
+                chance -= density * (compact ? .64 : 1);
+                if (chance >= 0) continue;
+                const [dx, dz] = shore[Math.floor(hash(x, z, 21) * .999999 * shore.length)] || [0, 0];
+                const along = (hash(x, z, 22) - .5) * .46;
+                const step = shallow ? .21 : .34;
+                props.push({ prop, profile, shallow, dx, dz, x: x + .5 + dx * step + dz * along,
+                    z: z + .5 + dz * step - dx * along, turn: hash(x, z, 23) * Math.PI * 2,
+                    size: .72 + hash(x, z, 24) * .44, variant: hash(x, z, 25) < .5 ? 0 : 1 });
+                break;
             }
         }
     }
-    return { film, silt, reeds, branches, stones, rebar };
+    return { silt, props };
 }
 
-export function createWaterDetailSampler(geometry) {
+function createTriangleHeightSampler(geometry, respectWaterCoverage = false) {
     const vertices = geometry.getAttribute('position').array;
-    const depth = geometry.getAttribute('waterDepth')?.array;
+    const depth = respectWaterCoverage && geometry.getAttribute('waterDepth')?.array;
     const byTile = new Map();
     const key = (x, z) => Math.floor(x) + ',' + Math.floor(z);
     for (let i = 0; i < vertices.length; i += 9) {
@@ -82,6 +106,10 @@ export function createWaterDetailSampler(geometry) {
         }
         return null;
     };
+}
+
+export function createWaterDetailSampler(geometry) {
+    return createTriangleHeightSampler(geometry, true);
 }
 
 function addSiltMesh(THREE, group, patches, waterSurface) {
@@ -187,105 +215,69 @@ function addSiltMesh(THREE, group, patches, waterSurface) {
     group.add(mesh);
 }
 
-export function createWaterDetailGroup(THREE, tiles, regions, naturalDetail = null,
-    { addModels, shallowLevel, surfaceGeometry, compactPools } = {}) {
-    const group = new THREE.Group();
-    const placements = waterDetailPlacements(tiles, regions, naturalDetail, shallowLevel, compactPools);
-    const { film, silt, reeds, branches, stones, rebar } = placements;
-    if (silt.length) addSiltMesh(THREE, group, silt, surfaceGeometry && createWaterDetailSampler(surfaceGeometry));
-    if (film.length) {
-        const positions = [];
-        const colors = [];
-        const centerColor = new THREE.Color();
-        const rimColor = new THREE.Color();
-        for (const patch of film) {
-            const seedX = Math.floor(patch.x * 100);
-            const seedZ = Math.floor(patch.z * 100);
-            const islands = 2;
-            for (let island = 0; island < islands; island++) {
-                const angle = patch.turn + island * 2.39996;
-                const spread = island === 0 ? 0 : 0.1 + hash(seedX, seedZ, island + 61) * 0.035;
-                const x = patch.x + Math.cos(angle) * spread;
-                const z = patch.z + Math.sin(angle) * spread;
-                const radius = .09 * patch.size
-                    * (0.7 + hash(seedX, seedZ, island + 65) * 0.65);
-                const palette = [0x85583c, 0x5e5548, 0x9a6b46];
-                centerColor.setHex(palette[(island + Math.floor(patch.turn * 3)) % palette.length]);
-                rimColor.setHex(0x354046);
-                const rim = Array.from({ length: 9 }, (_, side) => {
-                    const direction = angle + side * Math.PI * 2 / 9;
-                    const rough = 0.53 + hash(seedX + island * 17, seedZ, side + 73) * 0.86;
-                    return [x + Math.cos(direction) * radius * rough,
-                        patch.y + 0.012, z + Math.sin(direction) * radius * 0.78 * rough];
-                });
-                for (let side = 0; side < rim.length; side++) {
-                    positions.push(x, patch.y + 0.024 + island * 0.005, z,
-                        ...rim[(side + 1) % rim.length], ...rim[side]);
-                    colors.push(centerColor.r, centerColor.g, centerColor.b,
-                        rimColor.r, rimColor.g, rimColor.b,
-                        rimColor.r, rimColor.g, rimColor.b);
+const SHORE_MODELS = {
+    stone: { ids: ['swamp_rock_09_1'], scale: .38 },
+    mossStone: { ids: ['swamp_rock_moss_set_02_3', 'swamp_rock_moss_set_02_5'], scale: .36 },
+    branch: { ids: ['swamp_dry_branches_medium_01_1', 'swamp_dry_branches_medium_01_2'], scale: .54 },
+    reed: { ids: ['swamp_reeds_1'], scale: .68 },
+    barrel: { ids: ['art_rusty_barrel'], scale: .55 },
+};
+
+function addShoreModels(group, tiles, props, addModels, groundHeight, bankGeometries) {
+    const banks = bankGeometries.filter(Boolean).map(geometry => createTriangleHeightSampler(geometry));
+    const byModel = new Map();
+    for (const item of props) {
+        const { prop, dx, dz, shallow, turn, profile } = item;
+        let { x, z } = item;
+        const barrel = prop === 'barrel';
+        const support = (px, pz) => {
+            if (!shallow) {
+                for (const sample of banks) {
+                    const height = sample(px, pz);
+                    if (Number.isFinite(height)) return height;
                 }
             }
+            const ground = tiles[Math.floor(pz)]?.[Math.floor(px)];
+            return ground && ground.terrain !== 'water' ? groundHeight(px, pz) : null;
+        };
+        const model = SHORE_MODELS[prop];
+        const scale = item.size * (prop === 'stone' && profile === 'sandy' ? .24 : model.scale);
+        const radius = (barrel ? .17 : .19) * scale;
+        const contactHeight = () => {
+            const heights = [[0, 0], [-radius, 0], [radius, 0], [0, -radius], [0, radius]]
+                .map(([ox, oz]) => support(x + ox, z + oz));
+            if (heights.some(height => !Number.isFinite(height))) return null;
+            const lowest = Math.min(...heights);
+            return Math.max(...heights) - lowest <= .22 ? lowest : null;
+        };
+        let y = barrel ? null : contactHeight();
+        if (!shallow && y === null) {
+            const shift = barrel ? .49 : .33;
+            x += dx * shift;
+            z += dz * shift;
+            y = contactHeight();
         }
-        const geometry = new THREE.BufferGeometry();
-        geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
-        geometry.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
-        geometry.computeVertexNormals();
-        const material = new THREE.MeshStandardMaterial({
-            vertexColors: true, side: THREE.DoubleSide, roughness: 0.92,
-            polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1,
-        });
-        const mesh = new THREE.Mesh(geometry, material);
-        mesh.raycast = () => {};
-        mesh.userData.waterDetailKind = 'film';
-        group.add(mesh);
+        if (y === null) continue;
+        const id = model.ids[item.variant] || model.ids[0];
+        if (!byModel.has(id)) byModel.set(id, []);
+        byModel.get(id).push({ x, z, y: y + (barrel ? .31 * scale - .025 : 0),
+            turn, tilt: barrel ? Math.PI / 2 : 0, scale, shade: prop === 'reed' ? .92 : .90 });
     }
-    const addInstances = (items, createGeometry, createMaterial, transform, colorOf) => {
-        if (!items.length) return;
-        const mesh = new THREE.InstancedMesh(createGeometry(), createMaterial(), items.length);
-        const dummy = new THREE.Object3D();
-        items.forEach((item, index) => {
-            dummy.position.set(item.x, item.y, item.z);
-            dummy.rotation.set(0, item.turn, 0);
-            transform(dummy, item);
-            dummy.updateMatrix();
-            mesh.setMatrixAt(index, dummy.matrix);
-            if (colorOf) mesh.setColorAt(index, new THREE.Color(colorOf(item)));
+    for (const [id, items] of byModel) {
+        addModels(group, id, items, (pose, item) => {
+            pose.position.set(item.x, item.y, item.z);
+            pose.rotation.set(0, item.turn, item.tilt, 'YXZ');
+            pose.scale.setScalar(item.scale);
+            return item.shade;
         });
-        mesh.instanceMatrix.needsUpdate = true;
-        if (colorOf) mesh.instanceColor.needsUpdate = true;
-        mesh.frustumCulled = false;
-        mesh.castShadow = false;
-        mesh.receiveShadow = false;
-        mesh.raycast = () => {};
-        group.add(mesh);
-    };
-    addModels?.(group, 'swamp_reeds_1', reeds, (pose, item) => {
-        pose.position.set(item.x, item.y - .065, item.z);
-        pose.rotation.set(0, item.turn, 0);
-        pose.scale.setScalar(item.size*.76);
-        return .92;
-    });
-    addModels?.(group, 'swamp_dry_branches_medium_01_1', branches, (pose, item) => {
-        pose.position.set(item.x, item.y - .015, item.z);
-        pose.rotation.set(.13, item.turn, 0);
-        pose.scale.setScalar(item.size*.52);
-        return .85;
-    });
-    addInstances(stones, () => new THREE.IcosahedronGeometry(0.5, 0),
-        () => new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 1, flatShading: true }),
-        (dummy, item) => {
-            dummy.position.y += 0.045;
-            dummy.scale.set(0.22 * item.size, 0.19 * item.size, 0.16 * item.size);
-        }, () => 0x70726a);
-    addInstances(rebar, () => new THREE.CylinderGeometry(0.012, 0.012, 0.47, 5),
-        () => new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.88 }),
-        (dummy, item) => {
-            dummy.position.y += 0.14;
-            dummy.rotation.x = 0.28;
-            dummy.scale.setScalar(item.size);
-        }, () => 0x7b4930);
-    group.userData.detailCounts = Object.fromEntries(
-        Object.entries(placements).map(([kind, items]) => [kind, items.length]));
+    }
+}
+
+export function createWaterDetailGroup(THREE, tiles, regions, naturalDetail = null,
+    { addModels, shallowLevel, groundHeight, surfaceGeometry, bankGeometries = [], compactPools } = {}) {
+    const group = new THREE.Group();
+    const { silt, props } = waterDetailPlacements(tiles, regions, naturalDetail, shallowLevel, compactPools);
+    if (silt.length) addSiltMesh(THREE, group, silt, surfaceGeometry && createWaterDetailSampler(surfaceGeometry));
+    if (props.length && addModels && groundHeight) addShoreModels(group, tiles, props, addModels, groundHeight, bankGeometries);
     return group;
 }

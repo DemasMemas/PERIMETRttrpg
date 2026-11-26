@@ -54,6 +54,41 @@ def headers(case, user):
     return {'Authorization': f"Bearer {case['tokens'][user.id]}"}
 
 
+def test_only_gm_can_edit_remove_temporary_modifiers_and_preview_radiation(client, access_case):
+    case = access_case
+    character = case['character']
+    data = deepcopy(character.data)
+    data['health'].update(radiation=21, combatMeta={'consumableModifiers': [
+        {'stat': 'strength', 'value': 1, 'remaining': None, 'source': 'fixture'},
+        {'stat': 'agility', 'value': -1, 'remaining': 2, 'remaining_seconds': 7, 'tick': 'turn_end'},
+    ]})
+    character.data = data
+    db.session.commit()
+    url = f"/lobbies/{case['lobby'].id}/characters/{character.id}/temporary-modifiers"
+    payload = {'collection': 'consumableModifiers', 'index': 1, 'operation': 'update',
+               'character_revision': character.revision, 'changes': {'value': -2}}
+    assert client.patch(url, headers=headers(case, case['owner']), json=payload).status_code == 403
+    gm = headers(case, case['gm'])
+    update = client.patch(url, headers=gm, json=payload)
+    assert update.status_code == 200, update.json
+    modifiers = update.json['data']['health']['combatMeta']['consumableModifiers']
+    assert modifiers[1]['value'] == -2 and modifiers[1]['remaining_seconds'] == 7
+    assert client.patch(url, headers=gm, json=payload).status_code == 409
+    extended = client.patch(url, headers=gm, json={**payload, 'character_revision': character.revision,
+                                                  'changes': {'remaining': 4}})
+    assert extended.status_code == 200, extended.json
+    assert extended.json['data']['health']['combatMeta']['consumableModifiers'][1]['remaining_seconds'] == 24
+    preview = extended.json['data']['_radiation_sickness']
+    assert (preview['damage'], preview['bleeding_stage'], preview['bleeding_count'], preview['interval_minutes']) == (
+        20, 'light', 1, 10,
+    )
+    assert character.data['health']['current'] == 700
+    deleted = client.patch(url, headers=gm, json={**payload, 'character_revision': character.revision,
+                                                 'operation': 'remove', 'index': 1})
+    assert deleted.status_code == 200, deleted.json
+    assert deleted.json['data']['health']['combatMeta']['consumableModifiers'] == [modifiers[0]]
+
+
 def test_pda_accounts_are_world_scoped_and_available_to_other_characters(client, access_case):
     case = access_case
     world = case['lobby']
@@ -329,6 +364,30 @@ def test_owner_and_gm_receive_saved_normalized_data(access_case, client, transpo
         assert updates['data'] == case['character'].data_snapshot()
         assert updates['name'] == 'Updated'
         assert '_manual_fields' not in updates
+
+
+@pytest.mark.parametrize('transport',['http','socket'])
+@pytest.mark.parametrize('section',['health','skills','inventory','equipment','appearance','notes','name'])
+def test_all_open_sheet_subscribers_receive_character_changes(access_case,client,transport,section):
+    case=access_case;character=case['character']
+    character.visible_to=[case['viewer'].id];db.session.commit()
+    observers=[case['connect'](case[role]) for role in ('owner','gm','viewer')]
+    for connection,role in zip(observers,('owner','gm','viewer')):
+        assert connection.emit('join_character',{'token':case['tokens'][case[role].id],
+            'character_id':character.id},callback=True)['ok']
+        connection.get_received()
+    data=character.data_snapshot()
+    changes={'health':{'current':650,'effects':[]},'skills':{'physical':{'strength':{'base':12,'bonus':0,'xp':0}}},
+        'inventory':{'money':1234,'pockets':[]},'equipment':{'gasMask':{'name':'Тестовый противогаз','category':'gas_mask','durability':5,'maxDurability':10}},
+        'appearance':{'top':'gorka'},'notes':'Проверка синхронизации'}
+    if section=='name':payload={'name':'Общее новое имя'}
+    else:data[section]=changes[section];payload={'data':data}
+    assert update(case,client,case['owner'],payload,transport)==200
+    for connection in observers:
+        events=[e['args'][0] for e in connection.get_received() if e['name']=='character_data_updated']
+        assert len(events)==1
+        if section=='name':assert events[0]['updates']['name']=='Общее новое имя'
+        else:assert events[0]['updates']['data']==character.data_snapshot()
 
 
 @pytest.mark.parametrize('transport', ['http', 'socket'])

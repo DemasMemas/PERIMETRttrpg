@@ -12,6 +12,7 @@ from flask import current_app
 from app.extensions import db
 from app.models import LobbyCharacter, LocationCharacter, LocationCombatState
 from app.services.artifact_area import AREA_EFFECTS, FAN, apply as apply_area
+from app.services.artifact_identity import artifact_catalog_name
 from app.services.artifact_magnet import MAGNET, POLE
 from app.services.artifact_motion import PULL, TELEPORT, WAVES
 from app.services.artifact_targets import ELECTRIC, SIGHT_RADIUS, electric_damage, select_electric_target
@@ -165,12 +166,13 @@ def _forecast(actor, data, item):
     from app.services.artifact_area import location_members
     if not isinstance(actor, LocationCharacter):
         raise ValidationError('Для этого особого свойства нужна подлокация')
-    targets = _forecast_opponents(actor, location_members(actor, FORECASTS[item['name']]))
-    if item['name'] == 'Лик чужого':
+    rule_name = artifact_catalog_name(item)
+    targets = _forecast_opponents(actor, location_members(actor, FORECASTS[rule_name]))
+    if rule_name == 'Лик чужого':
         source = _effect_source(item['id'], 'forecast_accuracy')
         effects = data['health'].setdefault('effects', [])
         effects[:] = [effect for effect in effects if effect.get('source') != source]
-        effects.append({'id':source, 'source':source, 'type':'custom', 'name':'Лик чужого · предвидение',
+        effects.append({'id':source, 'source':source, 'type':'custom', 'name':f"{item['name']} · предвидение",
             'note':'Точность +4 по выбранным при активации противникам', 'artifact_stat':'forecast_accuracy',
             'value':4, 'target_keys':[_forecast_key(person.character_id) for person in targets], 'tick':'time_elapsed',
             'time_unit':'second', 'remaining':60, 'remaining_seconds':60})
@@ -212,7 +214,8 @@ def _number(value):
 def _equipped(data):
     from app.services.artifact_effects import equipped_artifacts
     return [item for item in equipped_artifacts(data)
-            if item.get('id') and (item.get('attributes') or {}).get('special_property') not in (None, '', 'Нет')]
+            if item.get('id') and artifact_catalog_name(item)
+            and (item.get('attributes') or {}).get('special_property') not in (None, '', 'Нет')]
 
 
 def preserve(current, incoming):
@@ -256,14 +259,16 @@ def status(data, item):
     worn = _number(state.get('worn_seconds'))
     used = _number(state.get('used'))
     cooldown = _number(state.get('cooldown_seconds'))
-    fall_reaction = item.get('name') == FALL_ARTIFACT
-    electric = ELECTRIC.get(item.get('name'))
-    magnet_target = item.get('name') == MAGNET
-    heavy_hit = item.get('name') in PREPARED_HITS
+    rule_name = artifact_catalog_name(item)
+    fall_reaction = rule_name == FALL_ARTIFACT
+    electric = ELECTRIC.get(rule_name)
+    magnet_target = rule_name == MAGNET
+    heavy_hit = rule_name in PREPARED_HITS
     heavy_item_id = (data.get(STATE_KEY) or {}).get('heavy_item_id')
     heavy_armed = heavy_hit and heavy_item_id is not None and any(
-        active.get('id') == heavy_item_id and active.get('name') in PREPARED_HITS for active in _equipped(data))
-    supported = item.get('name') in HEALING or item.get('name') in BUFFS or item.get('name') in AREA_EFFECTS or bool(electric) or fall_reaction or magnet_target or heavy_hit or item.get('name') in {TELEPORT, PULL, POLE, *WAVES}
+        active.get('id') == heavy_item_id and artifact_catalog_name(active) in PREPARED_HITS for active in _equipped(data))
+    supported = (rule_name in HEALING or rule_name in BUFFS or rule_name in AREA_EFFECTS or bool(electric)
+                 or fall_reaction or magnet_target or heavy_hit or rule_name in {TELEPORT, PULL, POLE, *WAVES})
     reason = None
     if not capacity:
         reason = 'Нужно Выживание не ниже 9'
@@ -275,17 +280,17 @@ def status(data, item):
         reason = 'Применение этого свойства ещё не реализовано'
     elif heavy_armed:
         reason = 'Удар уже подготовлен до первого попадания в ближнем бою'
-    elif item.get('name') in HEALING and _number((data.get('health') or {}).get('radiation')) <= 0:
+    elif rule_name in HEALING and _number((data.get('health') or {}).get('radiation')) <= 0:
         reason = 'Нет радиации для восстановления здоровья'
     return {'item_id': item.get('id'), 'name': item.get('name'), 'supported': supported,
             'worn_seconds': worn, 'required_seconds': required, 'cooldown_seconds': cooldown,
             'capacity': capacity, 'remaining_uses': max(0, capacity - used),
             'action_points': 1 if level >= 15 else 2, 'available': reason is None, 'reason': reason,
-            'forecast_action_points': FORECAST_ACTION_POINTS.get(item.get('name')),
-            'power_cost': 50 if item.get('name') == 'Горелка' else None,
-            'target_range': electric[0] if electric else SIGHT_RADIUS + 1e-6 if item.get('name') == PULL else None,
+            'forecast_action_points': FORECAST_ACTION_POINTS.get(rule_name),
+            'power_cost': 50 if rule_name == 'Горелка' else None,
+            'target_range': electric[0] if electric else SIGHT_RADIUS + 1e-6 if rule_name == PULL else None,
             'magnet_target': magnet_target,
-            'map_point': item.get('name') == TELEPORT,
+            'map_point': rule_name == TELEPORT,
             'heavy_hit': heavy_hit,
             'fall_reaction': fall_reaction, 'armed': fall_reaction and
             (data.get(STATE_KEY) or {}).get('fall_item_id') == item.get('id')}
@@ -320,8 +325,9 @@ def prepare(actor, data, payload, user_id):
     if len(items) != 1 or items[0].get('quantity', 1) != 1:
         raise ValidationError('Выберите один активный артефакт на броне или поясе')
     item = items[0]
+    rule_name = artifact_catalog_name(item)
     if 'single_forecast' in payload:
-        cost = FORECAST_ACTION_POINTS.get(item['name'])
+        cost = FORECAST_ACTION_POINTS.get(rule_name)
         if payload['single_forecast'] is not True or not cost or type(payload.get('target_id')) is not int:
             raise ValidationError('Выберите одного противника для предвидения')
         if not isinstance(actor, LocationCharacter):
@@ -335,13 +341,13 @@ def prepare(actor, data, payload, user_id):
         raise ValidationError('Сфера притяжения применяется в момент падения')
     if not state['available']:
         raise ValidationError(state['reason'])
-    if item.get('name') in HEALING and _number((data.get('health') or {}).get('radiation')) <= 0:
+    if rule_name in HEALING and _number((data.get('health') or {}).get('radiation')) <= 0:
         raise ValidationError('Нет радиации для восстановления здоровья')
     plan = {'item': item, 'state': state, 'action_points': state['action_points']}
     if state['target_range'] and actor is not None:
         plan['target'], plan['round_number'] = select_electric_target(
             actor, data, payload.get('target_id'), state['target_range'],
-            shared_sight=item['name'] == 'Проводник бури',
+            shared_sight=rule_name == 'Проводник бури',
         )
     if state['magnet_target'] and actor is not None:
         from app.services.artifact_magnet import select
@@ -367,6 +373,7 @@ def execute(actor, data, payload, user_id, combat=None):
     from app.services.artifact_effects import healing_amount
     from app.services.effects import sync_health_derived_statuses
     item = plan['item']
+    rule_name = artifact_catalog_name(item)
     if 'forecast_target' in plan:
         from app.services.combat import CombatService
         psi = CombatService._increase_psy_state(data, 5, 'artifact_forecast', loc_char=actor)
@@ -381,36 +388,36 @@ def execute(actor, data, payload, user_id, combat=None):
     affected = []
     dealt = None
     extra = {}
-    if item['name'] in HEALING:
-        limit, rate = HEALING[item['name']]
+    if rule_name in HEALING:
+        limit, rate = HEALING[rule_name]
         radiation = min(limit, _number(health.get('radiation')))
         health['radiation'] = _number(health.get('radiation')) - radiation
         health['current'] = min(_number(health.get('max', 700)), before + healing_amount(data, radiation * rate))
-    elif item['name'] in AREA_EFFECTS:
-        radiation, affected, extra = apply_area(actor, data, item['name'])
-    elif item['name'] in ELECTRIC:
+    elif rule_name in AREA_EFFECTS:
+        radiation, affected, extra = apply_area(actor, data, rule_name)
+    elif rule_name in ELECTRIC:
         target = plan['target']
-        dealt = electric_damage(target, ELECTRIC[item['name']][1], plan['round_number'])
+        dealt = electric_damage(target, ELECTRIC[rule_name][1], plan['round_number'])
         affected = [target.character_id]
-    elif item['name'] == MAGNET:
+    elif rule_name == MAGNET:
         from app.services.artifact_magnet import apply
-        extra = apply(actor, data, plan['magnet_source'])
-    elif item['name'] == POLE:
+        extra = apply(actor, data, plan['magnet_source'], artifact_name=item['name'])
+    elif rule_name == POLE:
         from app.services.artifact_magnet import apply_pole
         extra = apply_pole(actor, data)
         if actor.character.data is not data:
             data.clear()
             data.update(actor.character.data)
         health = data.setdefault('health', {})
-    elif item['name'] in PREPARED_HITS:
+    elif rule_name in PREPARED_HITS:
         if combat is None:
             raise ValidationError('Подготовка удара требует оплаты ОД в бою')
         data.setdefault(STATE_KEY, {})['heavy_item_id'] = item['id']
-    elif item['name'] == TELEPORT:
+    elif rule_name == TELEPORT:
         from app.services.artifact_motion import teleport
         extra = teleport(actor, data, plan['teleport'])
         health = data.setdefault('health', {})
-    elif item['name'] == PULL:
+    elif rule_name == PULL:
         from app.services.artifact_motion import pull
         actor.character.data = data
         extra = pull(actor, plan['target'])
@@ -418,17 +425,17 @@ def execute(actor, data, payload, user_id, combat=None):
             data.clear()
             data.update(actor.character.data)
         health = data.setdefault('health', {})
-    elif item['name'] in WAVES:
+    elif rule_name in WAVES:
         from app.services.artifact_motion import wave
         if getattr(actor, 'character', None):
             actor.character.data = data
-        extra = wave(actor, data, item['name'])
+        extra = wave(actor, data, rule_name)
         if actor.character.data is not data:
             data.clear()
             data.update(actor.character.data)
         health = data.setdefault('health', {})
     else:
-        duration, modifiers = BUFFS[item['name']]
+        duration, modifiers = BUFFS[rule_name]
         if plan.get('health_cost'):
             health['current'] = before - plan['health_cost']
             modifiers = {'movement_penalty': -plan['power']}
@@ -450,36 +457,36 @@ def execute(actor, data, payload, user_id, combat=None):
                             'note': f'{label} на {duration_label}',
                             'artifact_stat': stat, 'value': amount, 'active': True, 'tick': 'time_elapsed',
                             'time_unit': 'second', 'remaining': duration, 'remaining_seconds': duration})
-            if item['name'] == 'Сердце грозы' and stat == 'movement_penalty':
+            if rule_name == 'Сердце грозы' and stat == 'movement_penalty':
                 effects[-1]['activate_effects'] = [{'type': 'sleep', 'name': 'Сон после Сердца грозы',
                     'source': source + ':sleep', 'remaining': 10, 'remaining_seconds': 600,
                     'time_unit': 'minute', 'tick': 'time_elapsed'}]
-        if item['name'] == 'Огненная вена' and hasattr(actor, 'strenuous_movement_blocked_until_round'):
+        if rule_name == 'Огненная вена' and hasattr(actor, 'strenuous_movement_blocked_until_round'):
             actor.strenuous_movement_blocked_until_round = 0
-        if item['name'] in RADIATION_AMPLIFIER_COST:
+        if rule_name in RADIATION_AMPLIFIER_COST:
             from app.services.combat import CombatService
-            health['radiation'] = _number(health.get('radiation')) + RADIATION_AMPLIFIER_COST[item['name']]
+            health['radiation'] = _number(health.get('radiation')) + RADIATION_AMPLIFIER_COST[rule_name]
             CombatService._apply_radiation_threshold_states(health)
-        if item['name'] in {'Дар пламени', 'Ядро мысли', 'Сердце Эха'}:
+        if rule_name in {'Дар пламени', 'Ядро мысли', 'Сердце Эха'}:
             # Каждое применение оплачивается отдельно, даже при обновлении самого бонуса.
             source = _effect_source(f"{item['id']}\0{payload['operation_id']}", 'delayed-cost')
             cost = {'id': source, 'source': source, 'type': 'custom', 'name': f"Цена: {item['name']}",
                     'active': True, 'tick': 'time_elapsed', 'time_unit': 'second',
                     'remaining': duration, 'remaining_seconds': duration}
-            if item['name'] == 'Сердце Эха':
+            if rule_name == 'Сердце Эха':
                 cost.update(note='Через минуту штраф перемещения +3 на 10 минут.', activate_effects=[{
                     'type': 'custom', 'source': _effect_source(item['id'], 'echo-movement-cost'),
                     'name': 'Штраф после Сердца Эха', 'artifact_stat': 'movement_penalty', 'value': 3,
                     'tick': 'time_elapsed', 'time_unit': 'second', 'remaining': 600, 'remaining_seconds': 600}])
             else:
-                hp = 250 if item['name'] == 'Дар пламени' else 150
+                hp = 250 if rule_name == 'Дар пламени' else 150
                 cost.update(type='delayed_adjustment', note=f'Потеря {hp} ОЗ через {duration_label}',
                             adjustments=[{'field': 'current', 'delta': -hp, 'min': 0}])
             effects.append(cost)
-    if item['name'] in FORECASTS:
+    if rule_name in FORECASTS:
         extra['_gm_forecast'] = _forecast(actor, data, item)
     sync_health_derived_statuses(health)
-    ledger = data[STATE_KEY] if item['name'] in PREPARED_HITS else _spend(data, item['id'])
+    ledger = data[STATE_KEY] if rule_name in PREPARED_HITS else _spend(data, item['id'])
     result = {'name': f"Особое свойство: {item['name']}", 'item_id': item['id'], 'radiation_removed': radiation,
               'healed': max(0, _number(health.get('current')) - before), 'action_points': plan['action_points'] if combat else 0,
               'roll_required': False, 'replayed': False, **extra}
@@ -489,7 +496,7 @@ def execute(actor, data, payload, user_id, combat=None):
         result['_affected_character_ids'] = affected
     if dealt is not None:
         result['damage'] = dealt
-    if item['name'] in {'Огненная слеза', FAN} and isinstance(actor, LocationCharacter):
+    if rule_name in {'Огненная слеза', FAN} and isinstance(actor, LocationCharacter):
         result['_vision_location_id'] = actor.location_id
     _record_receipt(ledger, payload, result)
     return result
@@ -511,21 +518,23 @@ def _spend(data, item_id):
 
 
 def consume_prepared_hit(data):
+    """Возвращает правило подготовленного удара и имя его источника."""
     ledger = data.get(STATE_KEY) or {}
     item_id = ledger.get('heavy_item_id')
     if item_id is None:
         return None
     ledger.pop('heavy_item_id')
-    item = next((item for item in _equipped(data) if item['id'] == item_id and item['name'] in PREPARED_HITS), None)
+    item = next((item for item in _equipped(data)
+                 if item['id'] == item_id and artifact_catalog_name(item) in PREPARED_HITS), None)
     if item is None or not status(data, item)['available']:
         return None
     _spend(data, item_id)
-    return item['name']
+    return artifact_catalog_name(item), item['name']
 
 
 def _configure_fall(data, payload):
     item_id, armed = payload.get('item_id'), payload.get('arm_fall')
-    items = [item for item in _equipped(data) if item['id'] == item_id and item['name'] == FALL_ARTIFACT
+    items = [item for item in _equipped(data) if item['id'] == item_id and artifact_catalog_name(item) == FALL_ARTIFACT
              and item.get('quantity', 1) == 1]
     if type(armed) is not bool or len(items) != 1:
         raise ValidationError('Выберите активную Сферу притяжения')
@@ -541,26 +550,27 @@ def _configure_fall(data, payload):
 
 
 def prevent_fall(actor, data):
+    """Возвращает имя артефакта, который погасил падение."""
     item_id = (data.get(STATE_KEY) or {}).get('fall_item_id')
     if item_id is None:
-        return False
-    items = [item for item in _equipped(data) if item['id'] == item_id and item['name'] == FALL_ARTIFACT
+        return None
+    items = [item for item in _equipped(data) if item['id'] == item_id and artifact_catalog_name(item) == FALL_ARTIFACT
              and item.get('quantity', 1) == 1]
     if len(items) != 1:
-        return False
+        return None
     state = status(data, items[0])
     from app.services.combat import CombatService
     if not state['available'] or CombatService._character_condition(data)['state'] != 'active':
-        return False
+        return None
     combat = LocationCombatState.query.filter_by(location_id=actor.location_id, status='active').first()
     if combat:
         cost = state['action_points']
         if (actor.action_points_current or 0) < cost:
-            return False
+            return None
         actor.action_points_current -= cost
     _spend(data, item_id).pop('fall_item_id')
     flag_modified(actor.character, 'data')
-    return True
+    return items[0]['name']
 
 
 @atomic_operation
@@ -591,7 +601,8 @@ def operate(character_id, user_id, payload):
         raise ValidationError('Персонаж не может действовать')
     if payload.get('character_revision') != character.revision:
         raise ConflictError('Лист изменился')
-    if (plan['state']['target_range'] or plan['state']['magnet_target'] or plan['state']['map_point'] or plan['item']['name'] in FORECASTS) and not payload.get('location_id'):
+    if (plan['state']['target_range'] or plan['state']['magnet_target'] or plan['state']['map_point']
+            or artifact_catalog_name(plan['item']) in FORECASTS) and not payload.get('location_id'):
         raise ValidationError('Для этого особого свойства нужна подлокация')
     actor = _context(character, payload['location_id']) if payload.get('location_id') else SimpleNamespace(character=character)
     result = execute(actor, data, payload, user_id)
@@ -613,7 +624,7 @@ def magnet_targets(character_id, user_id, location_id, item_id):
     if not location_id or CombatService._character_condition(data)['state'] != 'active':
         raise ValidationError('Для Ферромагнита нужен персонаж на подлокации, способный действовать')
     matches = [item for item in _equipped(data) if item['id'] == item_id]
-    if len(matches) != 1 or matches[0]['name'] != MAGNET or matches[0].get('quantity', 1) != 1:
+    if len(matches) != 1 or artifact_catalog_name(matches[0]) != MAGNET or matches[0].get('quantity', 1) != 1:
         raise ValidationError('Выберите Ферромагнит')
     state = status(data, matches[0])
     if not state['available']:
@@ -630,7 +641,7 @@ def forecast_targets(character_id, user_id, location_id, item_id):
     CharacterService.check_access(character, user_id, edit=True)
     data = character.data or {}
     matches = [item for item in _equipped(data) if item['id'] == item_id]
-    if len(matches) != 1 or matches[0]['name'] not in FORECAST_ACTION_POINTS or matches[0].get('quantity', 1) != 1:
+    if len(matches) != 1 or artifact_catalog_name(matches[0]) not in FORECAST_ACTION_POINTS or matches[0].get('quantity', 1) != 1:
         raise ValidationError('Выберите надетую «Тень чужого» или «Лик чужого»')
     if not location_id:
         raise ValidationError('Предвидение доступно на подлокации в бою')

@@ -63,6 +63,8 @@ def registry(lobby_id,location_id=None):
     sessions={row.character_id:account.id for row,account in db.session.query(PdaAccountLogin,PdaAccount).join(
         PdaAccount,PdaAccount.id==PdaAccountLogin.account_id).join(LobbyCharacter,LobbyCharacter.id==PdaAccountLogin.character_id).filter(LobbyCharacter.lobby_id==lobby_id).all()}
     accounts={account.id:account for account in PdaAccount.query.filter_by(lobby_id=lobby_id).all()}
+    from app.models import PdaDeviceGuard
+    guards = {row.device_id: row for row in PdaDeviceGuard.query.filter_by(lobby_id=lobby_id)}
     from app.services.pda_accounts import account_for_device
     groups=WorldGroup.query.filter_by(lobby_id=lobby_id).order_by(WorldGroup.id).all()
     all_models=LocationCharacter.query.join(LobbyCharacter,LobbyCharacter.id==LocationCharacter.character_id).filter(
@@ -78,7 +80,7 @@ def registry(lobby_id,location_id=None):
         position=position_of(character)
         if not position:continue
         for path,item in devices:
-            account=account_for_device(character,item,accounts=accounts,legacy=sessions)
+            account=account_for_device(character,item,accounts=accounts,legacy=sessions,guards=guards)
             rules=mods(item)
             result.append({'character':character,'item':item,'path':path,'position':position,'account':account,
                 'signal_id':signal_id(character,path,item),'mods':rules,
@@ -180,20 +182,30 @@ def proximity(character_id,user_id,location_id=None,lobby_id=None):
 
 def snapshot(character_id,user_id,payload):
     character,item,source,devices=_source(character_id,user_id,payload)
-    return snapshot_source(source,devices)
+    return snapshot_source(source,devices,contact_id=payload.get('contact_id'))
 
 
-def snapshot_source(source,devices,*,masked_account=False):
+def snapshot_source(source,devices,*,masked_account=False,contact_id=None):
     from app.services.pda_instruments import readings
     from app.services.pda_identity import history,settings,display,contact_labels
+    from app.services.pda_notes import files as note_files
     character=source['character'];item=source['item']
     account=source['account'];contacts=PdaContact.query.filter_by(account_id=account.id).all() if account else []
     signals=_signals(source,devices)
     messages=[]
+    if contact_id is not None and not any(contact.target_account_id == contact_id for contact in contacts):
+        raise NotFoundError('Контакт больше не сохранён')
     if account:
         delivered=select(PdaDelivery.transmission_id).where(PdaDelivery.account_id==account.id)
-        rows=PdaTransmission.query.filter(PdaTransmission.lobby_id==character.lobby_id,
-            or_(PdaTransmission.sender_account_id==account.id,PdaTransmission.id.in_(delivered))).order_by(
+        outgoing=(PdaTransmission.sender_account_id == account.id) & PdaTransmission.sender_hidden.is_(False)
+        incoming=PdaTransmission.id.in_(delivered)
+        rows=PdaTransmission.query.filter(PdaTransmission.lobby_id==character.lobby_id)
+        if contact_id is not None:
+            peer_delivered = select(PdaDelivery.transmission_id).where(PdaDelivery.account_id == contact_id)
+            outgoing &= PdaTransmission.id.in_(peer_delivered)
+            incoming &= PdaTransmission.sender_account_id == contact_id
+            rows = rows.filter(PdaTransmission.target_login.is_not(None))
+        rows=rows.filter(or_(outgoing, incoming)).order_by(
                 PdaTransmission.created_at.desc(),PdaTransmission.id.desc()).limit(100).all()
         names=history([row.id for row in rows])
         for row in reversed(rows):
@@ -204,7 +216,8 @@ def snapshot_source(source,devices,*,masked_account=False):
             if masked_account and recipient==account.login:recipient=display(item,account)
             messages.append({'id':row.id,'sender':identity.get('sender',sender.login if sender else 'Удалённый аккаунт'),'text':row.text,'game_time':row.game_time,
                 'sent_at':row.created_at.replace(tzinfo=timezone.utc).timestamp(),
-                'outgoing':row.sender_account_id==account.id,'recipient':recipient})
+                'outgoing':row.sender_account_id==account.id,'recipient':recipient,
+                **({'note':row.note_attachment} if row.note_attachment else {})})
     saved=[]
     labels=contact_labels(account.id) if account else {}
     for contact in contacts:
@@ -215,14 +228,16 @@ def snapshot_source(source,devices,*,masked_account=False):
         name=signal['login'] if signal else label['name'] if label else target.login
         saved.append({'account_id':target.id,'login':name,'friendly':contact.friendly,
             'can_send':any(peer['account'] and peer['account'].id==target.id and 'pda-b9' not in peer['mods'] and reaches(source,peer,devices) for peer in devices)})
-    messages.extend(deepcopy((item.get('pdaNetwork') or {}).get('spam_messages') or []))
+    if contact_id is None:
+        messages.extend(deepcopy((item.get('pdaNetwork') or {}).get('spam_messages') or []))
     messages.sort(key=lambda message:message.get('sent_at',0))
     return {'instruments':readings(source),'account':{'id':account.id,'login':display(item,account) if masked_account else account.login} if account else None,'source':{'signal_id':source['signal_id'],
         **settings(source),'character_revision':getattr(character,'revision',None),'has_spam':'pda-b17' in source['mods'],
         'spam_remaining':int(((item.get('pdaNetwork') or {}).get('spam_job') or {}).get('remaining',0)),
         'transmit_range':source['range'],'blocked':blocked(source,devices),'jammer_on':bool((item.get('pdaNetwork') or {}).get('jammer_on')),
         'has_jammer':'pda-b16' in source['mods'],'has_proximity':'pda-b8' in source['mods'],
-        'proximity_sound':(item.get('pdaNetwork') or {}).get('proximity_sound',True)},'signals':signals,'contacts':saved,'messages':messages[-100:]}
+        'proximity_sound':(item.get('pdaNetwork') or {}).get('proximity_sound',True)},'signals':signals,'contacts':saved,
+        'note_files':note_files(account, metadata_only=True),'messages':messages[-100:]}
 
 
 @atomic_operation
@@ -301,20 +316,41 @@ def operate_source(source,devices,payload):
         contact=db.session.get(PdaContact,(account.id,payload['target_account_id']))
         remove_contact_label(account.id,payload['target_account_id'])
         if contact:db.session.delete(contact)
-    elif operation=='send':
+    elif operation in {'send', 'sos'}:
         account=_account(source)
-        text=payload.get('text');identity=payload.get('operation_id')
-        if not isinstance(text,str) or not 1<=len(text.strip())<=2000:raise ValidationError('Сообщение: от 1 до 2000 символов')
+        emergency = operation == 'sos'
+        text = 'SOS' if emergency else payload.get('text', '')
+        identity = payload.get('operation_id')
+        note_id = None if emergency else payload.get('note_id')
+        if note_id is not None and (not isinstance(note_id, str) or not 1 <= len(note_id) <= 36):
+            raise ValidationError('Выберите заметку для вложения')
+        if not isinstance(text,str) or len(text.strip())>2000 or not (text.strip() or note_id):
+            raise ValidationError('Введите сообщение до 2000 символов или приложите заметку')
         if not isinstance(identity,str) or not 1<=len(identity)<=100:raise ValidationError('Нужен идентификатор сообщения')
-        target_id=payload.get('target_account_id')
+        target_id = None if emergency else payload.get('target_account_id')
         if target_id is not None and type(target_id) is not int:raise ValidationError('Выберите контакт')
         target=PdaAccount.query.filter_by(id=target_id,lobby_id=character.lobby_id).first() if target_id is not None else None
         if target_id is not None and not target:raise NotFoundError('Аккаунт в этом мире не найден')
-        signature=hashlib.sha256(json.dumps([source['signal_id'],text,target_id],ensure_ascii=False).encode()).hexdigest()
+        signature_fields = [source['signal_id'], text, target_id]
+        if emergency:
+            signature_fields.append(operation)
+        require_delivery = payload.get('require_delivery') is True and target is not None
+        if require_delivery:
+            signature_fields.append('direct_delivery')
+        if note_id:
+            signature_fields.extend(['note', note_id])
+        signature = hashlib.sha256(json.dumps(signature_fields, ensure_ascii=False).encode()).hexdigest()
+
+        def receipt(message, *, replayed):
+            result = {'message_id': message.id, 'replayed': replayed}
+            if emergency:
+                result['recipient_count'] = len(message.recipient_account_ids)
+            return result
+
         prior=db.session.get(PdaTransmission,identity)
         if prior:
             if prior.sender_account_id!=account.id or prior.signature!=signature:raise ConflictError('Идентификатор сообщения уже использован')
-            return {'message_id':prior.id,'replayed':True}
+            return receipt(prior, replayed=True)
         reason=blocked(source,devices)
         if reason:raise ValidationError(reason)
         from app.services.pda_identity import alias,require_storage,recipient_name
@@ -324,20 +360,27 @@ def operate_source(source,devices,payload):
         if sender_name or masked_recipient:require_storage()
         recipients={peer['account'].id for peer in devices if peer['account'] and peer['account'].id!=account.id
             and (target_id is None or peer['account'].id==target_id) and reaches(source,peer,devices)}
+        if emergency and not recipients:
+            raise ValidationError('В радиусе передачи нет КПК, которые могут принять SOS.')
+        if require_delivery and not recipients:
+            raise ValidationError('Сообщение не передано. КПК контакта сейчас вне связи.')
+        from app.services.pda_notes import attachment
+        attached_note = attachment(account, note_id) if note_id else None
         message=PdaTransmission(id=identity,lobby_id=character.lobby_id,sender_account_id=account.id,
-            source_signal_id=source['signal_id'],recipient_account_ids=sorted(recipients),text=text.strip(),target_login=target.login if target else None,
+            source_signal_id=source['signal_id'],recipient_account_ids=sorted(recipients),text=text.strip(),
+            note_attachment=attached_note,target_login=target.login if target else None,
             game_time=(character.lobby.game_day*1440+character.lobby.game_time_minutes)*60,signature=signature)
         db.session.add(message)
         try:db.session.flush()
         except IntegrityError:
             db.session.rollback();prior=db.session.get(PdaTransmission,identity)
-            if prior and prior.sender_account_id==account.id and prior.signature==signature:return {'message_id':identity,'replayed':True}
+            if prior and prior.sender_account_id==account.id and prior.signature==signature:return receipt(prior, replayed=True)
             raise ConflictError('Идентификатор сообщения уже использован')
         db.session.add_all(PdaDelivery(account_id=account_id,transmission_id=identity) for account_id in recipients)
         if sender_name or masked_recipient:
             from app.models import PdaTransmissionIdentity
             db.session.add(PdaTransmissionIdentity(transmission_id=identity,sender_name=sender_name or account.login,
                 recipient_name=recipient if masked_recipient else None))
-        return {'message_id':identity,'replayed':False}
+        return receipt(message, replayed=False)
     else:raise ValidationError('Неизвестное действие сети КПК')
     return {'operation':operation}

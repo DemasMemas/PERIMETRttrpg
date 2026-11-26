@@ -67,9 +67,12 @@ class LobbyService:
         db.session.flush()  # чтобы получить id
         if faction_source!='custom':
             from app.services.world_factions_preset import ready_world_factions
+            from app.services.pda_heartbeat import sync_codes
             preset=ready_world_factions()
-            db.session.add(WorldFactionConfig(lobby_id=lobby.id,source=faction_source,
-                groups=preset['groups'],relations=preset['relations']))
+            factions = WorldFactionConfig(lobby_id=lobby.id,source=faction_source,
+                groups=preset['groups'],relations=preset['relations'])
+            sync_codes(factions)
+            db.session.add(factions)
 
         # Добавляем создателя как участника
         participant = LobbyParticipant(lobby_id=lobby.id, user_id=user_id)

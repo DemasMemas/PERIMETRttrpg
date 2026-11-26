@@ -49,6 +49,32 @@ test('окно показывает независимый план владел
     assert.match(elements.get('time-plans-list').innerHTML,/Свободно 120 мин/);
     assert.equal(elements.get('time-plans-modal').style.display,'flex');
     assert.equal(elements.get('time-plans-count').textContent,'1');
+    assert.doesNotMatch(elements.get('time-plans-list').innerHTML,/Удалить план/);
+});
+
+test('ГМ удаляет выбранный план с подтверждением и обновляет список',async()=>{
+    const elements=new Map();
+    for(const id of ['time-plans-modal','time-plans-btn','time-plans-list','time-plans-create','time-plans-count']){
+        elements.set(id,{style:{display:'none'},hidden:false,innerHTML:'',listeners:{},
+            addEventListener(name,handler){this.listeners[name]=handler;},
+            querySelector(){return {addEventListener(){}};}});
+    }
+    const plan={id:7,request_id:'request-001',character_id:11,character_name:'Сталкер',
+        owner_id:3,start_minute:1920,window_minutes:120,activities:[],confirmed:false,revision:4};
+    let plans=[plan],deleted=null,confirmed=false;
+    const api=await planning({getTimePlans:async()=>({plans,owners:[],skills:{},is_gm:true}),
+        async deleteTimePlan(lobby,id,payload){deleted={lobby,id,revision:payload.revision};plans=[];}},{
+        document:{getElementById:id=>elements.get(id)},console,
+        window:{confirm(message){confirmed=true;assert.match(message,/Сталкер/);return true;}}});
+    api.initTimePlanning(1,{on(){}});
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.match(elements.get('time-plans-list').innerHTML,/Удалить план/);
+    const target={dataset:{timeAction:'delete'},closest:()=>({dataset:{planId:'7'}})};
+    elements.get('time-plans-modal').listeners.click({target:{closest:()=>target}});
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.ok(confirmed);
+    assert.deepEqual(deleted,{lobby:1,id:7,revision:4});
+    assert.match(elements.get('time-plans-list').innerHTML,/Запросов времени пока нет/);
 });
 
 test('превышение выделенного времени не скрывается',async()=>{

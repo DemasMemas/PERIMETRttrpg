@@ -147,6 +147,9 @@ def calculate_inventory_access(character_data, item_path, item=None):
     elif accessible(character_data, path, item):
         base_action_points = 1
         source = "belt_tool"
+    elif len(path) == 4 and path[:3] == ['equipment', 'vest', 'installedModules'] and item.get('slotType') == 'vest_loader':
+        base_action_points = 1
+        source = 'vest_loader'
     elif len(path) >= 6 and path[0] == "equipment" and path[1] in {"belt", "vest"} and path[2] == "pouches":
         pouch = _value_at_path(character_data, path[:4])
         if _pouch_allows(item, pouch):

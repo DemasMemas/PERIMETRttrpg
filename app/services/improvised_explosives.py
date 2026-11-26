@@ -28,7 +28,10 @@ def templates():
 
 def fragile_item(item):
     from app.services.combat import CombatService
-    return isinstance(item,dict) and type(item.get('quantity',1)) is int and item.get('quantity',1)>0 and CombatService._explosive_key(item.get('name'))=='improvised_bomb'
+    if not isinstance(item, dict) or type(item.get('quantity', 1)) is not int or item.get('quantity', 1) < 1:
+        return False
+    attrs = CombatService._item_attributes(item)
+    return (attrs.get('explosive_key') or CombatService._explosive_key(item.get('name'))) == 'improvised_bomb'
 
 
 def fragile_ground(obj):

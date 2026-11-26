@@ -45,7 +45,9 @@ test('real-scene profiler restores each layer after sampling or interruption', a
     profiler.start(200);
     for (let time = 200; time <= 600; time += 25) {
         profiler.frame(time, { cpuMs: 5, calls: 20, triangles: 300,
-            sceneUpdateMs: 1, roofVisibilityMs: 0.2, renderSubmitMs: 3, labelsMs: 0.5 });
+            sceneUpdateMs: 1, roofVisibilityMs: 0.2, renderSubmitMs: 3, labelsMs: 0.5,
+            matrixUpdateMs: 0.4, shadowScanMs: 0.3, renderPrepareMs: 0.5, webglDrawMs: 1.8,
+            sunShadowUpdated: time === 300 });
     }
     assert.equal(profiler.running, false);
     assert.equal(visibility.grass, true);
@@ -59,6 +61,11 @@ test('real-scene profiler restores each layer after sampling or interruption', a
     assert.equal(completed[0][0].roofVisibilityMs, 0.2);
     assert.equal(completed[0][0].renderSubmitMs, 3);
     assert.equal(completed[0][0].labelsMs, 0.5);
+    assert.equal(completed[0][0].matrixUpdateMs, 0.4);
+    assert.equal(completed[0][0].shadowScanMs, 0.3);
+    assert.equal(completed[0][0].renderPrepareMs, 0.5);
+    assert.equal(completed[0][0].webglDrawMs, 1.8);
+    assert.equal(completed[0][0].sunShadowUpdates, 1);
 });
 
 test('shader compilation delay is reported separately and cannot become steady-state FPS', async () => {

@@ -97,6 +97,18 @@ def test_prosthesis_rechargeable_cells_keep_identity_after_depletion(client, gre
         (f'cell-{index}', 0) for index in range(count)]
 
 
+def test_prosthesis_takes_required_cells_from_one_stack():
+    from app.services.prostheses import _install_cells
+    from app.services.power_cells import NAME, percentage
+    data={'inventory':{'pockets':[{'id':'stack','name':NAME,'quantity':4,'attributes':{'charge_percent':50}}]}}
+    prosthesis={}
+    _install_cells(data,prosthesis,[['inventory','pockets',0]]*3,3)
+    assert data['inventory']['pockets'][0]['quantity']==1
+    assert all(cell['quantity']==1 and percentage(cell)==50 for cell in prosthesis['rechargeableCells'])
+    identities=[cell['id'] for cell in prosthesis['rechargeableCells']]+['stack']
+    assert len(set(identities))==4
+
+
 @pytest.mark.parametrize('extent',['entire_limb','hand_or_foot',None])
 def test_wrong_extent_cannot_install_or_consume(client,grenade_game,auth_headers,extent):
     actor=setup(grenade_game,extent=extent);outside(grenade_game)
@@ -241,6 +253,9 @@ def test_surgery_consumes_supplies_only_once_and_finishes_by_game_time(client,gr
     advance_lobby(grenade_game['lobby'],1);db.session.commit()
     assert not busy(actor.character.data) and installed_for_test(actor)['id']=='prosthesis-test'
     assert actor.character.data['health']['combatMeta']['prosthesisSurgeryResult']['success']
+    journal=actor.character.data['health']['combatMeta']['actionJournal'][-1]
+    assert journal['action']=='prosthesis' and journal['location_id']==actor.location_id
+    assert journal['checks'][0]['rolls']==[20] and journal['checks'][0]['success']
     result=deepcopy(actor.character.data)
     advance_lobby(grenade_game['lobby'],0);assert actor.character.data==result
     assert db.session.get(DeferredCombatAction,'surgical-success').status=='completed'

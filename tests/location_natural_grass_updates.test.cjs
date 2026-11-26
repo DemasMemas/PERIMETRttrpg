@@ -104,7 +104,7 @@ async function harness(tiles, objects = [], kinds = ['low']) {
         const geometry = new Geometry(); geometry.index = { count: 160 * 3 };
         return [kind, { geometry, material: new Material(), bottom: -0.2, scale: 0.1, spread: 0.3 }];
     }));
-    const context = vm.createContext({ window:{dispatchEvent(){}},Event:class{},THREE, ...grass, ...terrain, ...detail, ...architecture,
+    const context = vm.createContext({ radiationOverlay:null, window:{dispatchEvent(){}},Event:class{},THREE, ...grass, ...terrain, ...detail, ...architecture,
         currentLocationData: { tiles_data: tiles, objects, grid_width: tiles[0].length, grid_height: tiles.length },
         scene: new Object3D(),
         grassDetailGroup: null, naturalGrassBuild: null, naturalGrassAssets: assets,

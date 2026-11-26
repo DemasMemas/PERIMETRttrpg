@@ -4,6 +4,7 @@ import {runController} from './itemControllers.js';
 import {createPdaNetworkView} from './pdaNetworkView.js';
 import {createBookCard,bookTitle} from './pdaBookFile.js';
 import {createPdaWipeControl} from './pdaWipeControl.js';
+import {createPdaNotesView} from './pdaNotesView.js';
 
 const node=(tag,text)=>{const el=document.createElement(tag);if(text!=null)el.textContent=text;return el;};
 const modeName=mode=>mode==='physical'?'кабель':'радиосвязь';
@@ -14,6 +15,11 @@ export function createPdaAccessView({characterId,selection,onSaved,canEdit,getDa
     let active=false,closed=false,busy=false,loading=false,timer=null,snapshot=null,selected=null,network=null,tab='account';
     let reading=null;const selectedSkills=new Map();
     const request=extra=>({...selection(),...extra});
+    const notesView = createPdaNotesView({change: async payload => {
+        await act(payload, true, true);
+        const fresh = await Server.getPdaAccess(characterId, request({session_id:selected,note_files:true}));
+        return fresh.note_files;
+    }});
     const button=(text,handler)=>{const el=node('button',text);el.type='button';el.className='btn btn-secondary';el.disabled=busy||!canEdit;
         el.onclick=handler;return el;};
     function controls(){for(const input of body.querySelectorAll('button,input,textarea,select'))input.disabled=busy||!canEdit;}
@@ -21,23 +27,30 @@ export function createPdaAccessView({characterId,selection,onSaved,canEdit,getDa
         if(busy||!canEdit)return;busy=true;error.textContent='';controls();
         try{
             const data=request({...payload,...(selected?{session_id:selected}:{}),operation_id:payload.operation_id||crypto.randomUUID()});
-            if(software){const result=await Server.changePdaAccess(characterId,{...data,software:true});await onSaved?.(result.data);
-                if(payload.operation==='save_notes')showNotification('Заметки сохранены','system');}
+            let response;
+            if(software){
+                response=await Server.changePdaAccess(characterId,{...data,software:true});
+                await onSaved?.(response.data);
+            }
             else await runController(characterId,data,onSaved,{actionKey:'pda_access',send:Server.changePdaAccess});
-            if(!['send','contact','remove_contact','proximity_sound','spam','sender_name'].includes(payload.operation)){
+            if(!['send','sos','contact','remove_contact','proximity_sound','spam','sender_name','note_save','note_delete'].includes(payload.operation)){
                 network?.close();network=null;body.replaceChildren();
             }
+            return response;
         }catch(failure){error.textContent=failure.message;showNotification(failure.message,'system');if(propagate)throw failure;}
         finally{busy=false;controls();await refresh();}
     }
     async function refresh(){
         if(!active||closed||loading||busy)return;loading=true;
         try{
-            const fresh=await Server.getPdaAccess(characterId,request(selected?{session_id:selected}:{}));
+            const fresh=await Server.getPdaAccess(characterId,request(selected?{session_id:selected,note_files:tab==='files'}:{}));
             if(selected&&tab==='files')reading=await Server.getCrafting(characterId);
             if(closed||!active)return;snapshot=fresh;
-            // Не заменяем поля и не теряем несохранённые заметки при фоновом опросе.
-            if(!selected||!body.childElementCount||tab==='files')paint();
+            if(!selected||!body.childElementCount||tab==='files'){
+                const field=document.activeElement;
+                paint();
+                if(field?.isConnected&&notesView.element.contains(field))field.focus({preventScroll:true});
+            }
             else if(fresh.session.status!=='active')lost('Соединение разорвано');
             status.textContent=selected?`Управление: ${fresh.session.name} · ${modeName(fresh.session.mode)}`:status.textContent;
         }catch(failure){if(!closed){error.textContent=failure.message;if(selected)lost(failure.message);}}
@@ -105,15 +118,13 @@ export function createPdaAccessView({characterId,selection,onSaved,canEdit,getDa
             body.append(profiles);
         }
         const tabs=node('div');tabs.className='pda-access-tabs';
-        for(const [id,label]of [['account','Аккаунт и заметки'],['chat','Общий чат'],['contacts','Контакты'],...(target.network?.instruments!==null&&target.network?.instruments!==undefined?[['instruments','Показания приборов']]:[]),['files','Файлы'],['charges','Заряды']]){
+        for(const [id,label]of [['account','Аккаунт'],['chat','Общий чат'],['contacts','Контакты'],...(target.network?.instruments!==null&&target.network?.instruments!==undefined?[['instruments','Показания приборов']]:[]),['files','Файлы'],['charges','Дистанционные заряды']]){
             const b=button(label,()=>{tab=id;if(id==='files'){body.replaceChildren();void refresh();}else paint();});if(tab===id)b.classList.add('active');tabs.append(b);
         }
         body.append(tabs);
         if(tab==='account'){
             if(target.account){
-                body.append(node('h3',target.account.login));const notes=node('textarea');notes.className='form-control pda-account-notes';notes.maxLength=10000;
-                notes.setAttribute('aria-label','Заметки подключённого КПК');notes.value=target.account.notes;notes.readOnly=!canEdit;
-                body.append(notes,button('Сохранить заметки',()=>act({operation:'save_notes',notes:notes.value},true)),button('Выйти из аккаунта',()=>act({operation:'logout'},true)));
+                body.append(node('h3',target.account.login),button('Выйти из аккаунта',()=>act({operation:'logout'},true)));
             }else{
                 const form=node('form');form.className='pda-account-form';form.autocomplete='off';
                 const login=node('input'),password=node('input');password.type='password';password.autocomplete='new-password';login.autocomplete='off';
@@ -126,15 +137,16 @@ export function createPdaAccessView({characterId,selection,onSaved,canEdit,getDa
                 body.append(node('p','Логин: 3–32 буквы, цифры, точки, дефисы или _. Пароль: 6–128 символов.'),form);
             }
         }else if(tab==='chat'||tab==='contacts'||tab==='instruments'){
-            const service={getPdaNetwork:async()=>{
-                const fresh=await Server.getPdaAccess(characterId,request({session_id:selected}));
+            const service={getPdaNetwork:async(_id,{contact_id})=>{
+                const fresh=await Server.getPdaAccess(characterId,request({session_id:selected,contact_id}));
                 if(!fresh.network)throw Error('Нет положения подключённого КПК на карте');return fresh.network;
             },changePdaNetwork:async(_id,payload)=>act({...payload,operation:payload.operation},true,true)};
             network=createPdaNetworkView({characterId,findSource:()=>({path:selection().item_path,item:{id:selection().item_id}}),getData,canEdit,
                 operateHardware:payload=>act({operation:'jammer',enabled:payload.enabled}),service});
             body.append(network.element);network.setActive(true,tab);
         }else if(tab==='files'){
-            body.append(node('p','Файлы на подключённом физическом устройстве.'));
+            notesView.show(target.account?.id, target.note_files, canEdit);
+            body.append(notesView.element);
             const job=reading?.state?.current;
             if(job){body.append(node('strong',bookTitle(job.name)),node('p',`Текущая работа: осталось ${Math.ceil(job.remaining_seconds/60)} мин игрового времени.`));
                 if(job.kind==='book')body.append(button('Прервать чтение',()=>fileAction('cancel',{job_id:job.id})));}

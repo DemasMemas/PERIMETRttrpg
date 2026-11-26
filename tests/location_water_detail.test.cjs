@@ -1,56 +1,38 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 
-const read = name => fs.readFileSync(path.join(__dirname, '../app/static/js', name), 'utf8');
-const url = source => `data:text/javascript;base64,${Buffer.from(source).toString('base64')}`;
+const load = file => import(pathToFileURL(path.join(__dirname, '../app/static', file)));
+const loadWaterDetail = () => load('js/locationWaterDetail.js');
 
-async function loadWaterDetail() {
-    const edgeUrl = url(read('locationWaterEdge.js'));
-    return import(url(read('locationWaterDetail.js')
-        .replace("'./locationWaterEdge.js'", `'${edgeUrl}'`)));
-}
-
-test('water details follow the dominant shore and remain deterministic', async () => {
+test('Декор водоёмов 6×6 зависит от профиля и расположен у берега', async () => {
     const { waterDetailPlacements } = await loadWaterDetail();
-    const tiles = Array.from({ length: 18 }, () => Array.from({ length: 18 }, () => (
-        { terrain: 'water', height: 1 }
-    )));
-    const regions = kind => new Map(tiles.flatMap((row, z) => row.map((_, x) => [`${x},${z}`, kind])));
-    const shallows = tiles.map((row,z)=>row.map(tile=>z<3 ? {...tile,terrain:'shallow_water'} : tile));
-    const swamp = waterDetailPlacements(shallows, regions('swamp'));
-    assert.deepEqual(swamp, waterDetailPlacements(shallows, regions('swamp')));
-    assert.equal(swamp.film.length, 0);
-    assert.ok(swamp.reeds.length > 10);
-    assert.ok(swamp.branches.length > 5);
-    assert.ok(swamp.silt.length > 10);
-    assert.ok([...swamp.reeds, ...swamp.branches, ...swamp.silt].every(item=>item.z<5));
-    const { silt, ...decor } = waterDetailPlacements(shallows, regions('swamp'), false);
-    assert.ok(Object.values(decor).every(items=>!items.length));
-    assert.equal(silt.length, swamp.silt.length);
-    assert.ok(silt.every(patch => !patch.duckweed));
-    assert.equal(swamp.stones.length, 0);
-    assert.equal(swamp.rebar.length, 0);
-
-    const rock = waterDetailPlacements(tiles, regions('rock'));
-    assert.ok(rock.film.length > 15);
-    assert.ok(rock.stones.length > 10);
-    assert.ok(rock.rebar.length > 5);
-    assert.equal(rock.reeds.length, 0);
-    assert.equal(rock.branches.length, 0);
-    for (const kind of ['grass', 'sand']) {
-        assert.ok(Object.values(waterDetailPlacements(tiles, regions(kind)))
-            .every(items => items.length === 0));
+    const tiles = (profile, shore = 'rock') => Array.from({ length: 8 }, (_, z) =>
+        Array.from({ length: 8 }, (_, x) => x && z && x < 7 && z < 7
+            ? { terrain: 'water', height: 1, water_profile: profile }
+            : { terrain: shore, height: 1 }));
+    const regions = new Map();
+    const results = Object.fromEntries(['clean', 'neutral', 'sandy', 'peat', 'mineral', 'industrial']
+        .map(profile => [profile, waterDetailPlacements(tiles(profile), regions)]));
+    for (const [profile, { props, silt }] of Object.entries(results)) {
+        assert.ok(props.length, profile);
+        assert.ok(props.every(item => item.profile === profile && Math.abs(item.dx) + Math.abs(item.dz) === 1));
+        assert.equal(silt.length > 0, profile === 'peat');
+        assert.deepEqual(results[profile], waterDetailPlacements(tiles(profile), regions));
     }
-    assert.match(read('locationWaterDetail.js'), /new THREE\.InstancedMesh\(createGeometry\(\), createMaterial\(\), items\.length\)/);
-    assert.match(read('locationWaterDetail.js'), /addModels\?\.\(group, 'swamp_reeds_1', reeds/);
+    assert.ok(results.clean.props.every(item => item.prop === 'stone'));
+    assert.ok(results.peat.props.some(item => item.prop === 'reed'));
+    assert.ok(results.industrial.props.some(item => item.prop === 'barrel'));
+    assert.deepEqual(waterDetailPlacements(tiles('auto'), regions), results.mineral);
+    const disabled = waterDetailPlacements(tiles('peat'), regions, false);
+    assert.equal(disabled.props.length, 0);
+    assert.equal(disabled.silt.length, results.peat.silt.length);
+    assert.ok(disabled.silt.every(patch => !patch.duckweed));
 });
 
 test('Ил выступает над наклонным мелководьем, а кромка уходит под воду', async () => {
-    const THREE = await import(pathToFileURL(path.join(__dirname,
-        '../app/static/vendor/three-0.162.0/build/three.module.min.js')));
+    const THREE = await load('vendor/three-0.162.0/build/three.module.min.js');
     const { createWaterDetailSampler, createWaterDetailGroup } = await loadWaterDetail();
     const source = new THREE.BufferGeometry();
     const positions = [];
@@ -74,66 +56,29 @@ test('Ил выступает над наклонным мелководьем, 
     assert.ok(mesh.material.map.generateMipmaps);
 });
 
-test('mineral water still supports the existing small film islands', async () => {
-    const { createWaterDetailGroup, waterDetailPlacements } = await loadWaterDetail();
-    const tiles = Array.from({ length: 12 }, () => Array.from({ length: 12 }, () => (
-        { terrain: 'water', height: 1 }
-    )));
-    const regions = new Map(tiles.flatMap((row, z) => row.map((_, x) => [`${x},${z}`, 'rock'])));
-    class Geometry {
-        constructor() { this.attributes = {}; }
-        setAttribute(name, attribute) { this.attributes[name] = attribute; }
-        computeVertexNormals() {}
-    }
-    class Color {
-        constructor(hex = 0xffffff) { this.setHex(hex); }
-        setHex(hex) {
-            this.r = ((hex >> 16) & 255) / 255;
-            this.g = ((hex >> 8) & 255) / 255;
-            this.b = (hex & 255) / 255;
-            return this;
+test('Камни опираются на видимый берег, даже если уровень воды выше', async () => {
+    const THREE = await load('vendor/three-0.162.0/build/three.module.min.js');
+    const { createWaterDetailGroup } = await loadWaterDetail();
+    const tiles = Array.from({ length: 8 }, (_, z) => Array.from({ length: 8 }, (_, x) =>
+        x && z && x < 7 && z < 7 ? { terrain: 'water', height: 1.6, water_profile: 'mineral' }
+            : { terrain: 'rock', height: 1.1 }));
+    const { buildRoundedWaterData } = await load('js/locationWaterEdge.js');
+    const { bank, regions } = buildRoundedWaterData(tiles, .24, undefined, null, undefined, { shorelineRing: true });
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute('position', new THREE.Float32BufferAttribute(bank, 3));
+    const placements = [];
+    const addModels = (_group, id, items, pose) => {
+        if (id !== 'swamp_rock_09_1') return;
+        for (const item of items) {
+            const node = new THREE.Object3D();
+            pose(node, item);
+            placements.push(node.position);
         }
-    }
-    class Mesh {
-        constructor(geometry, material) {
-            this.geometry = geometry;
-            this.material = material;
-            this.userData = {};
-        }
-    }
-    class InstancedMesh extends Mesh {
-        constructor(geometry, material) { super(geometry, material); this.instanceMatrix = {}; this.instanceColor = {}; }
-        setMatrixAt() {}
-        setColorAt() {}
-    }
-    const THREE = {
-        Group: class { constructor() { this.children = []; this.userData = {}; } add(child) { this.children.push(child); } },
-        BufferGeometry: Geometry,
-        Float32BufferAttribute: class { constructor(array) { this.array = array; } },
-        MeshStandardMaterial: class { constructor(options) { Object.assign(this, options); } },
-        CylinderGeometry: Geometry, IcosahedronGeometry: Geometry,
-        Object3D: class {
-            constructor() {
-                this.position = { set() {}, y: 0 };
-                this.rotation = { set() {}, x: 0 };
-                this.scale = { set() {}, setScalar() {} };
-            }
-            updateMatrix() { this.matrix = {}; }
-        },
-        Color, Mesh, InstancedMesh, DoubleSide: 2,
     };
-    const group = createWaterDetailGroup(THREE, tiles, regions);
-    const film = group.children.find(child => child.constructor === Mesh);
-    assert.ok(film);
-    assert.equal(film.userData.waterDetailKind, 'film');
-    const patches = waterDetailPlacements(tiles, regions).film.length;
-    assert.equal(film.geometry.attributes.position.array.length, patches * 2 * 9 * 9);
-    const values = film.geometry.attributes.color.array;
-    const shades = new Set();
-    for (let index = 0; index < values.length; index += 3) {
-        shades.add(values.slice(index, index + 3).join(','));
-    }
-    assert.ok(shades.size >= 4);
-    const heights = new Set(film.geometry.attributes.position.array.filter((_, index) => index % 3 === 1));
-    assert.ok(heights.size > 2);
+    createWaterDetailGroup(THREE, tiles, regions, true, {
+        addModels, bankGeometries: [geometry], groundHeight: () => 1.1,
+    });
+    assert.ok(placements.length >= 3);
+    assert.ok(placements.every(point => point.y >= 1.1 - 1e-6 && point.y < 1.6));
+    assert.ok(placements.some(point => tiles[Math.floor(point.z)][Math.floor(point.x)].terrain === 'water'));
 });

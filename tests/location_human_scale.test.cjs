@@ -3,14 +3,54 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
+const { register } = require('node:module');
 const vm = require('node:vm');
+const { readCharacterGlb, readAnimationTracks } = require('./helpers/character_glb.cjs');
 
 const source = fs.readFileSync(path.join(__dirname, '../app/static/js/locationScene.js'), 'utf8');
-const appearanceSource = fs.readFileSync(path.join(__dirname, '../app/static/js/characterAppearance.js'), 'utf8')
-    .replace(/^import .*$/gm, '')
-    .replace(/^export /gm, '');
+const appearanceUrl = pathToFileURL(path.join(__dirname, '../app/static/js/characterAppearance.js')).href;
+const threeRoot = pathToFileURL(path.join(__dirname, '../app/static/vendor/three-0.162.0/') + path.sep).href;
+const loader = `
+    export function resolve(name, context, next) {
+        if (name === 'three') return next(new URL('build/three.module.min.js', ${JSON.stringify(threeRoot)}).href, context);
+        if (name.startsWith('three/addons/')) return next(new URL('examples/jsm/' + name.slice(13), ${JSON.stringify(threeRoot)}).href, context);
+        return next(name, context);
+    }
+    export async function load(url, context, next) {
+        const result = await next(url, context);
+        if (url !== ${JSON.stringify(appearanceUrl)}) return result;
+        return {...result, source: result.source.toString() + \`
+            export { COSMETIC_NAMES };
+            export const setTestClips = clips => { collapseClips = new Map(clips.map(clip => [clip.name, clip])); };
+            export const currentTestAnimation = model => animatedModels.get(model).current;
+        \`};
+    }
+`;
+register(`data:text/javascript;base64,${Buffer.from(loader).toString('base64')}`);
+const loadAppearance = () => import(appearanceUrl);
 const start = source.indexOf('function showHumanLocationPose(');
-const end = source.indexOf('const CHARACTER_LABEL_NEAR_DISTANCE', start);
+const end = source.indexOf('function renderHoveredCharacterLabel(', start);
+
+test('Матрица скрытой одежды пересчитывается при первом показе экипировки', async () => {
+    const {Group, SkinnedMesh} = await import('../app/static/js/threeRuntime.js');
+    const {applyCharacterAppearanceModel: applyAppearance} = await loadAppearance();
+    const model = new Group(), sweater = new SkinnedMesh(), coat = new SkinnedMesh();
+    sweater.name = 'top_sweater';
+    coat.name = 'top_leather_coat';
+    model.add(sweater, coat);
+    applyAppearance(model, {top: 'sweater'});
+    model.position.x = 5;
+    model.updateMatrixWorld();
+    assert.equal(sweater.visible, true);
+    assert.equal(sweater.matrixWorld.elements[12], 5);
+    assert.equal(coat.visible, false);
+    assert.equal(coat.matrixWorld.elements[12], 0);
+    applyAppearance(model, {top: 'leather_coat'});
+    model.updateMatrixWorld();
+    assert.equal(coat.visible, true);
+    assert.equal(coat.matrixWorld.elements[12], 5);
+    assert.equal(coat.bindMatrixInverse.elements[12], -5);
+});
 
 test('опора ног переиспользует геометрию при движении персонажей', async () => {
     const architecture = await import('../app/static/js/locationArchitecture.js');
@@ -34,7 +74,7 @@ test('опора ног переиспользует геометрию при �
     });
     const start = source.indexOf('let characterFootSurfaces;');
     const end = source.indexOf('export function updateCharacterPosition(', start);
-    vm.runInContext(source.slice(start, end), context);
+    vm.runInContext(source.slice(start, end).replaceAll('export ',''), context);
     const surface = context.characterFootSurface(0);
     assert.equal(surface(1.5, 1.5, 1.03), 1.03);
     context.movementMapVersion++;
@@ -81,10 +121,11 @@ const THREE = {
     MeshStandardMaterial: class { constructor(properties) { Object.assign(this, properties); } },
 };
 
-const { createCharacterModel, poseStandardHumanModel, characterLabelOffset } = new Function(
-    'THREE', 'getUserColor', `${appearanceSource}\n${source.slice(start, end)}
+const sceneModels = new Function(
+    'THREE', 'getUserColor', 'applyCharacterAppearanceModel', 'PDA_SCREEN_COLOR', `${source.slice(start, end)}
         return { createCharacterModel, poseStandardHumanModel, characterLabelOffset };`,
-)(THREE, () => '#8899aa');
+);
+const { createCharacterModel, poseStandardHumanModel, characterLabelOffset } = sceneModels(THREE, () => '#8899aa');
 
 function verticalBounds(mesh) {
     const { geometry, rotation, position } = mesh;
@@ -153,7 +194,9 @@ test('labels clear the human silhouette without changing other model offsets', (
     assert.equal(characterLabelOffset({ model: other, posture: 'prone' }), 0.95);
 });
 
-test('Импортированный персонаж сохраняет одежду и скрывает указатель во всех позах', () => {
+test('Импортированный персонаж сохраняет одежду и скрывает указатель во всех позах', async () => {
+    const {applyCharacterAppearanceModel, PDA_SCREEN_COLOR, characterEquipmentVisuals: visuals} = await loadAppearance();
+    const {poseStandardHumanModel} = sceneModels(THREE, () => '#8899aa', applyCharacterAppearanceModel, PDA_SCREEN_COLOR);
     const model = createCharacterModel(1);
     const marker = model.children.find(child => child.userData.posturePart === 'facingMarker');
     const parts = ['base','top_sweater','top_gorka','bottom_jeans','bottom_gorka',
@@ -162,7 +205,9 @@ test('Импортированный персонаж сохраняет оде�
     const coat = { name: 'top_leather_coat', isGroup: true };
     const coatMeshes = ['Кожа', 'Пуговицы'].map(name => ({ name, parent: coat, userData: {}, isSkinnedMesh: true }));
     parts.push(...coatMeshes);
-    const appearance = { name: 'human_appearance', userData: {}, traverse: visit => parts.forEach(visit) };
+    const appearance = { name: 'human_appearance', userData: {},
+        getObjectByName: name => parts.find(part => part.name === name),
+        traverse: visit => parts.forEach(visit) };
     model.add(appearance);
     model.userData.characterAppearance = { top: 'gorka', bottom: 'jeans', hair: 'bald', expression: 'wounded' };
     for (const [posture, onBack, expected] of [
@@ -183,7 +228,6 @@ test('Импортированный персонаж сохраняет оде�
         ['base','bottom_jeans','face_wounded','Кожа','Пуговицы']);
     const equipment = { gasMask: { templateId: 3, name: 'Противогаз МП-50' },
         helmet: { templateId: 4, name: 'Советский Котелок 68Г' } };
-    const visuals = new Function(`${appearanceSource}\nreturn characterEquipmentVisuals;`)();
     const mask = parts.find(part => part.name === 'gear_mp50');
     mask.morphTargetDictionary = { bare_head_strap: 0 };
     mask.morphTargetInfluences = [0];
@@ -302,23 +346,66 @@ test('Импортированный персонаж сохраняет оде�
     }
 });
 
-test('Игровой GLB содержит общий скелет и три цикла покоя', () => {
+test('Игровой GLB содержит общий скелет и три цикла покоя', async () => {
     const file = fs.readFileSync(path.join(__dirname, '../app/static/models/characters/field_male.glb'));
     const gltf = JSON.parse(file.toString('utf8', 20, 20 + file.readUInt32LE(12)));
     assert.equal(gltf.skins.length, 1);
     assert.deepEqual(gltf.animations.map(clip => clip.name).sort(), ['prone', 'sitting', 'standing']);
     const meshes = gltf.nodes.filter(node => node.mesh !== undefined);
-    assert.equal(meshes.length, 54);
+    assert.equal(meshes.length, 121);
+    assert.ok(meshes.some(mesh => mesh.name === 'base_hands'));
     assert.ok(meshes.every(node => node.skin === 0));
+    for (const style of ['military', 'military_m2']) {
+        const glove = meshes.find(node => node.name === 'gear_gloves_' + style);
+        const { primitives } = gltf.meshes[glove.mesh];
+        const cloth = primitives.find(primitive => gltf.materials[primitive.material].name === 'cosmetic_glove_' + style);
+        assert.ok(primitives.some(primitive => gltf.materials[primitive.material].name.startsWith('glove_knuckle_')),
+            'Накладки на костяшках используют отдельный материал');
+        const colors = gltf.accessors[cloth?.attributes.COLOR_0];
+        assert.equal(colors?.componentType, 5126, 'Тон манжеты и накладки хранится в цветах вершин');
+        assert.equal(colors.type, 'VEC3');
+        const view = gltf.bufferViews[colors.bufferView];
+        const start = 28 + file.readUInt32LE(12) + (view.byteOffset ?? 0) + (colors.byteOffset ?? 0);
+        const tint = Array.from({length: colors.count}, (_, vertex) => file.readFloatLE(start + vertex * (view.byteStride ?? 12)));
+        assert.ok(tint.some(value => value < .97) && tint.some(value => value > .99),
+            'Цвета вершин различаются по тону');
+    }
+    const {COSMETIC_NAMES: cosmetics, characterEquipmentVisuals: equipmentVisuals} = await loadAppearance();
+    const catalogue = JSON.parse(fs.readFileSync(path.join(__dirname, '../app/data/equipment_catalog.json'), 'utf8'));
+    const equipped = new Set();
+    for (const [slot, [prefix, variants]] of Object.entries(cosmetics)) {
+        for (const [variant, name] of variants) {
+            const category = ['gloves', 'glasses', 'headphones'].includes(slot) ? slot : 'jewelry';
+            assert.ok(catalogue.templates.some(item => item.name === name && item.category === category), name);
+            const model = prefix + '_' + variant;
+            assert.deepEqual(equipmentVisuals({ [slot]: { name, templateId: 1 } }), [model]);
+            assert.ok(meshes.some(mesh => mesh.name === 'gear_' + model), model);
+            equipped.add(name);
+        }
+    }
+    assert.deepEqual(equipped, new Set(catalogue.templates
+        .filter(item => ['gloves', 'glasses', 'headphones', 'jewelry'].includes(item.category)).map(item => item.name)));
+    for (const [name, model] of [['Перчатки Медицинские','medical'], ['Военные перчатки М2','military_m2'],
+        ['Перчатки без пальцев','fingerless']]) {
+        assert.deepEqual(equipmentVisuals({gloves:{name,templateId:1}}), ['gloves_' + model]);
+    }
     for (const name of ['flashlight_hand', 'flashlight_belt', 'his_hand', 'his_belt', 'glowstick_hand',
-        'glowstick_belt', 'headlamp', 'flashlight_visor', 'pnv1p', 'sidr', 'supernova',
-        'pnv1p_raised', 'sidr_raised', 'supernova_raised']) {
+        'flashlight_hand_left', 'his_hand_left', 'glowstick_hand_left',
+        'glowstick_belt', 'pda_hand', 'headlamp', 'flashlight_visor', 'pnv1p', 'sidr', 'supernova',
+        'pnv1p_raised', 'sidr_raised', 'supernova_raised',
+        'flashlight_fixed_visor', 'pnv1p_fixed_visor', 'sidr_fixed_visor', 'supernova_fixed_visor',
+        'pnv1p_raised_fixed_visor', 'sidr_raised_fixed_visor', 'supernova_raised_fixed_visor']) {
         const node = meshes.find(mesh => mesh.name === 'gear_device_' + name);
         assert.ok(node, name);
-        if (/flashlight|headlamp|glowstick|his/.test(name)) {
+        if (/flashlight|headlamp|glowstick|his|pda/.test(name)) {
             assert.ok(gltf.meshes[node.mesh].primitives.some(primitive =>
                 gltf.materials[primitive.material].name === 'device_' + name + '_emitter'), name);
         }
+    }
+    for (const mesh of meshes.filter(node => node.name.startsWith('gear_device_headlamp'))) {
+        const surfaces = gltf.meshes[mesh.mesh].primitives.map(part => gltf.materials[part.material].name);
+        assert.ok(surfaces.includes(mesh.name.replace(/^gear_/, '') + '_emitter'));
+        assert.equal(surfaces.includes('device_strap'), !/shroud|visor/.test(mesh.name), mesh.name);
     }
     for (const name of ['bottom_tactical', 'bottom_hunting', 'gear_mp50', 'gear_helmet_68g']) {
         assert.ok(meshes.some(mesh => mesh.name === name), name);
@@ -330,6 +417,7 @@ test('Игровой GLB содержит общий скелет и три ци
         assert.ok(materials.some(material => material.name === 'gasmask_' + style + '_rubber' && material.normalTexture));
         assert.equal(materials.some(material => material.alphaMode === 'BLEND'), style !== 'respirator');
         assert.equal(mesh.extras.targetNames.includes('under_headwear'), style !== 'respirator');
+        assert.equal(mesh.extras.targetNames.includes('under_glasses'), style === 'respirator');
     }
     const mask = gltf.meshes[meshes.find(node => node.name === 'gear_mp50').mesh];
     assert.deepEqual(mask.extras.targetNames, ['bare_head_strap', 'under_headwear']);
@@ -396,28 +484,6 @@ test('Игровой GLB содержит общий скелет и три ци
         assert.ok(materials.find(material => material.name === fabric).normalTexture, name);
     }
 });
-
-function readCharacterGlb(asset) {
-    const file = fs.readFileSync(path.join(__dirname, '../app/static/models/characters', asset));
-    const jsonLength = file.readUInt32LE(12);
-    const gltf = JSON.parse(file.toString('utf8', 20, 20 + jsonLength));
-    return { file, gltf, binaryOffset: 28 + jsonLength };
-}
-
-function readAnimationTracks(asset, clipName) {
-    const { file, gltf, binaryOffset } = readCharacterGlb(asset);
-    const clip = gltf.animations.find(animation => animation.name === clipName);
-    return new Map(clip.channels.map(channel => {
-        const { output } = clip.samplers[channel.sampler];
-        const accessor = gltf.accessors[output];
-        const view = gltf.bufferViews[accessor.bufferView];
-        const offset = binaryOffset + (view.byteOffset || 0) + (accessor.byteOffset || 0);
-        const components = channel.target.path === 'rotation' ? 4 : 3;
-        const frames = Array.from({ length: accessor.count }, (_, frame) =>
-            Array.from({ length: components }, (_, component) => file.readFloatLE(offset + (frame * components + component) * 4)));
-        return [gltf.nodes[channel.target.node].name + '.' + channel.target.path, frames];
-    }));
-}
 
 function poseDifference(a, b) {
     const distance = values => Math.max(...a.map((value, index) => Math.abs(value - values[index])));
@@ -569,14 +635,9 @@ test('Переходы между приседом и положением на 
 
 test('Переходы повторно проигрываются после смены всех трёх поз', async () => {
     const vendor = path.join(__dirname, '../app/static/vendor/three-0.162.0/build/three.module.min.js');
-    const { AnimationClip, AnimationMixer, Group, LoopOnce } = await import(pathToFileURL(vendor));
-    const { apply, tick, setClips, current } = new Function('AnimationMixer', 'LoopOnce', `${appearanceSource}
-        return {
-            apply: applyCharacterAppearanceModel,
-            tick: animateCharacterAppearanceIdle,
-            setClips: clips => { collapseClips = new Map(clips.map(clip => [clip.name, clip])); },
-            current: model => animatedModels.get(model).current,
-        }; `)(AnimationMixer, LoopOnce);
+    const { AnimationClip, Group } = await import(pathToFileURL(vendor));
+    const { applyCharacterAppearanceModel: apply, animateCharacterAppearanceIdle: tick,
+        setTestClips: setClips, currentTestAnimation: current } = await loadAppearance();
     const model = new Group();
     model.animations = ['standing', 'sitting'].map(name => new AnimationClip(name, 1, []));
     setClips(['prone_idle', 'crouch_to_prone', 'prone_to_crouch', 'standing_to_crouch', 'crouch_to_standing',

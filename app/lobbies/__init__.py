@@ -8,11 +8,13 @@ import re
 from copy import deepcopy
 from types import SimpleNamespace
 from datetime import datetime, timezone
+from uuid import uuid4
 from sqlalchemy import or_
 from sqlalchemy.orm.attributes import flag_modified
 from flask import Blueprint, request, jsonify, render_template, send_file
 from flask_jwt_extended import jwt_required, get_jwt_identity
 from app.extensions import socketio, db
+from app.services.location_visibility import emit_location_combat_state, emit_location_actor_event
 from app.services.lobby import LobbyService
 from app.services.participant import ParticipantService
 from app.services.map import MapService
@@ -28,6 +30,7 @@ from app.services.exceptions import ConflictError, PermissionDenied, ValidationE
 from app.services.character_events import emit_character_update, publish_character_appearance, publish_character_save
 from app.services.character_appearance import public_character_appearance
 from app.services.combat import CombatService
+from app.services.exceptions import ShotDifficultyWarning
 from app.services.world_blood_loss import blood_loss_plan, resolve_world_blood_loss
 from app.services.world_travel_events import anomaly_check_details, roll_travel_event, travel_scenario
 from app.services.character_interaction import CharacterInteractionService
@@ -106,16 +109,53 @@ from app.schemas.lobby_templates import LobbyItemTemplateSchema
 lobbies_bp = Blueprint('lobbies', __name__)
 
 
+@lobbies_bp.after_request
+def project_location_combat_response(response):
+    if '/locations/' not in request.path or '/combat' not in request.path or not response.is_json:
+        return response
+    if response.status_code >= 400:
+        return response
+    from app.services.location_visibility import project_attack, project_state
+    body = response.get_json()
+    if not isinstance(body, dict):
+        return response
+    user_id = int(get_jwt_identity())
+    if 'turn_order' in body:
+        projected = project_state(body, user_id)
+    else:
+        projected = body
+        for key in ('state', 'combat_state'):
+            if key in body:
+                filtered = project_state(body[key], user_id)
+                if filtered is not body[key]:
+                    projected = {**projected, key:filtered}
+        if projected is not body and isinstance(body.get('state'), dict) and body.get('attack'):
+            projected['attack'] = project_attack(body['attack'], body['state'], projected['state'])
+    if projected is not body:
+        response.set_data(jsonify(projected).get_data())
+    return response
+
+
 @lobbies_bp.route('/<int:lobby_id>/world-rules', methods=['GET'])
 @jwt_required()
 @requires_participant
 def get_world_rule_catalogs(lobby_id, lobby, participant):
+    from app.services.artifact_template_rules import artifact_editor_catalog
+    from app.services.combat import EXPLOSIVE_PROFILES
     from app.services.cooked_meat import catalog_choices
 
+    explosive_fields = ('radius', 'fragment', 'penetration', 'blast_base', 'blast_falloff', 'duration_rounds')
     return jsonify({
         'anomalies': anomaly_catalog(),
         'anomaly_fields': anomaly_field_catalog(),
         'artifacts': artifact_catalog(),
+        'artifact_editor': artifact_editor_catalog(),
+        'grenade_editor': [
+            {'key': key, 'label': profile['label'], 'fuse': profile.get('fuse', 'instant'),
+             'projectile_range': profile.get('projectile_range'), 'noise': profile.get('noise'),
+             'stats': {field: profile[field] for field in explosive_fields if field in profile}}
+            for key, profile in EXPLOSIVE_PROFILES.items()
+        ],
         'mutants': mutant_catalog(),
         'cooked_meat': catalog_choices(),
     }), 200
@@ -381,9 +421,12 @@ def _world_character_generator_bonus(character_data):
 
 
 def _artifact_inventory_item(template):
-    return {
-        'id': f'artifact-{template.id}-{random.randint(100000, 999999)}',
-        'templateId': template.id,
+    local = isinstance(template, LobbyItemTemplate)
+    from app.services.lobby_template_versions import LOCAL_OFFSET, current_version
+    template_id = template.id + LOCAL_OFFSET if local else template.id
+    item = {
+        'id': f'artifact-{template_id}-{random.randint(100000, 999999)}',
+        'templateId': template_id,
         'name': template.name,
         'category': template.category,
         'subcategory': template.subcategory,
@@ -396,9 +439,14 @@ def _artifact_inventory_item(template):
         'installedModules': [],
         'isStackable': True,
     }
+    if local:
+        version = current_version(template)
+        if version:
+            item['templateVersion'] = version.id
+    return item
 
 
-def _field_loot_state(field, character_data, generation):
+def _field_loot_state(field, character_data, generation, lobby_id=None):
     existing = field.get('loot_state') if isinstance(field.get('loot_state'), dict) else {}
     if existing.get('generation') == generation:
         return existing
@@ -417,14 +465,25 @@ def _field_loot_state(field, character_data, generation):
     }
     if not state['untouched']:
         return state
-    guaranteed = random_artifact(
-        guaranteed_artifact_class(rank), field.get('field_type'),
-    )
-    if guaranteed:
-        state['artifacts'].append({
-            'name': guaranteed['name'], 'artifact_class': guaranteed['artifact_class'],
-            'guaranteed': True, 'recovered': False,
-        })
+    room_artifacts = []
+    if lobby_id is not None:
+        for template in LobbyItemTemplate.query.filter_by(lobby_id=lobby_id, category='artifact'):
+            attrs = template.attributes or {}
+            if attrs.get('artifact_class') and attrs.get('anomaly_type'):
+                room_artifacts.append({
+                    'name': template.name, 'artifact_class': attrs['artifact_class'],
+                    'anomaly_type': attrs['anomaly_type'], 'room_template_id': template.id,
+                })
+
+    def add_artifact(grade, guaranteed=False):
+        artifact = random_artifact(grade, field.get('field_type'), room_artifacts=room_artifacts)
+        if artifact:
+            state['artifacts'].append({
+                'name': artifact['name'], 'artifact_class': grade,
+                'guaranteed': guaranteed, 'recovered': False,
+                **({'room_template_id': artifact['room_template_id']} if 'room_template_id' in artifact else {}),
+            })
+    add_artifact(guaranteed_artifact_class(rank), guaranteed=True)
     random_slots = max(0, random.randint(1, 4) - 2)
     detection_difficulty = max(1, 14 - generator_bonus - survival_bonus - rank)
     state['random_slots'] = random_slots
@@ -435,13 +494,7 @@ def _field_loot_state(field, character_data, generation):
         state['detection_rolls'].append(roll)
         if roll < detection_difficulty:
             continue
-        artifact_class = roll_artifact_class(rank)
-        artifact = random_artifact(artifact_class, field.get('field_type'))
-        if artifact:
-            state['artifacts'].append({
-                'name': artifact['name'], 'artifact_class': artifact_class,
-                'guaranteed': False, 'recovered': False,
-            })
+        add_artifact(roll_artifact_class(rank))
     return state
 
 
@@ -557,6 +610,11 @@ def _apply_world_group_radiation(group, characters, *, moving):
     return results, updated
 
 
+def _world_time_character_query(lobby_id):
+    from app.services.character_roles import world_time_character_query
+    return world_time_character_query(lobby_id)
+
+
 def _advance_world_time(lobby, minutes):
     from app.services.portable_lights import advance_lobby
     portable_updated=advance_lobby(lobby,minutes*60)
@@ -571,21 +629,8 @@ def _advance_world_time(lobby, minutes):
     lobby.game_day, lobby.game_time_minutes = divmod(absolute_minutes, 1440)
     from app.services.weather_rules import advance as advance_weather
     advance_weather(lobby,absolute_minutes-minutes,absolute_minutes)
-    group_member_ids = {
-        int(character_id)
-        for group in WorldGroup.query.filter_by(lobby_id=lobby.id).all()
-        for character_id in (group.member_character_ids or [])
-        if str(character_id).isdigit()
-    }
-    character_query = LobbyCharacter.query.filter(
-        LobbyCharacter.lobby_id == lobby.id,
-        or_(
-            LobbyCharacter.time_active.is_(True),
-            LobbyCharacter.id.in_(group_member_ids) if group_member_ids else False,
-        ),
-    )
     updated_characters = []
-    for character in character_query.all():
+    for character in _world_time_character_query(lobby.id).all():
         character_data = dict(character.data or {})
         health = character_data.get('health')
         if not isinstance(health, dict):
@@ -664,6 +709,9 @@ def _complete_world_turn_if_ready(lobby):
         result = resolve_world_blood_loss(data)
         if result is None:
             continue
+        from app.services.action_journal import append_result
+        append_result(data,'world-blood-loss:'+str(uuid4()),'world_blood_loss','Кровопотеря: мировой ход',result,
+            outcome=f"{result['before']} → {result['after']}")
         character.data = data
         flag_modified(character, 'data')
         blood_loss.append({'character_id': character.id, 'character_name': character.name, **result})
@@ -874,6 +922,24 @@ def update_world_group_members(lobby_id, group_id, lobby):
     return jsonify(payload), 200
 
 
+@lobbies_bp.route('/<int:lobby_id>/world-groups/<int:group_id>', methods=['PATCH'])
+@jwt_required()
+@requires_gm
+def rename_world_group(lobby_id, group_id, lobby):
+    group = WorldGroup.query.filter_by(id=group_id, lobby_id=lobby_id).first()
+    if not group:
+        raise NotFoundError('Группа не найдена')
+    data = request.get_json(silent=True) or {}
+    name = data.get('name') if isinstance(data, dict) else None
+    if not isinstance(name, str) or not 1 <= len(name.strip()) <= 100:
+        raise ValidationError('Название группы должно содержать от 1 до 100 символов')
+    group.name = name.strip()
+    db.session.commit()
+    payload = _serialize_world_group(group)
+    socketio.emit('world_group_updated', payload, room=f'lobby_{lobby_id}')
+    return jsonify(payload), 200
+
+
 @lobbies_bp.route('/<int:lobby_id>/world-groups/<int:group_id>/turn-active', methods=['PATCH'])
 @jwt_required()
 @requires_gm
@@ -988,7 +1054,7 @@ def search_world_anomaly_field(lobby_id, group_id, lobby, participant):
         return jsonify({'error': 'You cannot act for this character'}), 403
     character_data = deepcopy(character.data or {})
     generation = _world_emission_generation(lobby)
-    state = _field_loot_state(field, character_data, generation)
+    state = _field_loot_state(field, character_data, generation, lobby_id)
     field['loot_state'] = state
 
     action = str(payload.get('action') or 'inspect').strip().lower()
@@ -1054,9 +1120,13 @@ def search_world_anomaly_field(lobby_id, group_id, lobby, participant):
                     0, CombatService._coerce_float(health.get('current'), 700) - field_damage,
                 )
         if success:
-            template = ItemTemplate.query.filter_by(
-                category='artifact', name=artifacts[artifact_index]['name'],
-            ).first()
+            found = artifacts[artifact_index]
+            if found.get('room_template_id'):
+                template = LobbyItemTemplate.query.filter_by(
+                    id=found['room_template_id'], lobby_id=lobby_id, category='artifact',
+                ).first()
+            else:
+                template = ItemTemplate.query.filter_by(category='artifact', name=found['name']).first()
             if not template:
                 return jsonify({'error': 'Artifact template is missing; run database migrations'}), 409
             inventory = character_data.setdefault('inventory', {})
@@ -1375,10 +1445,7 @@ def update_lobby_time(lobby_id, lobby):
     advance_weather(lobby,previous_absolute_minutes,next_absolute_minutes)
     updated_characters = list(portable_updated)
     if elapsed_seconds > 0:
-        for character in LobbyCharacter.query.filter_by(
-            lobby_id=lobby_id,
-            time_active=True,
-        ).all():
+        for character in _world_time_character_query(lobby_id).all():
             character_data = dict(character.data or {})
             health = character_data.get('health')
             if not isinstance(health, dict):
@@ -1437,6 +1504,8 @@ def _normalize_character_needs(health):
 
 
 def _resolve_character_day(health, effects, *, slept,character_data=None):
+    from app.services.effects import track_critical_exhaustion
+
     needs = _normalize_character_needs(health)
     missed = []
     missed_days = needs['missedDays']
@@ -1452,9 +1521,13 @@ def _resolve_character_day(health, effects, *, slept,character_data=None):
             from app.services.character_traits import background_is
             exhaustion_gain += missed_days[key]*(2 if key in {'food','water'} and background_is(character_data,'Повар') else 1)
     exhaustion = max(0, float(health.get('exhaustion') or 0))
+    track_critical_exhaustion(health, effects=effects)
     if slept:
         exhaustion -= math.floor(exhaustion / 2)
+        health['exhaustion'] = exhaustion
+        track_critical_exhaustion(health, effects=effects)
     health['exhaustion'] = min(10, exhaustion + exhaustion_gain)
+    track_critical_exhaustion(health, effects=effects)
     infection_blocked = any(
         effect.get('type') == 'infection_growth_block' and effect.get('active', True)
         for effect in effects
@@ -1560,8 +1633,7 @@ def start_lobby_rest(lobby_id, lobby):
     if not selected_ids:
         return jsonify({'error': 'Select at least one character'}), 400
 
-    all_characters = LobbyCharacter.query.filter_by(lobby_id=lobby_id).all()
-    characters = [character for character in all_characters if character.time_active]
+    characters = _world_time_character_query(lobby_id).all()
     existing_ids = {character.id for character in characters}
     if not selected_ids.issubset(existing_ids):
         return jsonify({'error': 'Rest participants must be active characters'}), 400
@@ -1799,9 +1871,16 @@ def unban_participant(lobby_id, lobby, user_id):
 @jwt_required()
 @requires_participant
 def get_lobby_characters(lobby_id, lobby, participant):
+    from app.services.character_roles import is_mutant
     characters = CharacterService.get_lobby_characters(lobby_id, participant.user_id)
     schema = CharacterSchema(many=True)
-    return jsonify(schema.dump(characters)), 200
+    active_ids = {character.id for character in _world_time_character_query(lobby_id).all()}
+    serialized = schema.dump(characters)
+    for character in serialized:
+        character['world_time_active'] = character['id'] in active_ids
+        if character['world_time_active'] and not is_mutant(character['data']):
+            character['listed_for_rest'] = True
+    return jsonify(serialized), 200
 
 @lobbies_bp.route('/<int:lobby_id>/characters', methods=['POST'])
 @jwt_required()
@@ -1872,6 +1951,29 @@ def world_factions_config(lobby_id,lobby):
     user_id=int(get_jwt_identity())
     if request.method=='GET':return jsonify(get_config(lobby,user_id)),200
     return jsonify(save_config(lobby,user_id,request.get_json(silent=True) or {})),200
+
+
+@lobbies_bp.route('/<int:lobby_id>/world-factions/characters/<int:character_id>')
+@jwt_required()
+@requires_participant
+def get_world_faction_character(lobby_id, lobby, participant, character_id):
+    from app.services.world_factions import character_affiliation
+    character = CharacterService.get_character(character_id, int(get_jwt_identity()))
+    if character.lobby_id != lobby_id:
+        raise NotFoundError('Персонаж не найден в этом мире')
+    return jsonify(character_affiliation(character)), 200
+
+
+@lobbies_bp.route('/<int:lobby_id>/world-factions/emblems')
+@jwt_required()
+@requires_participant
+def world_faction_emblems(lobby_id, lobby, participant):
+    from app.models import WorldFactionConfig
+    from app.services.world_factions_preset import ready_world_factions
+
+    config = db.session.get(WorldFactionConfig, lobby_id)
+    groups = [*(config.groups or [] if config else []), *ready_world_factions()['groups']]
+    return jsonify({'groups': list(dict.fromkeys(group['name'] for group in groups))}), 200
 
 
 @lobbies_bp.route('/<int:lobby_id>/world-factions/characters/<int:character_id>',methods=['PUT'])
@@ -1980,12 +2082,26 @@ def change_character_equipment_outside_combat(character_id):
         for location_id in {
             row.location_id for row in LocationCharacter.query.filter_by(character_id=character.id).all()
         }:
-            socketio.emit(
-                'combat_state_updated',
-                CombatService.get_state(location_id, lobby.gm_id),
+            emit_location_combat_state(CombatService.get_state(location_id, lobby.gm_id),
                 room=f"location_{location_id}",
             )
     return jsonify({'equipment_change': result, 'data': character.data_snapshot()}), 200
+
+
+@lobbies_bp.route('/characters/<int:character_id>/hands', methods=['POST'])
+@jwt_required()
+def change_character_hands(character_id):
+    from app.services.held_items import operation
+    from app.services.transaction import atomic_operation
+
+    user_id = int(get_jwt_identity())
+    character, actor, result = atomic_operation(operation)(character_id, user_id, request.get_json(silent=True) or {})
+    if result.get('quote'):
+        return jsonify({'hand_operation': result})
+    emit_character_update({'character_id': character.id, 'updates': {'data': character.data_snapshot()}, 'source': 'hands'})
+    for model in LocationCharacter.query.filter_by(character_id=character_id).all():
+        emit_location_combat_state(CombatService.get_state(model.location_id, user_id), room=f'location_{model.location_id}')
+    return jsonify({'hand_operation': result, 'data': character.data_snapshot()})
 
 
 @lobbies_bp.route('/characters/<int:character_id>/weapon-grip', methods=['POST'])
@@ -1996,9 +2112,14 @@ def change_character_weapon_grip(character_id):
     emit_character_update({'character_id':character.id,'updates':{'data':character.data_snapshot()},'source':'weapon_grip'})
     if actor:
         state = LocationCombatState.query.filter_by(location_id=actor.location_id).first()
-        socketio.emit('combat_state_updated', CombatService._serialize_state(actor.location,state), room=f'location_{actor.location_id}')
-    elif (request.get_json(silent=True) or {}).get('draw') and (character.data.get('equipment') or {}).get('belt'):
-        publish_character_appearance(character)
+        emit_location_combat_state(CombatService._serialize_state(actor.location,state), room=f'location_{actor.location_id}')
+    elif (request.get_json(silent=True) or {}).get('draw'):
+        placements = LocationCharacter.query.filter_by(character_id=character.id).all()
+        if (character.data.get('equipment') or {}).get('belt'):
+            publish_character_appearance(character, placements)
+        for model in placements:
+            emit_location_combat_state(CombatService.get_state(model.location_id, int(get_jwt_identity())),
+                          room=f'location_{model.location_id}')
     return jsonify({'grip_change':result,'data':character.data_snapshot()}), 200
 
 
@@ -2064,6 +2185,8 @@ def repair_character_equipment(character_id):
     payload = request.get_json(silent=True) or {}
     tool_path = payload.get('tool_path')
     target_path = payload.get('target_path')
+    if 'character_revision' in payload and (type(payload['character_revision']) is not int or payload['character_revision'] != character.revision):
+        return jsonify({'error': 'Снаряжение изменилось. Рассчитайте ремонт заново.'}), 409
     if not isinstance(tool_path, list) or not isinstance(target_path, list):
         return jsonify({'error': 'Нужно выбрать инструменты и предмет для ремонта'}), 400
     character_data = deepcopy(character.data or {})
@@ -2077,6 +2200,13 @@ def repair_character_equipment(character_id):
         templates = {
             item.id: item for item in ItemTemplate.query.filter(ItemTemplate.id.in_(template_ids)).all()
         } if template_ids else {}
+        if payload.get('preview') is True:
+            from app.services.equipment_repair import preview_equipment_repair
+            preview = preview_equipment_repair(character_data, tool, target,
+                tool_template=templates.get(int(tool.get('templateId'))) if str(tool.get('templateId') or '').isdigit() else None,
+                target_template=templates.get(int(target.get('templateId'))) if str(target.get('templateId') or '').isdigit() else None)
+            preview['character_revision'] = character.revision
+            return jsonify(preview)
         result = repair_equipment(
             character_data, tool_path, target_path,
             tool_template=templates.get(int(tool.get('templateId'))) if str(tool.get('templateId') or '').isdigit() else None,
@@ -2218,6 +2348,32 @@ def remove_character_addiction(lobby_id, character_id, addiction_key, lobby):
     })
     return jsonify({'data': character.data_snapshot()}), 200
 
+@lobbies_bp.route('/<int:lobby_id>/characters/<int:character_id>/temporary-modifiers', methods=['PATCH'])
+@jwt_required()
+@requires_gm
+def edit_temporary_modifier(lobby_id, character_id, lobby):
+    from app.services.effects import change_temporary_modifier
+
+    character = LobbyCharacter.query.filter_by(id=character_id, lobby_id=lobby_id).first()
+    if not character:
+        raise NotFoundError('Персонаж не найден')
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        raise ValidationError('Выберите модификатор')
+    revision = payload.get('character_revision')
+    if type(revision) is not int or revision != character.revision:
+        raise ConflictError('Лист изменился. Выберите модификатор заново')
+    data = deepcopy(character.data or {})
+    change_temporary_modifier(data, payload.get('collection'), payload.get('index'),
+                              payload.get('operation'), payload.get('changes'))
+    character.data = data
+    flag_modified(character, 'data')
+    db.session.commit()
+    snapshot = character.data_snapshot()
+    emit_character_update({'character_id': character.id, 'updates': {'data': snapshot}, 'source': 'gm_temporary_modifier'})
+    return jsonify({'data': snapshot}), 200
+
+
 @lobbies_bp.route('/characters/<int:character_id>', methods=['DELETE'])
 @jwt_required()
 def delete_character(character_id):
@@ -2286,9 +2442,7 @@ def delete_character(character_id):
         combat_state = combat_states.get(location_id)
         if combat_state:
             location = db.session.get(Location, location_id)
-            socketio.emit(
-                'combat_state_updated',
-                CombatService._serialize_state(location, combat_state),
+            emit_location_combat_state(CombatService._serialize_state(location, combat_state),
                 room=f"location_{location_id}",
             )
     return jsonify({'message': 'Character deleted'}), 200
@@ -2523,7 +2677,8 @@ def get_lobby_templates(lobby_id, lobby, participant):
 
     from app.services.equipment_catalog import canonical_catalog_templates
     global_templates = canonical_catalog_templates(query_global.all())
-    local_templates = query_local.all()
+    from app.services.equipment_catalog import retired_catalog_template
+    local_templates = [template for template in query_local.all() if not retired_catalog_template(template)]
 
     global_schema = ItemTemplateSchema(many=True)
     local_schema = LobbyItemTemplateSchema(many=True)
@@ -2624,6 +2779,24 @@ def repay_character_creation_debt(lobby_id,character_id,lobby):
     return jsonify({'data':character.data_snapshot()})
 
 
+@lobbies_bp.route('/<int:lobby_id>/templates/<int:template_id>/rules', methods=['GET'])
+@jwt_required()
+@requires_participant
+def get_lobby_item_rules(lobby_id, lobby, participant, template_id):
+    from app.services.lobby_template_versions import resolve_version, LOCAL_OFFSET
+    item = {'templateId': template_id + LOCAL_OFFSET}
+    if 'version' in request.args:
+        value = request.args.get('version', type=int)
+        if value is None or value <= 0:
+            raise ValidationError('Выберите сохранённую версию правил предмета')
+        item['templateVersion'] = value
+    template = resolve_version(item, lobby_id)
+    if template is None:
+        raise NotFoundError('Сохранённые правила предмета отсутствуют в этой комнате')
+    return jsonify({**LobbyItemTemplateSchema().dump(template), 'id': template_id + LOCAL_OFFSET,
+                    'templateVersion': template.template_version, 'source': 'local'})
+
+
 @lobbies_bp.route('/<int:lobby_id>/templates', methods=['POST'])
 @jwt_required()
 @requires_gm
@@ -2639,6 +2812,9 @@ def create_lobby_template(lobby_id, lobby):
         **validated_data
     )
     db.session.add(template)
+    db.session.flush()
+    from app.services.lobby_template_versions import save_version
+    save_version(template)
     db.session.commit()
     return jsonify(schema.dump(template)), 201
 
@@ -2647,16 +2823,20 @@ def create_lobby_template(lobby_id, lobby):
 @jwt_required()
 @requires_gm
 def update_lobby_template(lobby_id, lobby, template_id):
-    template = LobbyItemTemplate.query.filter_by(id=template_id, lobby_id=lobby_id).first_or_404()
+    template = LobbyItemTemplate.query.filter_by(id=template_id, lobby_id=lobby_id).with_for_update().first_or_404()
     data = request.get_json()
     schema = LobbyItemTemplateSchema(partial=True)
+    schema.item_category = template.category
     validated_data = schema.load(data)
     validate_custom_consumable(
         validated_data.get('category', template.category),
         validated_data.get('attributes', template.attributes),
     )
+    from app.services.lobby_template_versions import save_version
+    save_version(template)
     for key, value in validated_data.items():
         setattr(template, key, value)
+    save_version(template)
     db.session.commit()
     return jsonify(schema.dump(template))
 
@@ -2665,10 +2845,71 @@ def update_lobby_template(lobby_id, lobby, template_id):
 @jwt_required()
 @requires_gm
 def delete_lobby_template(lobby_id, lobby, template_id):
-    template = LobbyItemTemplate.query.filter_by(id=template_id, lobby_id=lobby_id).first_or_404()
+    template = LobbyItemTemplate.query.filter_by(id=template_id, lobby_id=lobby_id).with_for_update().first_or_404()
+    from app.services.lobby_template_versions import save_version
+    save_version(template)
     db.session.delete(template)
     db.session.commit()
     return '', 204
+
+
+@lobbies_bp.route('/<int:lobby_id>/templates/transfer', methods=['GET','POST'])
+@jwt_required()
+@requires_gm
+def transfer_lobby_templates(lobby_id,lobby):
+    from app.services.template_transfer import export_templates,validated_package,import_templates
+    if request.method=='GET':return jsonify(export_templates(lobby_id))
+    payload=request.get_json()
+    if not isinstance(payload,dict) or set(payload)!={'package','preview'} or type(payload['preview']) is not bool:
+        raise ValidationError('Укажите файл шаблонов и режим предварительного просмотра')
+    if payload['preview']:
+        groups=validated_package(payload['package'])
+        return jsonify({'templates':[{'name':g['versions'][-1]['snapshot']['name'],
+            'category':g['versions'][-1]['snapshot']['category'],'versions':len(g['versions']),
+            'active':g['active']} for g in groups]})
+    try:
+        result=import_templates(lobby_id,int(get_jwt_identity()),payload['package'])
+        db.session.commit()
+    except Exception:
+        db.session.rollback();raise
+    return jsonify(result)
+
+
+@lobbies_bp.route('/characters/<int:character_id>/transfer', methods=['GET','POST'])
+@jwt_required()
+def transfer_character_sheet(character_id):
+    from app.services.template_transfer import export_character,preview_character,bind_character
+    user_id=int(get_jwt_identity())
+    character=CharacterService.get_character(character_id,user_id)
+    if request.method=='GET':return jsonify(export_character(character))
+    CharacterService.check_access(character,user_id,edit=True)
+    payload=request.get_json()
+    if not isinstance(payload,dict) or payload.get('action') not in {'preview','import'}:
+        raise ValidationError('Выберите предварительный просмотр или импорт листа')
+    if payload['action']=='preview':
+        if set(payload)!={'action','package'}:raise ValidationError('Некорректные параметры предварительного просмотра')
+        return jsonify(preview_character(character.lobby_id,payload['package']))
+    if set(payload)!={'action','package','bindings','character_revision'} or type(payload['character_revision']) is not int or payload['character_revision']!=character.revision:
+        raise ConflictError('Лист изменился. Откройте импорт заново')
+    data=bind_character(character.lobby_id,payload['package'],payload['bindings'])
+    # Импорт содержимого листа не меняет роль созданного в комнате персонажа.
+    if data.get('basic') is None:
+        data['basic'] = {}
+    if not isinstance(data['basic'], dict):
+        raise ValidationError('Основные сведения листа должны быть объектом')
+    original_basic = character.data.get('basic')
+    for target, source in ((data, character.data),
+                           (data['basic'], original_basic if isinstance(original_basic, dict) else {})):
+        for key in ('is_npc', 'character_type'):
+            if key in source:
+                target[key] = source[key]
+            else:
+                target.pop(key, None)
+    data['_revision']=payload['character_revision'];data['_character_id']=character.id
+    updates={'data':data}
+    result=CharacterService.update_character(character_id,user_id,updates,template_import=True)
+    publish_character_save(result,updates,user_id)
+    return jsonify({'data':result.character.data_snapshot()})
 
 # ========== L O C A T I O N S   E N D P O I N T S ==========
 
@@ -3222,7 +3463,7 @@ def attempt_object_lock(lobby_id,object_id,lobby,participant):
         else:
             socketio.emit('location_object_updated',{'location_id':obj.location_id,'object':LocationObjectSchema().dump(obj)},room=f'location_{obj.location_id}')
         if LocationCombatState.query.filter_by(location_id=obj.location_id,status='active').first():
-            socketio.emit('combat_state_updated',CombatService.get_state(obj.location_id,participant.user_id),room=f'location_{obj.location_id}')
+            emit_location_combat_state(CombatService.get_state(obj.location_id,participant.user_id),room=f'location_{obj.location_id}')
     return jsonify({'operation':result,'data':character.data_snapshot(),
         'object':stashes.project(obj,participant.user_id,reveal_locked=participant.user_id==lobby.gm_id)})
 
@@ -3263,6 +3504,11 @@ def update_location_object(lobby_id, object_id, lobby, participant):
     if not isinstance(data, dict):
         raise ValidationError('Object update must be an object')
     properties = data.get('properties') if isinstance(data.get('properties'), dict) else {}
+    from app.services.location_radiation import ASSET_RADIATION, validate_source
+    if ASSET_RADIATION in properties:
+        if participant.user_id != lobby.gm_id:
+            raise PermissionDenied('Настраивать источник радиации может только ГМ')
+        validate_source(properties)
     if {'stash_mask','stash_compartment','stash_contents','stash_character_ids'} & properties.keys():
         raise ValidationError('Используйте действие маскировки тайника')
     if stashes.buried(obj) and participant.user_id!=lobby.gm_id:
@@ -3302,6 +3548,11 @@ def update_location_object(lobby_id, object_id, lobby, participant):
         if 'is_open' in properties:
             if type(properties['is_open']) is not bool:
                 raise ValidationError('is_open must be a boolean')
+            from app.services.location_navigation import opening_has_infill
+            if not properties['is_open'] and opening_has_infill({
+                'type': obj.type, 'properties': {**(obj.properties or {}), **properties},
+            }) is False:
+                raise ValidationError('Проём пуст, его нельзя закрыть')
             actor_id = data.get('actor_character_id')
             if actor_id is not None or not is_gm:
                 if type(actor_id) is not int:
@@ -3327,6 +3578,9 @@ def update_location_object(lobby_id, object_id, lobby, participant):
                     raise ValidationError('Чтобы достать люк снизу, нужна лестница')
                 if not is_gm and (obj.properties or {}).get('gm_hidden'):
                     raise PermissionDenied('Hidden hatch cannot be used')
+            if obj.type == 'window' and properties['is_open'] and 'has_glass' not in properties \
+                    and 'has_glass' not in (obj.properties or {}) and opening_has_infill(obj):
+                properties['has_glass'] = True
     if obj.type in {'ceiling_bulb', 'wall_bulb'} and participant.user_id != lobby.gm_id:
         raise PermissionDenied('Only GM can edit electric fixtures')
     if 'is_lit' in properties:
@@ -3379,6 +3633,8 @@ def update_location_object(lobby_id, object_id, lobby, participant):
     if obj.type=='anomaly' and (obj.properties or {}).get('gm_hidden'):
         from app.services.weather_rules import should_reveal
         if should_reveal(location,obj):obj.properties={**obj.properties,'gm_hidden':False}
+    from app.services.character_stealth import refresh_geometry
+    visibility_changed = refresh_geometry(location.id)
     db.session.commit()
 
     if {'stash_mask','stash_compartment'} & (obj.properties or {}).keys():
@@ -3386,6 +3642,9 @@ def update_location_object(lobby_id, object_id, lobby, participant):
     else:
         socketio.emit('location_object_updated', {'location_id':location.id,'object':LocationObjectSchema().dump(obj)},
                       room=f'location_{location.id}')
+    if visibility_changed:
+        emit_location_combat_state(CombatService.get_state(location.id, participant.user_id),
+                                  room=f'location_{location.id}')
     return jsonify(stashes.project(obj,participant.user_id,reveal_locked=participant.user_id==lobby.gm_id)), 200
 
 
@@ -3420,7 +3679,9 @@ def manage_location_teams(lobby_id, location_id):
             target.team_color = team_color or None
         db.session.commit()
         socketio.emit('location_teams_updated', {'location_id': location_id}, room=f"location_{location_id}")
-    return jsonify({'characters': [{'location_character_id': item.id, 'character_id': item.character_id, 'name': CombatService._display_name(item.character) or '', 'team_name': item.team_name, 'team_color': item.team_color} for item in characters]})
+    from app.services.location_visibility import visible_ids
+    visible = visible_ids(characters, user_id)
+    return jsonify({'characters': [{'location_character_id': item.id, 'character_id': item.character_id, 'name': CombatService._display_name(item.character) or '', 'team_name': item.team_name, 'team_color': item.team_color} for item in characters if item.id in visible]})
 
 
 @lobbies_bp.route('/<int:lobby_id>/locations/<int:location_id>/spawn_character', methods=['POST'])
@@ -3592,6 +3853,7 @@ def spawn_character_in_location(lobby_id, location_id):
             'gm_hidden': bool(loc_char.gm_hidden),
             'is_mutant': CombatService._is_mutant_character(character.data or {}),
             'mutant_type': CombatService._mutant_profile_name(character.data),
+            'mutant_variant': CombatService._mutant_variant_name(character.data),
             'is_npc': is_npc(character),
             **({'appearance': appearance} if not loc_char.gm_hidden and (appearance :=
                 public_character_appearance(character.data)) else {}),
@@ -3613,8 +3875,7 @@ def spawn_character_in_location(lobby_id, location_id):
             }, room=f'location_{location_id}')
     state_snapshot = CombatService._movement_idle_snapshot(location_id, user_id, bool(existing))
     if state_snapshot:
-        socketio.emit(
-            'combat_state_updated', state_snapshot,
+        emit_location_combat_state(state_snapshot,
             room=f"location_{location_id}",
         )
 
@@ -3724,9 +3985,7 @@ def remove_character_from_location(
         room=f"location_{location_id}",
     )
     if combat_state or removed_artifact_source:
-        socketio.emit(
-            'combat_state_updated',
-            CombatService.get_state(location_id, lobby.gm_id),
+        emit_location_combat_state(CombatService.get_state(location_id, lobby.gm_id),
             room=f"location_{location_id}",
         )
 
@@ -3783,12 +4042,15 @@ def change_character_posture_outside_combat(
     if target_posture == location_character.posture:
         return jsonify({'error': 'Character is already in this posture'}), 400
 
+    previous_posture = location_character.posture
     location_character.posture = target_posture
     location_character.prone_on_back = False
     location_character.weapon_braced = False
     location_character.braced_weapon_index = None
     if target_posture == 'standing':
         location_character.cover_object_id = None
+    from app.services.character_stealth import check_after_motion
+    check_after_motion(location_character, previous_posture=previous_posture)
     db.session.commit()
 
     payload = {
@@ -3796,11 +4058,13 @@ def change_character_posture_outside_combat(
         'character_id': character_id,
         'posture': target_posture,
     }
-    socketio.emit(
+    emit_location_actor_event(
         'location_character_posture_updated',
         payload,
         room=f"location_{location_id}",
     )
+    if getattr(location_character, '_stealth_changed', False):
+        emit_location_combat_state(CombatService.get_state(location_id, user_id), room=f'location_{location_id}')
     return jsonify(payload), 200
 
 
@@ -3858,8 +4122,9 @@ def change_character_visual_pose(lobby_id, location_id, character_id, lobby, par
 @requires_participant
 def transfer_location_item(lobby_id, object_id, lobby, participant):
     from app.services import stashes
+    request_payload = request.get_json() or {}
     character, obj, deleted = ContainerTransferService.transfer(
-        lobby_id, object_id, participant.user_id, request.get_json() or {},
+        lobby_id, object_id, participant.user_id, request_payload,
     )
     emit_character_update({'character_id': character.id, 'updates': {'data': character.data}, 'source': 'container_transfer'})
     payload = None if deleted else stashes.project(obj,participant.user_id,reveal_locked=participant.user_id==lobby.gm_id)
@@ -3870,6 +4135,9 @@ def transfer_location_item(lobby_id, object_id, lobby, participant):
                       {'location_id': obj.location_id, 'object_id': object_id,
                        'object':None if deleted else LocationObjectSchema().dump(obj)},
                       room=f'location_{obj.location_id}')
+    if request_payload.get('item_path', [])[:2] == ['inventory', 'held']:
+        emit_location_combat_state(CombatService.get_state(obj.location_id, participant.user_id),
+                      room=f'location_{obj.location_id}')
     return jsonify({'data': character.data_snapshot(), 'object': payload, 'deleted': deleted}), 200
 
 
@@ -3879,16 +4147,18 @@ def transfer_location_item(lobby_id, object_id, lobby, participant):
 def drop_location_item(lobby_id, location_id, lobby, participant):
     from app.services.portable_lights import glow
 
+    request_payload = request.get_json() or {}
     character, obj, created = ContainerTransferService.drop(
-        lobby_id, location_id, participant.user_id, request.get_json() or {},
+        lobby_id, location_id, participant.user_id, request_payload,
     )
     emit_character_update({'character_id': character.id, 'updates': {'data': character.data}, 'source': 'drop_item'})
     payload = LocationObjectSchema().dump(obj)
     socketio.emit('location_object_created' if created else 'location_object_updated',
                   {'location_id': location_id, 'object': payload}, room=f'location_{location_id}')
-    if any(glow(item) and (item.get('glowState') or {}).get('remaining_seconds', 0) > 0
+    if request_payload.get('item_path', [])[:2] == ['inventory', 'held'] or any(
+           glow(item) and (item.get('glowState') or {}).get('remaining_seconds', 0) > 0
            for item in (obj.properties or {}).get('contents', [])):
-        socketio.emit('combat_state_updated', CombatService.get_state(location_id, participant.user_id),
+        emit_location_combat_state(CombatService.get_state(location_id, participant.user_id),
                       room=f'location_{location_id}')
     return jsonify({'data': character.data_snapshot(), 'object': payload, 'created': created}), 200
 
@@ -3931,6 +4201,28 @@ def operate_portable_station(lobby_id,location_id,lobby,participant):
     return jsonify({'data':character.data_snapshot(),'object':serialized,'created':created})
 
 
+@lobbies_bp.route('/<int:lobby_id>/locations/<int:location_id>/stations/<int:object_id>/repair', methods=['GET', 'POST'])
+@jwt_required()
+@requires_participant
+def repair_at_station(lobby_id, location_id, object_id, lobby, participant):
+    from app.services import station_repair
+    user_id = participant.user_id
+    if request.method == 'GET':
+        return jsonify(station_repair.options(
+            lobby_id, location_id, object_id, user_id, request.args.get('character_id', type=int),
+        ))
+    character, obj, result = station_repair.perform(
+        lobby_id, location_id, object_id, user_id, request.get_json() or {},
+    )
+    serialized = LocationObjectSchema().dump(obj)
+    if not result.get('replayed'):
+        emit_character_update({'character_id': character.id,
+            'updates': {'data': character.data_snapshot()}, 'source': 'station_repair'})
+        socketio.emit('location_object_updated', {'location_id': location_id, 'object': serialized},
+                      room=f'location_{location_id}')
+    return jsonify({'result': result, 'object': serialized})
+
+
 @lobbies_bp.route('/<int:lobby_id>/locations/<int:location_id>/crafted-covers', methods=['POST'])
 @jwt_required()
 @requires_participant
@@ -3954,7 +4246,7 @@ def operate_trap(lobby_id,location_id,lobby,participant):
     publish(location_id,result['trap_ids'])
     publish_stashes(location_id,result.get('stash_ids',[]))
     publish_effects(result)
-    socketio.emit('combat_state_updated',CombatService.get_state(location_id,lobby.gm_id),room=f'location_{location_id}')
+    emit_location_combat_state(CombatService.get_state(location_id,lobby.gm_id),room=f'location_{location_id}')
     emit_character_update({'character_id':character.id,'updates':{'data':character.data_snapshot()},'source':'trap'})
     return jsonify({'data':character.data_snapshot(),'result':result})
 
@@ -4050,6 +4342,14 @@ def update_lobby_time_plan(lobby_id,plan_id,lobby,participant):
     return jsonify(save_plan(lobby,plan_id,participant.user_id,request.get_json() or {})),200
 
 
+@lobbies_bp.route('/<int:lobby_id>/time-plans/<int:plan_id>', methods=['DELETE'])
+@jwt_required()
+@requires_participant
+def delete_lobby_time_plan(lobby_id,plan_id,lobby,participant):
+    from app.services.time_planning import delete_plan
+    return jsonify(delete_plan(lobby,plan_id,participant.user_id,request.get_json(silent=True) or {})),200
+
+
 @lobbies_bp.route('/<int:lobby_id>/time-plans/<int:plan_id>/review', methods=['POST'])
 @jwt_required()
 @requires_participant
@@ -4088,7 +4388,7 @@ def operate_auto_injector(character_id):
     character,actor,result=operate(character_id,user_id,request.get_json(silent=True) or {})
     emit_character_update({'character_id':character.id,'updates':{'data':character.data_snapshot()},'source':'auto_injector'},
         snapshot_projector=_public_medical_character_snapshot)
-    if actor:socketio.emit('combat_state_updated',CombatService.get_state(actor.location_id,user_id),room=f'location_{actor.location_id}')
+    if actor:emit_location_combat_state(CombatService.get_state(actor.location_id,user_id),room=f'location_{actor.location_id}')
     return jsonify({'data':_public_medical_character_snapshot(character.data_snapshot()),'operation':result}),200
 
 
@@ -4100,7 +4400,7 @@ def operate_belt_attachment(character_id):
     character,actor,result=operate(character_id,user_id,request.get_json(silent=True) or {})
     emit_character_update({'character_id':character.id,'updates':{'data':character.data_snapshot()},'source':'belt_attachment'},
         snapshot_projector=_public_medical_character_snapshot)
-    if actor:socketio.emit('combat_state_updated',CombatService.get_state(actor.location_id,user_id),room=f'location_{actor.location_id}')
+    if actor:emit_location_combat_state(CombatService.get_state(actor.location_id,user_id),room=f'location_{actor.location_id}')
     else:publish_character_appearance(character)
     return jsonify({'data':_public_medical_character_snapshot(character.data_snapshot()),'operation':result}),200
 
@@ -4138,16 +4438,17 @@ def apply_medical_procedure(character_id):
             'source': 'medical_procedure',
         }, snapshot_projector=_public_medical_character_snapshot)
     for posture_update in operation.posture_updates:
-        socketio.emit('location_character_posture_updated', posture_update,
+        emit_location_actor_event('location_character_posture_updated', posture_update,
                       room=f"location_{posture_update['location_id']}")
     location_id = payload.get('combat_location_id')
     if payload.get('auto_injector_payment'):
         placement=LocationCharacter.query.join(LocationCombatState,LocationCombatState.location_id==LocationCharacter.location_id).filter(
             LocationCharacter.character_id==character_id,LocationCombatState.status=='active').first()
         location_id=placement.location_id if placement else None
+    location_id = location_id or (operation.result.get('consumable') or {}).get('sound_location_id')
     if type(location_id) is int:
         state = CombatService.get_state(location_id, user_id)
-        socketio.emit('combat_state_updated', state, room=f'location_{location_id}')
+        emit_location_combat_state(state, room=f'location_{location_id}')
     return jsonify({
         'actor_data': _public_medical_character_snapshot(operation.actor.data_snapshot()),
         'target_data': _public_medical_character_snapshot(operation.target.data_snapshot()),
@@ -4168,12 +4469,12 @@ def apply_general_consumable(character_id):
         'source': 'general_consumable',
     })
     for posture_update in operation.posture_updates:
-        socketio.emit('location_character_posture_updated', posture_update,
+        emit_location_actor_event('location_character_posture_updated', posture_update,
                       room=f"location_{posture_update['location_id']}")
-    location_id = payload.get('combat_location_id')
+    location_id = payload.get('combat_location_id') or (operation.result.get('consumable') or {}).get('sound_location_id')
     if type(location_id) is int:
         state = CombatService.get_state(location_id, int(get_jwt_identity()))
-        socketio.emit('combat_state_updated', state, room=f'location_{location_id}')
+        emit_location_combat_state(state, room=f'location_{location_id}')
     return jsonify({
         'data': operation.character.data_snapshot(),
         'consumable_result': operation.result,
@@ -4242,6 +4543,8 @@ def change_character_facing_outside_combat(
         return jsonify({'error': 'Choose a facing direction'}), 400
     location_character.facing_x = facing_x
     location_character.facing_y = facing_y
+    from app.services.character_stealth import check_after_motion
+    check_after_motion(location_character)
     db.session.commit()
     result = {
         'location_id': location_id,
@@ -4249,7 +4552,9 @@ def change_character_facing_outside_combat(
         'facing_x': facing_x,
         'facing_y': facing_y,
     }
-    socketio.emit('location_character_facing_updated', result, room=f"location_{location_id}")
+    emit_location_actor_event('location_character_facing_updated', result, room=f"location_{location_id}")
+    if getattr(location_character, '_stealth_changed', False):
+        emit_location_combat_state(CombatService.get_state(location_id, user_id), room=f'location_{location_id}')
     return jsonify(result), 200
 
 
@@ -4289,11 +4594,11 @@ def change_body_transport(lobby_id, location_id, character_id, lobby, participan
     for placed in (actor, target):
         emit_character_update({'character_id': placed.character_id,
                                'updates': {'data': placed.character.data_snapshot()}, 'source': 'body_transport'})
-        socketio.emit('character_moved', {'character_id': placed.character_id, 'x': placed.pos_x, 'y': placed.pos_y,
+        emit_location_actor_event('character_moved', {'character_id': placed.character_id, 'x': placed.pos_x, 'y': placed.pos_y,
                                          **CombatService.physical_position(placed), 'movement_cost': 0},
                       room=f'location_{location_id}')
     state = CombatService.get_state(location_id, participant.user_id)
-    socketio.emit('combat_state_updated', state, room=f'location_{location_id}')
+    emit_location_combat_state(state, room=f'location_{location_id}')
     return jsonify({'state': state, 'action_points': cost}), 200
 
 
@@ -4424,7 +4729,7 @@ def treat_incapacitated_location_character(
             'updated_by': participant.user_id,
         },
     )
-    socketio.emit('combat_state_updated', CombatService.get_state(location_id, lobby.gm_id), room=f'location_{location_id}')
+    emit_location_combat_state(CombatService.get_state(location_id, lobby.gm_id), room=f'location_{location_id}')
     return jsonify({'actor_data': actor_result.character.data_snapshot(), 'target_data': target.character.data_snapshot(), 'consumable_result': use_result}), 200
 
 
@@ -4562,7 +4867,7 @@ def create_character_interaction(lobby_id, location_id, lobby, participant):
                     },
                 )
         state = CombatService.get_state(location_id, participant.user_id)
-        socketio.emit('combat_state_updated', state, room=f"location_{location_id}")
+        emit_location_combat_state(state, room=f"location_{location_id}")
         if result['kind'] == 'trade':
             socketio.emit('action_journal_updated', {'lobby_id':lobby_id}, room=f'lobby_{lobby_id}')
     return jsonify(result), 201
@@ -4607,7 +4912,7 @@ def respond_character_interaction(lobby_id, request_id, lobby, participant):
                     },
                 )
         state = CombatService.get_state(result['location_id'], participant.user_id)
-        socketio.emit('combat_state_updated', state, room=f"location_{result['location_id']}")
+        emit_location_combat_state(state, room=f"location_{result['location_id']}")
         if result['kind'] == 'trade':
             socketio.emit('action_journal_updated', {'lobby_id':lobby_id}, room=f'lobby_{lobby_id}')
     return jsonify(result), 200
@@ -4658,6 +4963,29 @@ def start_character_treatment(lobby_id, request_id, lobby, participant):
 def get_location_combat_state(lobby_id, location_id, lobby, participant):
     state = CombatService.get_state(location_id, participant.user_id)
     return jsonify(state), 200
+
+
+@lobbies_bp.route('/<int:lobby_id>/locations/<int:location_id>/combat/cover/<int:actor_id>/<int:target_id>', methods=['GET'])
+@jwt_required()
+@requires_participant
+def preview_combat_cover(lobby_id, location_id, actor_id, target_id, lobby, participant):
+    from app.services.character_stealth import hidden_from
+
+    if not Location.query.filter_by(id=location_id, lobby_id=lobby_id).first():
+        raise NotFoundError('Подлокация не найдена')
+    actor = LocationCharacter.query.filter_by(location_id=location_id, id=actor_id).first()
+    if not actor:
+        raise NotFoundError('Персонаж отсутствует на подлокации')
+    is_gm = lobby.gm_id == participant.user_id
+    if not CombatService._can_end_turn_for_character(actor, participant.user_id, is_gm=is_gm):
+        raise PermissionDenied('Вы не управляете персонажем')
+    target = LocationCharacter.query.filter_by(location_id=location_id, character_id=target_id).order_by(
+        LocationCharacter.id.desc(),
+    ).first()
+    if not target or target.id == actor.id or (target.gm_hidden and not is_gm) or hidden_from(target, actor):
+        raise NotFoundError('Цель не найдена')
+    cover = CombatService._cover_analysis(location_id, actor, target)
+    return jsonify({'targetable':cover['targetable'], 'blocked_zones':CombatService._aimed_blocked_zones(target, cover)})
 
 
 def _combat_start_request_payload(start_request):
@@ -4743,7 +5071,7 @@ def _publish_object_fire_updates(location_id, events):
 
 
 def _publish_combat_start(lobby_id, location_id, gm_id, state):
-    socketio.emit('combat_state_updated', state, room=f"location_{location_id}")
+    emit_location_combat_state(state, room=f"location_{location_id}")
     _publish_location_character_snapshots(location_id)
     _publish_detonations(lobby_id, location_id, gm_id, state.get('detonations') or [])
     participants = [
@@ -4909,7 +5237,7 @@ def end_location_combat_turn(lobby_id, location_id, lobby, participant):
             f"\u0443\u0440\u043e\u043d {anomaly.get('damage', 0)}.",
             username='\u0410\u043d\u043e\u043c\u0430\u043b\u0438\u044f',
         )
-    socketio.emit('combat_state_updated', state, room=f"location_{location_id}")
+    emit_location_combat_state(state, room=f"location_{location_id}")
     _publish_object_fire_updates(location_id,state.get('area_updates') or [])
     _publish_location_character_snapshots(location_id)
     _publish_detonations(lobby_id, location_id, participant.user_id, state.get('detonations') or [])
@@ -4925,7 +5253,7 @@ def decide_explosion_target(lobby_id, location_id, event_id, actor_id, lobby):
     if location.lobby_id!=lobby_id:
         raise NotFoundError('Location not found')
     state=decide(location_id,lobby.gm_id,event_id,actor_id,(request.get_json() or {}).get('choice'))
-    socketio.emit('combat_state_updated',state,room=f'location_{location_id}')
+    emit_location_combat_state(state,room=f'location_{location_id}')
     _publish_location_character_snapshots(location_id)
     _publish_detonations(lobby_id,location_id,lobby.gm_id,state.get('detonations') or [])
     return jsonify(state),200
@@ -4943,7 +5271,7 @@ def add_location_combat_participant(
     state = CombatService.add_combat_participant(
         location_id, lobby.gm_id, location_character_id,
     )
-    socketio.emit('combat_state_updated', state, room=f'location_{location_id}')
+    emit_location_combat_state(state, room=f'location_{location_id}')
     return jsonify(state), 200
 
 
@@ -4964,7 +5292,7 @@ def remove_location_combat_participant(
         lobby.gm_id,
         location_character_id,
     )
-    socketio.emit('combat_state_updated', state, room=f"location_{location_id}")
+    emit_location_combat_state(state, room=f"location_{location_id}")
     _publish_location_character_snapshots(location_id)
     return jsonify(state), 200
 
@@ -5062,7 +5390,7 @@ def apply_location_gm_event(lobby_id, location_id, lobby):
             },
         )
     state = CombatService.get_state(location_id, lobby.gm_id)
-    socketio.emit('combat_state_updated', state, room=f"location_{location_id}")
+    emit_location_combat_state(state, room=f"location_{location_id}")
     names = ', '.join(item['name'] or 'Персонаж' for item in changed)
     event_label = f"Стресс {amount:+d}" if event_type == 'stress' else f"Падение с {height_meters:g} м"
     fall_lines = []
@@ -5122,7 +5450,7 @@ def resolve_location_stress_effect(lobby_id, location_id, lobby):
     )
     db.session.commit()
     state = CombatService.get_state(location_id, lobby.gm_id)
-    socketio.emit('combat_state_updated', state, room=f"location_{location_id}")
+    emit_location_combat_state(state, room=f"location_{location_id}")
     emit_character_update(
         {
             'character_id': loc_char.character.id,
@@ -5157,7 +5485,7 @@ def adjust_location_character_stress(lobby_id, location_id, character_id, lobby)
     )
     db.session.commit()
     state = CombatService.get_state(location_id, lobby.gm_id)
-    socketio.emit('combat_state_updated', state, room=f"location_{location_id}")
+    emit_location_combat_state(state, room=f"location_{location_id}")
     emit_character_update(
         {
             'character_id': loc_char.character.id,
@@ -5195,8 +5523,7 @@ def adjust_character_stress(lobby_id, character_id, lobby):
     for location_id in {
         row.location_id for row in LocationCharacter.query.filter_by(character_id=character.id).all()
     }:
-        socketio.emit(
-            'combat_state_updated', CombatService.get_state(location_id, lobby.gm_id),
+        emit_location_combat_state(CombatService.get_state(location_id, lobby.gm_id),
             room=f'location_{location_id}',
         )
     return jsonify({'stress': result, 'data': character.data_snapshot()}), 200
@@ -5222,7 +5549,7 @@ def restore_player_character_by_gm(lobby_id,character_id,lobby):
             **row,'id':character.id,'pos_x':model.pos_x,'pos_y':model.pos_y,
             'hp_zones':model.hp_zones,'effects':model.effects,
         }},room=f'location_{model.location_id}')
-        socketio.emit('combat_state_updated',state,room=f'location_{model.location_id}')
+        emit_location_combat_state(state,room=f'location_{model.location_id}')
     return jsonify({'data':character.data_snapshot()}),200
 
 
@@ -5245,12 +5572,11 @@ def heal_character_by_gm(lobby_id, character_id, lobby):
         'source': 'gm_full_heal',
     })
     for update in posture_updates:
-        socketio.emit('location_character_posture_updated', update, room=f"location_{update['location_id']}")
+        emit_location_actor_event('location_character_posture_updated', update, room=f"location_{update['location_id']}")
     for location_id in {
         row.location_id for row in LocationCharacter.query.filter_by(character_id=character.id).all()
     }:
-        socketio.emit(
-            'combat_state_updated', CombatService.get_state(location_id, lobby.gm_id),
+        emit_location_combat_state(CombatService.get_state(location_id, lobby.gm_id),
             room=f'location_{location_id}',
         )
     return jsonify({'data': character.data_snapshot()}), 200
@@ -5274,7 +5600,7 @@ def reserve_location_combat_reaction(lobby_id, location_id, lobby, participant):
         help_action_label=data.get('help_action_label', ''),
         help_skill_path=data.get('help_skill_path', ''),
     )
-    socketio.emit('combat_state_updated', state, room=f"location_{location_id}")
+    emit_location_combat_state(state, room=f"location_{location_id}")
     return jsonify(state), 200
 
 
@@ -5288,7 +5614,7 @@ def request_location_combat_reaction(lobby_id, location_id, lobby, participant):
         participant.user_id,
         data.get('location_character_id'),
     )
-    socketio.emit('combat_state_updated', state, room=f"location_{location_id}")
+    emit_location_combat_state(state, room=f"location_{location_id}")
     return jsonify(state), 200
 
 
@@ -5302,7 +5628,7 @@ def resolve_location_combat_reaction(lobby_id, location_id, lobby):
         lobby.gm_id,
         data.get('approve') is True,
     )
-    socketio.emit('combat_state_updated', state, room=f"location_{location_id}")
+    emit_location_combat_state(state, room=f"location_{location_id}")
     return jsonify(state), 200
 
 
@@ -5323,10 +5649,10 @@ def resolve_location_opportunity_attack(lobby_id, location_id, lobby, participan
         weapon_index=data.get('weapon_index'),
         attack_type=data.get('attack_type'),
     )
-    socketio.emit('combat_character_updated', result['character'], room=f"location_{location_id}")
+    emit_location_actor_event('combat_character_updated', result['character'], room=f"location_{location_id}")
     if result.get('target'):
-        socketio.emit('combat_character_updated', result['target'], room=f"location_{location_id}")
-    socketio.emit('combat_state_updated', result['state'], room=f"location_{location_id}")
+        emit_location_actor_event('combat_character_updated', result['target'], room=f"location_{location_id}")
+    emit_location_combat_state(result['state'], room=f"location_{location_id}")
     for serialized in (result.get('character'), result.get('target')):
         character_id = serialized.get('character_id') if isinstance(serialized, dict) else None
         character = db.session.get(LobbyCharacter, character_id) if character_id else None
@@ -5350,7 +5676,7 @@ def resolve_location_opportunity_attack(lobby_id, location_id, lobby, participan
 @requires_gm
 def end_location_combat(lobby_id, location_id, lobby):
     state = CombatService.end_combat(location_id, lobby.gm_id)
-    socketio.emit('combat_state_updated', state, room=f"location_{location_id}")
+    emit_location_combat_state(state, room=f"location_{location_id}")
     characters = LocationCharacter.query.filter_by(location_id=location_id).all()
     for loc_char in characters:
         character = loc_char.character
@@ -5390,8 +5716,8 @@ def spend_location_combat_resources(lobby_id, location_id, lobby, participant):
         consumable_selection=data.get('consumable_selection'),
     )
     state = updated_character.pop('state', None) or CombatService.get_state(location_id, participant.user_id)
-    socketio.emit('combat_character_updated', updated_character, room=f"location_{location_id}")
-    socketio.emit('combat_state_updated', state, room=f"location_{location_id}")
+    emit_location_actor_event('combat_character_updated', updated_character, room=f"location_{location_id}")
+    emit_location_combat_state(state, room=f"location_{location_id}")
     if (isinstance(data.get('consumable_selection'), dict)
             and data['consumable_selection'].get('server_authoritative') is True
             and updated_character.get('payment_complete')):
@@ -5429,8 +5755,8 @@ def adjust_location_combat_resources(lobby_id, location_id, lobby, participant):
         movement_points=data.get('movement_points', 0),
     )
     state = CombatService.get_state(location_id, participant.user_id)
-    socketio.emit('combat_character_updated', updated_character, room=f"location_{location_id}")
-    socketio.emit('combat_state_updated', state, room=f"location_{location_id}")
+    emit_location_actor_event('combat_character_updated', updated_character, room=f"location_{location_id}")
+    emit_location_combat_state(state, room=f"location_{location_id}")
     return jsonify(updated_character), 200
 
 
@@ -5449,7 +5775,7 @@ def cancel_location_deferred_action(lobby_id, location_id, lobby, participant):
     db.session.commit()
     emit_character_update({'character_id': actor.character_id, 'updates': {'data': actor.character.data}, 'source': 'combat'})
     state = CombatService.get_state(location_id, participant.user_id)
-    socketio.emit('combat_state_updated', state, room=f'location_{location_id}')
+    emit_location_combat_state(state, room=f'location_{location_id}')
     return jsonify(state), 200
 
 
@@ -5493,7 +5819,10 @@ def radiation_access(lobby_id,lobby,participant):
 @lobbies_bp.route('/characters/<int:character_id>/portable-lights', methods=['GET','POST'])
 @jwt_required()
 def portable_lights(character_id):
-    from app.services.portable_lights import operate,walk,bindings,definition,nvg_items,nvg_on,glow,pda_state,belt_light_mount
+    from app.services.portable_lights import (
+        operate, walk, bindings, definition, nvg_items, nvg_on, glow,
+        pda_state, belt_light_mount, hand_action_cost, held_pda,
+    )
     user_id=int(get_jwt_identity())
     character=db.session.get(LobbyCharacter,character_id)
     if not character:raise NotFoundError('Персонаж не найден')
@@ -5504,28 +5833,76 @@ def portable_lights(character_id):
         from app.services.artifact_jamming import for_character
         from app.services.equipment_modifications import visor_light_mount,helmet_module_available
         from app.services.electronics import burned
+        combat_placements = CombatService.active_combat_placements({character_id})
+        combat = None
+        placed = None
+        if combat_placements:
+            placed, state = combat_placements[0]
+            combat = {'is_current_turn': len(combat_placements) == 1 and state.current_location_character_id == placed.id}
+        data = character.data or {}
+        in_hand = held_pda(data)
+        from app.services.portable_lights import dynamo_device, head_light_mount
+        from app.services.weapon_grip import functional_hand
+        from app.services.held_items import layout_snapshot
+        charging = dynamo_device(data)
+        hand_side = 'right' if functional_hand(data, 'right') else 'left'
+        hand_layout = {entry['id']: entry['sides'] for entry in layout_snapshot(data, placed)}
         jammed_by=for_character(character)
-        for path,item in walk(character.data or {}):
-            if definition(item)=='dosimeter':continue
+        head_id = next((entry.get('id') for entry in bindings(data) if entry.get('mount') == 'head'), None)
+        for path,item in walk(data):
+            kind = definition(item)
+            if kind=='dosimeter':continue
             binding=next((binding for binding in bindings(character.data) if binding.get('id')==item.get('id')),None)
-            items.append({'path':path,'id':item.get('id'),'name':item.get('name'),'kind':definition(item),'binding':binding,
+            head_model = head_light_mount(data, path, item) if kind == 'head' or item.get('slotType') == 'light' else None
+            wants_head = kind == 'head' or item.get('slotType') == 'light' or binding and binding.get('mount') == 'head'
+            can_prepare_head = bool(head_model and (not head_id or head_id == item.get('id')))
+            cost = ignition_cost = None
+            hand_costs = {}
+            ignition_costs = {}
+            if combat and kind in {'pda', 'hand', 'improved', 'glow'}:
+                try:
+                    cost = hand_action_cost(data, path, item, actor=placed)
+                    if kind == 'glow':
+                        ignition_cost = 1 if binding and binding.get('mount') == 'belt' else hand_action_cost(data, path, item, ignition=True, actor=placed)
+                except ValidationError:
+                    pass
+                if kind != 'pda' and (not binding or binding.get('mount') == 'hand'):
+                    for side in ('right', 'left'):
+                        try:
+                            hand_costs[side] = hand_action_cost(data, path, item, hand=side, actor=placed)
+                            if kind == 'glow':
+                                ignition_costs[side] = hand_action_cost(data, path, item, ignition=True, hand=side, actor=placed)
+                        except ValidationError:
+                            pass
+            sides = hand_layout.get(item.get('id')) or []
+            items.append({'path':path,'id':item.get('id'),'name':item.get('name'),'kind':kind,'binding':binding,
+                'held_pda': item is in_hand, 'hand_action_points': cost, 'ignite_action_points': ignition_cost,
+                'hand_costs': hand_costs, 'ignite_hand_costs': ignition_costs,
+                'hands': 'both' if item is in_hand else (sides[0] if sides else hand_side)
+                    if sides or item is charging or binding and binding.get('mount') == 'hand' else None,
                 'blocked_reason':device_block_reason(character.data or {},item,jammed_by=jammed_by),'burned':burned(item),
                 'uses_left':(item.get('lightPower') or {}).get('uses_left',10),'visor_mount':visor_light_mount(character.data,path),
+                'head_mount': bool(head_model),
+                'head_prepare_available': can_prepare_head,
+                'head_mount_reason': (None if not wants_head or can_prepare_head else
+                    'Сначала снимите другой налобный фонарь' if head_model else 'На шлем нужно крепление для прибора'),
+                'head_visual': head_model if head_model != 'headlamp' or binding and binding.get('mount') == 'head' else None,
                 'belt_mount':belt_light_mount(character.data,path,item),
-                'mount_available':(not (binding and binding.get('mount')=='head' and item.get('slotType')=='light') or visor_light_mount(character.data,path))
+                'mount_available':(not (binding and binding.get('mount')=='head') or bool(head_model))
                     and (not (binding and binding.get('mount')=='belt') or belt_light_mount(character.data,path,item)),
                 'remaining_seconds':(item.get('glowState') or {}).get('remaining_seconds') if glow(item) else None,
                 'activated':bool((item.get('glowState') or {}).get('activated')) if glow(item) else None,
                 'pda_state':pda_state(item) if definition(item)=='pda' else None})
         for path,item in nvg_items(character.data or {}):
             if path[:3]!=['equipment','helmet','installedModules']:continue
+            mount_available = helmet_module_available(character.data, path)
             items.append({'path':path,'id':item.get('id'),'name':item.get('name') or 'ПНВ','kind':'nvg',
                 'blocked_reason':device_block_reason(character.data or {},item,jammed_by=jammed_by),'burned':burned(item),
-                'binding':{'mount':'nvg','on':bool(nvg_on(item))},'uses_left':(item.get('lightPower') or {}).get('uses_left',10),
-                'mount_available':helmet_module_available(character.data,path)})
+                'binding':{'mount':'nvg','on':bool(mount_available and nvg_on(item))},'uses_left':(item.get('lightPower') or {}).get('uses_left',10),
+                'mount_available':mount_available})
         from app.services.power_cells import choices
         batteries = choices(character.data or {}, flashlight=True)
-        return jsonify({'lights':items,'batteries':batteries}),200
+        return jsonify({'lights':items,'batteries':batteries,'combat':combat}),200
     character,actor,result=operate(character_id,user_id,request.get_json() or {})
     if result.get('operation')=='pda_wipe':
         from app.services.pda_wipe import publish as publish_wipe
@@ -5534,7 +5911,7 @@ def portable_lights(character_id):
     if result.get('operation')=='pda_jammer':
         socketio.emit('pda_network_updated',{'lobby_id':character.lobby_id},room=f'lobby_{character.lobby_id}')
     for model in LocationCharacter.query.filter_by(character_id=character.id).all():
-        socketio.emit('combat_state_updated',CombatService.get_state(model.location_id,user_id),room=f'location_{model.location_id}')
+        emit_location_combat_state(CombatService.get_state(model.location_id,user_id),room=f'location_{model.location_id}')
     return jsonify({'light_operation':result,'data':character.data_snapshot()}),200
 
 
@@ -5545,8 +5922,21 @@ def sterilize_gloves(character_id):
     user_id=int(get_jwt_identity())
     character,actor,result=sterilize(character_id,user_id,request.get_json() or {})
     emit_character_update({'character_id':character.id,'updates':{'data':character.data_snapshot()},'source':'equipment_care'})
-    if actor:socketio.emit('combat_state_updated',CombatService.get_state(actor.location_id,user_id),room=f'location_{actor.location_id}')
+    if actor:emit_location_combat_state(CombatService.get_state(actor.location_id,user_id),room=f'location_{actor.location_id}')
     return jsonify({'operation':result,'data':character.data_snapshot()}),200
+
+
+@lobbies_bp.route('/characters/<int:character_id>/filter-recharge', methods=['POST'])
+@jwt_required()
+def recharge_character_filter(character_id):
+    from app.services.equipment_care import recharge_filter
+
+    user_id = int(get_jwt_identity())
+    character, result = recharge_filter(character_id, user_id, request.get_json(silent=True))
+    emit_character_update({'character_id': character.id, 'updates': {'data': character.data_snapshot()},
+                           'source': 'equipment_care'})
+    socketio.emit('action_journal_updated', {'lobby_id': character.lobby_id}, room=f'lobby_{character.lobby_id}')
+    return jsonify({'operation': result, 'data': character.data_snapshot()}), 200
 
 
 @lobbies_bp.route('/characters/<int:character_id>/spare-plates',methods=['POST'])
@@ -5557,7 +5947,7 @@ def activate_spare_plates(character_id):
     character,actor,result=use_spare_plates(character_id,user_id,request.get_json(silent=True) or {})
     if not result['duplicate']:
         emit_character_update({'character_id':character.id,'updates':{'data':character.data_snapshot()},'source':'equipment_care'})
-        if actor:socketio.emit('combat_state_updated',CombatService.get_state(actor.location_id,user_id),room=f'location_{actor.location_id}')
+        if actor:emit_location_combat_state(CombatService.get_state(actor.location_id,user_id),room=f'location_{actor.location_id}')
     return jsonify({'operation':result,'data':character.data_snapshot()}),200
 
 
@@ -5572,7 +5962,7 @@ def recharge_exoskeleton(character_id):
         emit_character_update({'character_id': character.id, 'updates': {'data': character.data_snapshot()},
                                'source': 'equipment_care'})
         if actor:
-            socketio.emit('combat_state_updated', CombatService.get_state(actor.location_id, user_id),
+            emit_location_combat_state(CombatService.get_state(actor.location_id, user_id),
                           room=f'location_{actor.location_id}')
     return jsonify({'operation': result, 'data': character.data_snapshot()}), 200
 
@@ -5609,7 +5999,7 @@ def recharge_neck_brace(character_id):
         for changed in {character.id:character,engineer.id:engineer}.values():
             emit_character_update({'character_id':changed.id,'updates':{'data':changed.data_snapshot()},'source':'equipment_care'})
         placement=LocationCharacter.query.filter_by(character_id=engineer.id).first()
-        if placement and result.get('action_points'):socketio.emit('combat_state_updated',CombatService.get_state(placement.location_id,user_id),room=f'location_{placement.location_id}')
+        if placement and result.get('action_points'):emit_location_combat_state(CombatService.get_state(placement.location_id,user_id),room=f'location_{placement.location_id}')
     return _equipment_care_response(character,user_id,result)
 
 
@@ -5652,7 +6042,8 @@ def character_pda_account(character_id):
     if 'item_path' in request.args:
         try:selection={'item_path':json.loads(request.args['item_path']),'item_id':request.args.get('item_id') or None}
         except (ValueError,TypeError):raise ValidationError('Выберите КПК')
-    return jsonify(account_status(character_id, int(get_jwt_identity()),selection)), 200
+    return jsonify(account_status(character_id, int(get_jwt_identity()), selection,
+        include_note_files=request.args.get('note_files') == '1')), 200
 
 
 @lobbies_bp.route('/characters/<int:character_id>/controllers',methods=['GET','POST'])
@@ -5699,7 +6090,7 @@ def character_artifact_special(character_id):
     vision_location_id = result.pop('_vision_location_id', None)
     if vision_location_id and not result.get('replayed'):
         state = CombatService.get_state(vision_location_id, int(get_jwt_identity()))
-        socketio.emit('combat_state_updated', state, room=f'location_{vision_location_id}')
+        emit_location_combat_state(state, room=f'location_{vision_location_id}')
     emit_character_update({'character_id':character.id,'updates':{'data':character.data_snapshot()},'source':'artifact_special'})
     return jsonify({'data':character.data_snapshot(),'result':result})
 
@@ -5738,7 +6129,8 @@ def character_pda_access(character_id):
     if request.method=='GET':
         try:path=json.loads(request.args.get('item_path','null'))
         except (ValueError,TypeError):raise ValidationError('Выберите КПК')
-        payload={'item_path':path,'item_id':request.args.get('item_id'),'session_id':request.args.get('session_id')}
+        payload={'item_path':path,'item_id':request.args.get('item_id'),'session_id':request.args.get('session_id'),
+            'contact_id':request.args.get('contact_id',type=int),'note_files':request.args.get('note_files') == '1'}
         return jsonify((target_snapshot if payload['session_id'] else snapshot)(character_id,user_id,payload))
     payload=request.get_json(silent=True) or {}
     character,result=(target_action if payload.get('software') is True else operate)(character_id,user_id,payload)
@@ -5755,14 +6147,14 @@ def character_pda_network(character_id):
         try:path=json.loads(request.args.get('item_path','null'))
         except (ValueError,TypeError):raise ValidationError('Выберите КПК')
         return jsonify(snapshot(character_id,user_id,{'item_path':path,'item_id':request.args.get('item_id') or None,
-            'location_id':request.args.get('location_id',type=int)})),200
+            'location_id':request.args.get('location_id',type=int),'contact_id':request.args.get('contact_id',type=int)})),200
     character,result=operate(character_id,user_id,request.get_json(silent=True) or {})
     socketio.emit('pda_network_updated',{'lobby_id':character.lobby_id},room=f'lobby_{character.lobby_id}')
     if result.get('operation') in {'pda_jammer','proximity_sound','spam','sender_name'}:
         emit_character_update({'character_id':character.id,'updates':{'data':character.data_snapshot()},'source':'pda_network'})
     if result.get('operation') in {'spam','sender_name'} and result.get('action_points'):
         for model in LocationCharacter.query.filter_by(character_id=character.id).all():
-            socketio.emit('combat_state_updated',CombatService.get_state(model.location_id,user_id),room=f'location_{model.location_id}')
+            emit_location_combat_state(CombatService.get_state(model.location_id,user_id),room=f'location_{model.location_id}')
     return jsonify({'result':result,'data':character.data_snapshot()}),200
 
 
@@ -5772,7 +6164,8 @@ def change_character_pda_account(character_id, operation):
     from app.services.pda_accounts import account_action
 
     result=account_action(character_id, int(get_jwt_identity()), operation,request.get_json(silent=True) or {})
-    if operation in {'login','register','logout','switch_profile','move_file','bind_profile_owner'}:
+    if operation in {'login','register','logout','switch_profile','move_file','bind_profile_owner',
+                     'detach_heartbeat','confirm_death','recover_group','set_group'}:
         character=db.session.get(LobbyCharacter,character_id)
         result['data']=character.data_snapshot()
         emit_character_update({'character_id':character.id,'updates':{'data':character.data_snapshot()},'source':'pda_account'})
@@ -5780,15 +6173,34 @@ def change_character_pda_account(character_id, operation):
     return jsonify(result),200
 
 
+@lobbies_bp.route('/characters/<int:character_id>/pda-storage', methods=['GET','POST'])
+@jwt_required()
+def character_pda_storage(character_id):
+    from app.services.pda_storage import operate, snapshot
+
+    user_id = int(get_jwt_identity())
+    if request.method == 'POST':
+        if request.content_length is not None and request.content_length > 400_000:
+            raise ValidationError('Снимок слишком большой')
+        return jsonify(operate(character_id, user_id, request.get_json(silent=True)))
+    try:
+        path = json.loads(request.args.get('item_path', 'null'))
+    except (ValueError, TypeError):
+        raise ValidationError('Выберите КПК')
+    return jsonify(snapshot(character_id,user_id,{'item_path':path,'item_id':request.args.get('item_id'),
+        'photo_id':request.args.get('photo_id')}))
+
+
 @lobbies_bp.route('/<int:lobby_id>/crafting-requests',methods=['GET'])
 @jwt_required()
 @requires_gm
 def crafting_requests(lobby_id,lobby):
+    from app.services.crafting import recipe_request_details
     result=[]
     for character in LobbyCharacter.query.filter_by(lobby_id=lobby_id).all():
         for entry in (character.data.get('crafting') or {}).get('tool_requests',[]):
             if entry['status']=='pending' and entry.get('environment'):
-                result.append({**entry,'character_id':character.id,'character_name':character.name,'revision':character.revision})
+                result.append({**recipe_request_details(character,entry),'character_id':character.id,'character_name':character.name,'revision':character.revision})
     return jsonify({'requests':result}),200
 
 
@@ -5809,7 +6221,7 @@ def prosthesis_action(character_id):
         if patient and patient.lobby_id==character.lobby_id:
             emit_character_update({'character_id':patient.id,'updates':{'data':patient.data_snapshot()},'source':'prosthesis'})
     for model in LocationCharacter.query.filter_by(character_id=character.id).all():
-        socketio.emit('combat_state_updated',CombatService.get_state(model.location_id,user_id),room=f'location_{model.location_id}')
+        emit_location_combat_state(CombatService.get_state(model.location_id,user_id),room=f'location_{model.location_id}')
     return jsonify({'data':character.data_snapshot()}),200
 
 
@@ -5821,8 +6233,13 @@ def weapon_pair(character_id):
     character=prepare_pair(character_id,user_id,request.get_json() or {})
     emit_character_update({'character_id':character.id,'updates':{'data':character.data_snapshot()},'source':'weapon_pair'})
     for model in LocationCharacter.query.filter_by(character_id=character.id).all():
-        socketio.emit('combat_state_updated',CombatService.get_state(model.location_id,user_id),room=f'location_{model.location_id}')
+        emit_location_combat_state(CombatService.get_state(model.location_id,user_id),room=f'location_{model.location_id}')
     return jsonify({'data':character.data_snapshot()}),200
+
+
+@lobbies_bp.errorhandler(ShotDifficultyWarning)
+def shot_difficulty_warning_response(warning):
+    return jsonify({'shot_difficulty_warning': {'difficulty': warning.difficulty}})
 
 
 @lobbies_bp.route('/<int:lobby_id>/locations/<int:location_id>/combat/action', methods=['POST'])
@@ -5884,14 +6301,44 @@ def perform_location_combat_action(lobby_id, location_id, lobby, participant):
         module_slot_type=data.get('module_slot_type'),
         module_target_path=data.get('module_target_path'),
         module_selection=data.get('module_selection'),
+        shot_warning_threshold=data.get('shot_warning_threshold'),
     )
-    socketio.emit('combat_character_updated', result['character'], room=f"location_{location_id}")
-    socketio.emit('combat_state_updated', result['state'], room=f"location_{location_id}")
+    actor_visual = result['character']
+    actor = db.session.get(LobbyCharacter, actor_visual['character_id'])
+    mutant_action = result.get('mutant_action') or {}
+    if actor_visual.get('mutant_type') in {'Жмурка', 'Матерая Жмурка'}:
+        origin = mutant_action.get('origin')
+        if origin is not None:
+            destination = {
+                'x': actor_visual['x'], 'y': actor_visual['y'],
+                'height': actor_visual['height'], 'level': actor_visual['floor_level'],
+            }
+            emit_location_actor_event('character_moved', {
+                'location_id': location_id, 'character_id': actor_visual['character_id'],
+                'x': destination['x'], 'y': destination['y'], 'height': destination['height'],
+                'floor_level': destination['level'], 'path': [origin, destination],
+                'jump': True, 'mutant_jump': True,
+            }, room=f'location_{location_id}')
+        clip = 'roar' if mutant_action.get('kind') == 'battle_cry' else None
+        attack = result.get('attack') or {}
+        if actor and attack.get('results'):
+            weapons = (actor.data or {}).get('weapons') or []
+            index = attack.get('weapon_index')
+            if isinstance(index, int) and 0 <= index < len(weapons):
+                clip = {
+                    'удар': 'paw_strike', 'укус': 'bite', 'напрыгивание': 'pounce_attack',
+                    'добивание': 'finisher', 'боевой клич': 'roar',
+                }.get(str(weapons[index].get('name') or '').strip().casefold())
+        if clip:
+            emit_location_actor_event('location_mutant_animation', {
+                'location_id': location_id, 'character_id': actor_visual['character_id'], 'clip': clip,
+            }, room=f'location_{location_id}')
+    emit_location_actor_event('combat_character_updated', result['character'], room=f"location_{location_id}")
+    emit_location_combat_state(result['state'], room=f"location_{location_id}")
     if result.get('jump'):
-        actor = result['character']
-        socketio.emit('character_moved',{'character_id':actor['character_id'],
-            'x':actor['x'],'y':actor['y'],'floor_level':actor['floor_level'],'height':actor['height'],
-            'facing_x':actor['facing_x'],'facing_y':actor['facing_y'],
+        emit_location_actor_event('character_moved',{'character_id':actor_visual['character_id'],
+            'x':actor_visual['x'],'y':actor_visual['y'],'floor_level':actor_visual['floor_level'],'height':actor_visual['height'],
+            'facing_x':actor_visual['facing_x'],'facing_y':actor_visual['facing_y'],
             'path':result['jump']['path'],'jump':True},room=f'location_{location_id}')
     ground_object_events = {}
     from app.services.traps import publish as publish_traps
@@ -5952,7 +6399,6 @@ def perform_location_combat_action(lobby_id, location_id, lobby, participant):
     reaction_detonations = (result.get('explosive') or {}).get('reaction_detonations') or []
     _publish_detonations(lobby_id, location_id, participant.user_id, reaction_detonations)
     _publish_detonations(lobby_id, location_id, participant.user_id, result.get('secondary_explosions') or [])
-    actor = db.session.get(LobbyCharacter, result['character'].get('character_id'))
     if actor:
         emit_character_update(
             {
@@ -5980,7 +6426,7 @@ def perform_location_combat_action(lobby_id, location_id, lobby, participant):
         target=db.session.get(LobbyCharacter,reduction['target_character_id'])
         if target and (not actor or target.id!=actor.id):emit_character_update({'character_id':target.id,'updates':{'data':target.data_snapshot()},'source':'surgeon_reduction'})
         for posture_update in reduction.get('posture_updates') or []:
-            socketio.emit('location_character_posture_updated',posture_update,room=f"location_{posture_update['location_id']}")
+            emit_location_actor_event('location_character_posture_updated',posture_update,room=f"location_{posture_update['location_id']}")
     if isinstance(medical_retry_result, dict):
         posture_updates = medical_retry_result.pop('_posture_updates', [])
         target = db.session.get(LobbyCharacter, medical_retry_result.get('target_character_id'))
@@ -5991,7 +6437,7 @@ def perform_location_combat_action(lobby_id, location_id, lobby, participant):
                 'source': 'medical_procedure',
             })
         for posture_update in posture_updates:
-            socketio.emit(
+            emit_location_actor_event(
                 'location_character_posture_updated', posture_update,
                 room=f"location_{posture_update['location_id']}",
             )
@@ -6018,6 +6464,7 @@ def perform_location_combat_action(lobby_id, location_id, lobby, participant):
                     'facing_y': clone.get('facing_y'),
                     'is_mutant': clone.get('is_mutant'),
                     'mutant_type': clone.get('mutant_type'),
+                    'mutant_variant': clone.get('mutant_variant'),
                 },
             },
             room=f"location_{location_id}",
@@ -6139,8 +6586,10 @@ def perform_location_combat_action(lobby_id, location_id, lobby, participant):
             username='Мутант',
         )
 
-    attack_summary = CombatService.format_attack_summary(result)
-    if attack_summary:
+    from app.services.location_visibility import hide_cover_continuations
+    public_attack = hide_cover_continuations(result.get('attack') or {})
+    attack_summary = CombatService.format_attack_summary({**result, 'attack':public_attack})
+    if attack_summary and not actor_visual.get('stealth') and not (result.get('attack') or {}).get('blind_position'):
         _emit_lobby_chat_message(
             lobby_id,
             participant.user_id,
@@ -6159,7 +6608,7 @@ def perform_location_combat_action(lobby_id, location_id, lobby, participant):
             username='\u0412\u0437\u0440\u044b\u0432',
         )
     narrative_summary = CombatService.format_narrative_action_summary(result)
-    if narrative_summary:
+    if narrative_summary and not actor_visual.get('stealth') and not action_key.startswith('stealth_'):
         _emit_lobby_chat_message(
             lobby_id,
             participant.user_id,
@@ -6240,9 +6689,12 @@ def perform_location_combat_action(lobby_id, location_id, lobby, participant):
         if entry.get('character_id')
     )
     affected_character_ids.update(
-        entry.get('target_character_id')
+        target_id
         for entry in ((result.get('attack') or {}).get('results') or [])
-        if isinstance(entry, dict) and entry.get('target_character_id')
+        if isinstance(entry, dict)
+        for target_id in (entry.get('target_character_id'), entry.get('target_behind_cover_id'),
+            (entry.get('accidental_shot') or {}).get('target_character_id'))
+        if target_id
     )
     for character_id in affected_character_ids:
         target = db.session.get(LobbyCharacter, character_id)
@@ -6259,7 +6711,7 @@ def perform_location_combat_action(lobby_id, location_id, lobby, participant):
                 character_id=character_id,
             ).first()
             if location_target:
-                socketio.emit(
+                emit_location_actor_event(
                     'combat_character_updated',
                     CombatService._serialize_character(
                         location_target,

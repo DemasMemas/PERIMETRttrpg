@@ -1,4 +1,4 @@
-import { createTerrainPixelsRegion, setGrassGroundPixelData } from './locationTerrainTexture.js';
+import { createLocationTerrainPixels, createTerrainPixelsRegion, setGrassGroundPixelData } from './locationTerrainTexture.js';
 
 self.onmessage = ({ data }) => {
     try {
@@ -9,6 +9,13 @@ self.onmessage = ({ data }) => {
         }
         for (const { task, index } of data.jobs) {
             const startedAt = performance.now();
+            if (task.locationTiles) {
+                const image = createLocationTerrainPixels(task.locationTiles, task.pixelsPerTile,
+                    true, task.rowStart, task.rowCount);
+                self.postMessage({ index, image, workMs: performance.now() - startedAt },
+                    [image.data.buffer, image.grassBlendData.buffer]);
+                continue;
+            }
             const profile = { pixels: 0, terrainLookups: 0, photoColorCalls: 0,
                 photoSampledCalls: 0, photoSampledMs: 0 };
             const image = createTerrainPixelsRegion((x, z) => task.rows[z - task.minZ][x - task.minX],

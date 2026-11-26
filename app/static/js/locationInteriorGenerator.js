@@ -1,9 +1,18 @@
 import { structurePose, structureLevel, structureBuildingId } from './locationArchitecture.js';
 
+export function partitionMeetsWindow(partition, window) {
+    const p=structurePose(partition), w=structurePose(window);
+    if (Math.abs(p.axis.x*w.axis.x+p.axis.z*w.axis.z)>.1
+        || p.height+Number(partition.properties?.elevation||0)<=Number(window.properties?.elevation||0)) return false;
+    const dx=w.x-p.x,dz=w.z-p.z;
+    return Math.abs(dx*p.axis.x+dz*p.axis.z)<(p.width+w.depth)/2+.08
+        && Math.abs(dx*w.axis.x+dz*w.axis.z)<(w.width+p.depth)/2+.08;
+}
+
 // Plans only partitions. Slabs, shafts, stairs, exterior walls and hand placed
 // objects retain their IDs and geometry, including damage already in the shell.
 export function planBuildingInterior(source, { buildingId, level = 0, seed = '0',
-    buildingType, wealth, condition } = {}) {
+    buildingType, wealth, condition, materials, partitionMaterial, adjustGeneratedWindows = false } = {}) {
     if (!buildingId || !Number.isInteger(level) || !Array.isArray(source)) return { error: 'Выберите здание и этаж' };
     const peers = source.filter(o => structureBuildingId(o) === buildingId);
     const floor = peers.filter(o => structureLevel(o) === level);
@@ -13,9 +22,10 @@ export function planBuildingInterior(source, { buildingId, level = 0, seed = '0'
     buildingType ??= spec?.buildingType || 'residential';
     wealth ??= spec?.wealth || 'ordinary';
     condition ??= spec?.condition || 'intact';
+    partitionMaterial ??= materials?.partition || spec?.materials?.partition || '';
     if (!['poor', 'ordinary', 'rich'].includes(wealth)
         || !['intact', 'worn', 'damaged', 'ruins'].includes(condition)
-        || !['residential','shop','warehouse','workshop','cafe','clinic','office','school','garage','bathhouse'].includes(buildingType)) return { error: 'Неизвестные параметры планировки' };
+        || !['residential','apartments','shop','warehouse','workshop','cafe','clinic','office','school','garage','bathhouse'].includes(buildingType)) return { error: 'Неизвестные параметры планировки' };
     const slabs = kept.filter(o => o.type === 'floor');
     if (!slabs.length) return { error: 'На выбранном этаже нет перекрытия' };
     if (slabs.some(o => Math.abs(Number(o.properties?.elevation || 0) - Number(slabs[0].properties?.elevation || 0)) > .01)) {
@@ -30,9 +40,13 @@ export function planBuildingInterior(source, { buildingId, level = 0, seed = '0'
         && [level, level-1].includes(structureLevel(o))).map(structurePose);
     const incoming = peers.filter(o => ['stairs', 'ladder'].includes(o.type)
         && structureLevel(o) === level-1).map(structurePose);
-    const protectedPoses = [...holes, ...circulation, ...kept.filter(o=>o.type==='window').map(structurePose),
+    const windows = kept.filter(o=>o.type==='window');
+    const fixedWindows = windows.filter(o=>!(adjustGeneratedWindows && o.properties?.building_generation));
+    const windowPoses=windows.map(structurePose);
+    const protectedPoses = [...holes, ...circulation, ...fixedWindows.map(structurePose),
         ...kept.filter(o => {
-            if (['floor', 'roof', 'ceiling', 'floor_opening', 'hatch', 'window'].includes(o.type)) return false;
+            if (['floor', 'roof', 'ceiling', 'floor_opening', 'hatch', 'window'].includes(o.type)
+                || adjustGeneratedWindows && o.properties?.structural_debris) return false;
             if (o.type !== 'wall') return true;
             const p=structurePose(o);
             return [-1,1].every(s=>poses.some(f=>inside(f,p.x+s*p.normal.x*.4,p.z+s*p.normal.z*.4)));
@@ -53,6 +67,11 @@ export function planBuildingInterior(source, { buildingId, level = 0, seed = '0'
             && !incoming.some(p=>inside(p,x+.5+dx,z+.5+dz))))) cells.push({x,z});
     }
     if (!cells.length) return { error: 'Нет целых участков пола для планировки' };
+    if(buildingType==='apartments'&&level>=0) {
+        if(!spec?.entranceCount)return {error:'Для квартир нужны подъезды и лестницы многоквартирного дома'};
+        return planApartmentFloor({kept,previous,cells,spec,minX,minZ,buildingId,level,elevation,
+            seed,wealth,condition,partitionMaterial,adjustGeneratedWindows});
+    }
     const neighbors = c => [[c.x-1,c.z],[c.x+1,c.z],[c.x,c.z-1],[c.x,c.z+1]].map(([x,z])=>key(x,z));
     const components = list => {
         const remaining = new Map(list.map(c=>[key(c.x,c.z),c])), result=[];
@@ -77,7 +96,8 @@ export function planBuildingInterior(source, { buildingId, level = 0, seed = '0'
     const hall=new Set(), cellMap=new Map(cells.map(c=>[key(c.x,c.z),c]));
     if(hasHall) {
         const entrance=peers.find(o=>o.type==='door'&&structureLevel(o)===0&&o.properties?.building_generation);
-        const startPose=entrance?{x:entrance.tile_x+.5,z:entrance.tile_y+1.5}:{x:minX+1.5,z:minZ+1.5};
+        const entry=entrance&&structurePose(entrance);
+        const startPose=entry?{x:entry.x+entry.normal.x*.6,z:entry.z+entry.normal.z*.6}:{x:minX+1.5,z:minZ+1.5};
         const nearest=p=>cells.reduce((best,c)=>Math.hypot(c.x+.5-p.x,c.z+.5-p.z)<Math.hypot(best.x+.5-p.x,best.z+.5-p.z)?c:best);
         const start=nearest(startPose), queue=[start], parents=new Map([[key(start.x,start.z),null]]);
         for(let i=0;i<queue.length;i++)for(const k of neighbors(queue[i]))if(cellMap.has(k)&&!parents.has(k)) {
@@ -87,11 +107,36 @@ export function planBuildingInterior(source, { buildingId, level = 0, seed = '0'
         // are carved from what remains, rather than inheriting a portal by chance.
         const goals=[start,...holes.map(nearest),...circulation.flatMap(p=>[-1,1].map(side=>nearest({
             x:p.x+side*(p.depth/2+.5)*p.normal.x,z:p.z+side*(p.depth/2+.5)*p.normal.z})))];
-        for(const goal of goals)for(let k=key(goal.x,goal.z);k!=null&&parents.has(k);k=parents.get(k)) {
+        const reservePath=(goal,radius)=>{for(let k=key(goal.x,goal.z);k!=null&&parents.has(k);k=parents.get(k)) {
             const c=cellMap.get(k);
-            const radius=cells.length<64?0:1;
             for(let dz=-radius;dz<=radius;dz++)for(let dx=-radius;dx<=radius;dx++)if(cellMap.has(key(c.x+dx,c.z+dz)))hall.add(key(c.x+dx,c.z+dz));
+        }};
+        if (residential) {
+            const alongZ = !entry || Math.abs(entry.normal.z) >= Math.abs(entry.normal.x);
+            const side = alongZ ? 'x' : 'z', axis = alongZ ? 'z' : 'x';
+            const near = alongZ ? minZ : minX, far = alongZ ? maxZ : maxX;
+            const center = Math.floor(alongZ ? (minX+maxX)/2 : (minZ+maxZ)/2)-1;
+            const sideMin=alongZ?minX:minZ, sideMax=alongZ?maxX:maxZ;
+            const offsets=circulation.length||holes.length?[0]:[0,-1,1,-2,2];
+            const lanes=offsets.map(offset=>center+offset).filter(lane=>lane>=sideMin+3&&lane+2<=sideMax-3);
+            const conflicts=lane=>windowPoses.filter(w=>Math.abs(w.axis[side])>.9
+                && [lane-.2,lane+2.2].some(edge=>Math.abs(w[side]-edge)<w.width/2+.18)).length;
+            const lane = lanes.sort((a,b)=>conflicts(a)-conflicts(b)||Math.abs(a-center)-Math.abs(b-center))[0]??center;
+            const middle=lane+1;
+            const step = start[axis] < (near+far)/2 ? 1 : -1;
+            const spineStart = nearest({[axis]:start[axis]+.5,[side]:middle});
+            reservePath(spineStart,0);
+            for(let t=start[axis]; step>0?t<far-1:t>near; t+=step) {
+                for(const s of [lane,lane+1]) {
+                    const cell=cellMap.get(alongZ?key(s,t):key(t,s));
+                    if(cell && parents.has(key(cell.x,cell.z))) {
+                        if (neighbors(cell).some(k=>hall.has(k))) hall.add(key(cell.x,cell.z));
+                        else reservePath(cell,0);
+                    }
+                }
+            }
         }
+        for(const goal of goals)reservePath(goal,cells.length<64||residential?0:1);
         for(const c of cells)if(Math.abs(c.x-start.x)<=1&&Math.abs(c.z-start.z)<=1)hall.add(key(c.x,c.z));
     }
     const rooms = components(cells.filter(c=>!hall.has(key(c.x,c.z)))).map(cells=>({cells}));
@@ -109,7 +154,6 @@ export function planBuildingInterior(source, { buildingId, level = 0, seed = '0'
             // wall footprints to cells; a seam on the boundary consumes the
             // last corridor tile at a corner beside a staircase.
             const at=c[axis]+(side>0?1:0)+side*.2,e={x:axis==='x'?at:c.x+.5,z:axis==='z'?at:c.z+.5};
-            if(protectedPoses.some(p=>inside(p,e.x,e.z,.8)))continue;
             if(!seams.has(at))seams.set(at,[]);seams.get(at).push(e);
         }
         for(const [at,edges] of seams)cuts.push({axis,at,edges,hall:true});
@@ -124,6 +168,7 @@ export function planBuildingInterior(source, { buildingId, level = 0, seed = '0'
                 const compact=residential&&!compactBathroom
                     && Math.min(a.length,b.length)>=9&&Math.min(a.length,b.length)<=16&&Math.max(a.length,b.length)>=minimum;
                 if(Math.min(a.length,b.length)<minimum&&!compact || components(a).length!==1 || components(b).length!==1) continue;
+                if(residential&&[a,b].some(part=>!part.some(c=>neighbors(c).some(k=>hall.has(k))))) continue;
                 const aset=new Set(a.map(c=>key(c.x,c.z)));
                 const boundary=b.filter(c=>aset.has(key(c.x-(axis==='x'?1:0),c.z-(axis==='z'?1:0))));
                 const bset=new Set(b.map(c=>key(c.x,c.z)));
@@ -136,10 +181,13 @@ export function planBuildingInterior(source, { buildingId, level = 0, seed = '0'
                 // Never cut an approach to an existing doorway, ladder, hatch,
                 // manual furnishing or wall. Holes remain the shell's responsibility.
                 if(!edges.length || edges.some(e=>protectedPoses.some(p=>inside(p,e.x,e.z,.8)))) continue;
+                const windowConflicts=windowPoses.filter(w=>Math.abs(w.axis[axis])>.9&&edges.some(e=>
+                    Math.abs(e[axis]-w[axis])<w.width/2+.17
+                    && Math.abs(e[axis==='x'?'z':'x']-w[axis==='x'?'z':'x'])<.64)).length;
                 const shortSpan=list=>Math.min(...['x','z'].map(axis=>Math.max(...list.map(c=>c[axis]))-Math.min(...list.map(c=>c[axis]))+1));
                 const strip=level>=0&&buildingType==='residential'&&!compactBathroom
                     && Math.min(shortSpan(a),shortSpan(b))<=4&&Math.min(a.length,b.length)>=24;
-                const score=(compact?10000-Math.min(a.length,b.length):strip?1000:0)
+                const score=-100000*windowConflicts+(compact?10000-Math.min(a.length,b.length):strip?1000:0)
                     +Math.min(a.length,b.length)+random(`${axis}:${at}:${lo}:${hi}`)*3;
                 if(!best || score>best.score) best={room,a,b,axis,at,edges,score,compact};
             }
@@ -149,59 +197,173 @@ export function planBuildingInterior(source, { buildingId, level = 0, seed = '0'
         cuts.push(best);
         if(best.compact)compactBathroom=true;
     }
-    const generation={version:1,seed:String(seed),buildingType,wealth,condition};
+    const generation={version:1,seed:String(seed),buildingType,wealth,condition,partitionMaterial};
+    const partitionFinish = partitionMaterial ? {surface_material:partitionMaterial} : {};
     const objects=[],connections=[];
     const add=(type,x,z,width,rotation,height,extra={})=>{
         const tile_x=Math.max(minX,Math.min(maxX-1,Math.floor(x))),tile_y=Math.max(minZ,Math.min(maxZ-1,Math.floor(z)));
-        objects.push({type,name:type==='wall'?'Внутренняя перегородка':'Межкомнатный проход',tile_x,tile_y,
+        const object={type,name:type==='wall'?'Внутренняя перегородка':'Межкомнатный проход',tile_x,tile_y,
             properties:{building_id:buildingId,level,offset_x:x-tile_x-.5,offset_z:z-tile_y-.5,
-                rotation,elevation,dimensions:{width,depth:type==='wall'?.14:.18,height},layout_generation:generation,...extra}});
+                rotation,elevation,dimensions:{width,depth:type==='wall'?.14:.18,height},layout_generation:generation,...extra}};
+        objects.push(object);
+        return object;
     };
-    for(const cut of cuts) {
-        const along=cut.axis==='x'?'z':'x', sorted=cut.edges.sort((a,b)=>a[along]-b[along]),runs=[];
-        for(const e of sorted) {
-            const run=runs.at(-1);
-            if(run && Math.abs(run.at(-1)[along]+1-e[along])<.01) run.push(e);else runs.push([e]);
-        }
-        for(const run of runs) {
-            // A narrow seam stays open; do not turn it into a blocked dead end.
-            if(run.length<3) continue;
-            const rotation=cut.axis==='x'?-Math.PI/2:0;
-            const center={x:(run[0].x+run.at(-1).x)/2,z:(run[0].z+run.at(-1).z)/2};
-            const roll=random(`damage:${cut.axis}:${cut.at}:${run[0][along]}`);
-            const missing=condition==='ruins'&&roll<.65 || condition==='damaged'&&roll<.25;
-            if(missing) continue;
-            // Doors are aligned with tile centres for the server's physical routes.
-            const doorCandidates=run.slice(1,-1).filter(e=>[-1,1].every(side=>{
-                const x=Math.floor(e.x+(cut.axis==='x'?side*.5:0)),z=Math.floor(e.z+(cut.axis==='z'?side*.5:0));
-                return !kept.filter(o=>o.type==='wall').map(structurePose).some(p=>{
-                    const w=Math.abs(p.axis.x)*p.width+Math.abs(p.normal.x)*p.depth;
-                    const d=Math.abs(p.axis.z)*p.width+Math.abs(p.normal.z)*p.depth;
-                    return x>=Math.floor(p.x-w/2)&&x<=Math.floor(p.x+w/2-.0001)
-                        &&z>=Math.floor(p.z-d/2)&&z<=Math.floor(p.z+d/2-.0001);
-                });
-            }));
-            if(!doorCandidates.length)continue;
-            const door=doorCandidates[Math.floor(random(`door:${cut.axis}:${cut.at}`)*doorCandidates.length)];
-            const broken=condition==='ruins'||condition==='damaged'&&roll<.7;
-            if(broken) {
-                // Missing wall section with an irregular low remnant. The 1.2 m
-                // gap is real geometry, so collision and rendering agree.
-                const start=run[0][along]-.5,end=run.at(-1)[along]+.5;
-                for(const [lo,hi] of [[start,door[along]-.6],[door[along]+.6,end]]) if(hi-lo>.1) {
-                    add('wall',cut.axis==='x'?cut.at:(lo+hi)/2,cut.axis==='z'?cut.at:(lo+hi)/2,
-                        hi-lo,rotation,.5+roll,{visual_asset:'inner_wall',structural_damage:{version:1,
-                            seed:`${seed}:partition:${level}:${cut.axis}:${cut.at}:${lo}:${hi}`}});
-                }
-            } else {
-                add('wall',center.x,center.z,run.length,rotation,2.4,{visual_asset:'inner_wall'});
-                const opening=condition==='worn'&&roll<.35;
-                add('door',door.x,door.z,1.1,rotation,2,{is_open:true,
-                    ...(opening?{visual_asset:'opening',interactions:[]}:{color:wealth==='rich'?'#78654e':'#665c4c'})});
+    const regions = [...rooms, {cells:cells.filter(c=>hall.has(key(c.x,c.z)))}];
+    const hallIndex = rooms.length;
+    const regionAt = new Map(regions.flatMap((r,i)=>r.cells.map(c=>[key(c.x,c.z),i])));
+    const pairs = new Map(), wallPoses=kept.filter(o=>o.type==='wall').map(structurePose);
+    const parents = regions.map((_,i)=>i);
+    const root = (i,tree=parents) => {
+        while (tree[i]!==i) i=tree[i];
+        return i;
+    };
+    for (const {axis,at,edges,hall:isHall} of cuts) {
+        const along=axis==='x'?'z':'x', boundary=Math.round(at), cross=axis==='x';
+        for (const e of edges) {
+            const cell=Math.floor(e[along]);
+            const low=regionAt.get(cross ? key(boundary-1,cell) : key(cell,boundary-1));
+            const high=regionAt.get(cross ? key(boundary,cell) : key(cell,boundary));
+            if (low==null || high==null || low===high) continue;
+            const id=[Math.min(low,high),Math.max(low,high)].join(':');
+            if (!pairs.has(id)) pairs.set(id,{low,high,lines:new Map(),open:false});
+            const pair=pairs.get(id), lineKey=`${axis}:${at}`;
+            // Нет стены в проходе к шахте или в проёме существующей двери.
+            // Такую общую зону впоследствии показываем одним помещением.
+            if (isHall && protectedPoses.some(p=>[-.35,0,.35].some(delta=>
+                inside(p,e.x+(cross?0:delta),e.z+(cross?delta:0),.04)))) {
+                const covered = [-.4,0,.4].every(delta=>wallPoses.some(p=>{
+                    const dx=(cross?boundary:e.x+delta)-p.x, dz=(cross?e.z+delta:boundary)-p.z;
+                    return Math.abs(p.axis[along])>.99
+                        && Math.abs(dx*p.axis.x+dz*p.axis.z)<p.width/2+.02
+                        && Math.abs(dx*p.normal.x+dz*p.normal.z)<p.depth/2+.22;
+                }));
+                if (!covered) pair.open=true;
+                continue;
             }
-            connections.push({x:door.x,z:door.z});
+            if (!pair.lines.has(lineKey)) pair.lines.set(lineKey,{axis,along,at,edges:new Map()});
+            pair.lines.get(lineKey).edges.set(cell,e);
         }
     }
+    const portalAllowed = (e, axis) => [-1,1].every(side=>{
+        const x=e.x+(axis==='x'?side*.56:0),z=e.z+(axis==='z'?side*.56:0);
+        return cellMap.has(key(Math.floor(x),Math.floor(z))) && !wallPoses.some(p=>inside(p,x,z,.32))
+            && ![...holes,...circulation].some(p=>inside(p,x,z,.24));
+    });
+    const solidRuns=[],accessPoints=[];
+    for(const pair of pairs.values()) {
+        if (pair.open) {
+            parents[root(pair.high)] = root(pair.low);
+            continue;
+        }
+        const runs=[];
+        for (const line of pair.lines.values()) {
+            const {edges,along}=line;
+            for (const e of [...edges.values()].sort((a,b)=>a[along]-b[along])) {
+                const run=runs.at(-1);
+                if (run?.line === line && Math.abs(run.edges.at(-1)[along]+1-e[along])<.01) run.edges.push(e);
+                else runs.push({line,edges:[e]});
+            }
+        }
+        const candidates=runs.flatMap(run=>run.edges
+            .filter((e,index)=>portalAllowed(e,run.line.axis)
+                && (run.edges.length<=2 || index>0 && index<run.edges.length-1))
+            .map(door=>({run,door})));
+        const access=candidates[Math.floor(random(`door:${pair.low}:${pair.high}`)*candidates.length)];
+        if (!access) {
+            parents[root(pair.high)] = root(pair.low);
+            continue;
+        }
+        for (const run of runs) {
+            const {axis,at,along}=run.line;
+            const wall={low:pair.low,high:pair.high,axis,at,start:run.edges[0][along]-.5,end:run.edges.at(-1)[along]+.5,
+                door:null};
+            solidRuns.push(wall);
+            if (access.run===run) accessPoints.push({wall,door:access.door});
+        }
+    }
+    if (residential) {
+        // Если штатный вход упирается в окно, шахту или неподходящий угол,
+        // расширяем коридор, сохраняя для других комнат собственные входы.
+        for (;;) {
+            const hallRoot=root(hallIndex), direct=new Set([hallRoot]);
+            for(const {wall} of accessPoints) {
+                const a=root(wall.low),b=root(wall.high);
+                if(a===hallRoot)direct.add(b);
+                if(b===hallRoot)direct.add(a);
+            }
+            const indirect=regions.findIndex((_,index)=>!direct.has(root(index)));
+            if(indirect<0)break;
+            const join=accessPoints.find(({wall})=>{
+                const a=root(wall.low),b=root(wall.high),missing=root(indirect);
+                return a===missing&&direct.has(b)||b===missing&&direct.has(a);
+            });
+            if (join) {
+                const a=root(join.wall.low),b=root(join.wall.high);
+                parents[a===root(indirect)?b:a]=hallRoot;
+            } else {
+                // Изолированный обвалом участок не становится жилой комнатой.
+                parents[root(indirect)]=hallRoot;
+            }
+        }
+    }
+    // Сначала свяжем общие комнаты и коридор. Маленькая комната получает
+    // свой вход, но не обязана становиться проходом в соседнее помещение.
+    const doorOrder = ({wall:{low,high}}) => {
+        const small = i => root(i)!==root(hallIndex) && regions[i].cells.length<=16;
+        return (small(low)||small(high) ? 2 : 0) + (root(low)===root(hallIndex)||root(high)===root(hallIndex) ? 0 : 1);
+    };
+    const connected=parents.slice();
+    accessPoints.sort((a,b)=>doorOrder(a)-doorOrder(b));
+    for (const {wall,door} of accessPoints) {
+        if(residential&&root(wall.low)!==root(hallIndex)&&root(wall.high)!==root(hallIndex))continue;
+        const a=root(wall.low,connected),b=root(wall.high,connected);
+        if (a===b) continue;
+        connected[b]=a;
+        wall.door=door;
+    }
+    const activeRuns=solidRuns.filter(run=>root(run.low)!==root(run.high));
+    for (const run of activeRuns) {
+            const {axis,at,door}=run;
+            const cross = axis === 'x', along=cross?'z':'x';
+            // Смещённые внутрь коридорные перегородки стыкуются в одной точке.
+            // Короткие возвраты замыкают угол, даже если дверь находится в соседнем пролёте.
+            const crossing=activeRuns.filter(other=>other.axis!==axis && at>=other.start-.23 && at<=other.end+.23);
+            const start=Math.min(run.start,...crossing.filter(other=>Math.abs(other.at-run.start)<=.23).map(other=>other.at));
+            const end=Math.max(run.end,...crossing.filter(other=>Math.abs(other.at-run.end)<=.23).map(other=>other.at));
+            const rotation=cross?-Math.PI/2:0;
+            const damageKey=`damage:${axis}:${at}:${run.start+.5}`;
+            const roll=(random(damageKey)+random(`${run.end}:${damageKey}:wall`)*13)%1;
+            const missing=condition==='ruins'&&roll<.55 || condition==='damaged'&&roll<.08;
+            if(missing)continue;
+            const broken=condition==='ruins'||condition==='damaged'&&roll<.36;
+            if(broken) {
+                const spans=door ? [[start,door[along]-.6],[door[along]+.6,end]] : [[start,end]];
+                for(const [lo,hi] of spans) if(hi-lo>=.7) {
+                    add('wall',cross?at:(lo+hi)/2,cross?(lo+hi)/2:at,
+                        hi-lo,rotation,.5+roll,{visual_asset:'inner_wall',...partitionFinish,structural_damage:{version:1,
+                            seed:`${seed}:partition:${level}:${axis}:${at}:${lo}:${hi}`}});
+                }
+            } else {
+                const state = condition==='worn' ? 'worn' : condition==='damaged' ? 'chipped' : '';
+                run.builtWall=add('wall',cross?at:(start+end)/2,cross?(start+end)/2:at,end-start,rotation,2.4,{visual_asset:'inner_wall',...partitionFinish,
+                    ...(state ? {surface_state:state} : {})});
+                if (door) {
+                    const hallAtLow=root(run.low)===root(hallIndex);
+                    const intoRoom=hallAtLow===cross?rotation+Math.PI:rotation;
+                    add('door',door.x,door.z,Math.min(1.1,2*Math.min(door[along]-start,end-door[along])-.12),
+                        residential?intoRoom:rotation,2,{is_open:true,color:wealth==='rich'?'#78654e':'#665c4c'});
+                }
+            }
+            if (door) connections.push({x:door.x,z:door.z});
+    }
+    const merged=new Map();
+    regions.forEach((region,i)=>{
+        const id=root(i), together=merged.get(id)||{cells:[]};
+        together.cells.push(...region.cells);
+        merged.set(id,together);
+    });
+    rooms.splice(0,rooms.length,...[...merged].filter(([id])=>id!==root(hallIndex)).map(([,r])=>r));
+    for (const c of merged.get(root(hallIndex)).cells) hall.add(key(c.x,c.z));
     const purposeRoles={
         workshop:['Мастерская','Инструментальная','Подсобное помещение','Кабинет'],
         cafe:['Обеденный зал','Кухня','Моечная посуды','Кладовая'],
@@ -240,7 +402,8 @@ export function planBuildingInterior(source, { buildingId, level = 0, seed = '0'
             living.at(-1).name='Гардеробная';
         }
     } else if(level>=0&&roomPlan.length>=4&&!['warehouse','garage'].includes(buildingType)) {
-        [...roomPlan].sort((a,b)=>a.cells.length-b.cells.length)[0].name='Туалет';
+        const utility=roomPlan.filter(r=>!['Кухня','Моечная посуды','Обеденный зал'].includes(r.name));
+        [...utility].sort((a,b)=>a.cells.length-b.cells.length)[0].name='Туалет';
     }
     if(hall.size)roomPlan.push({id:`hall-${level}`,name:residential&&level===0?'Прихожая и коридор':buildingType==='clinic'?'Приёмная и коридор':'Коридор и лестничная площадка',cells:cells.filter(c=>hall.has(key(c.x,c.z)))});
     // Sanitary rooms must be leaves of the actual circulation graph. A room
@@ -254,13 +417,101 @@ export function planBuildingInterior(source, { buildingId, level = 0, seed = '0'
         const x=c.x+.5+dx*.5,z=c.z+.5+dz*.5;
         if(!walls.some(w=>inside(w,x,z,.26))||portals.some(w=>inside(w,x,z,.3)))exits.get(r).add(other.id);
     }
-    const leaf=r=>exits.get(r).size===1&&!r.cells.some(c=>circulation.some(p=>inside(p,c.x+.5,c.z+.5,.7)))
+    const directResidential=adjustGeneratedWindows&&residential&&['intact','worn'].includes(condition);
+    const leaf=r=>(directResidential||exits.get(r).size===1)&&!r.cells.some(c=>circulation.some(p=>inside(p,c.x+.5,c.z+.5,.7)))
         &&!r.name.includes('коридор')&&!r.name.includes('Коридор');
     for(const r of roomPlan.filter(r=>/^(Санузел|Туалет|Ванная)$/.test(r.name)))if(!leaf(r)){
         const replacement=roomPlan.filter(q=>leaf(q)&&!['Кухня','Гостиная','Санузел','Туалет','Ванная'].includes(q.name))
             .sort((a,b)=>a.cells.length-b.cells.length)[0];
         if(replacement){const name=replacement.name;replacement.name=r.name;r.name=name;}else r.name='Кладовая';
     }
+    if (residential && ['intact','worn'].includes(condition) && random('optional-room-passage')<.4) {
+        const roomOf=index=>owners.get(key(regions[index].cells[0].x,regions[index].cells[0].z));
+        const choices=accessPoints.filter(({wall,door})=>{
+            if(wall.door||!wall.builtWall)return false;
+            const a=roomOf(wall.low),b=roomOf(wall.high);
+            const along=wall.axis==='x'?'z':'x';
+            return a!==b&&[a,b].every(room=>room&&!room.id.startsWith('hall-')&&!['Туалет','Санузел'].includes(room.name))
+                && Math.min(door[along]-wall.start,wall.end-door[along])>=.67;
+        });
+        const passage=choices[Math.floor(random('room-passage')*choices.length)];
+        if(passage) {
+            const {wall,door}=passage,arch=random('room-arch')<.5;
+            const edge=wall.axis==='x'?door.z:door.x;
+            const width=arch?Math.min(1.7,2*Math.min(edge-wall.start,wall.end-edge)-.2):1.05;
+            const portal=add('door',door.x,door.z,width,wall.builtWall.properties.rotation,2.1,
+                {has_door:!arch,is_open:true,color:'#665c4c'});
+            if(arch)portal.name='Открытый межкомнатный проход';
+            connections.push({x:door.x,z:door.z});
+        }
+    }
+    const conflictingWindows = adjustGeneratedWindows ? kept.filter(o=>o.type==='window' && o.properties?.building_generation
+        && objects.some(partition=>partition.type==='wall' && partitionMeetsWindow(partition,o))) : [];
     if(objects.length) objects[0].properties.layout_rooms=roomPlan;
-    return {objects,rooms:roomPlan,connections,generation,replacedIds:previous.map(o=>o.id).filter(Number.isInteger)};
+    return {objects,rooms:roomPlan,connections,generation,conflictingWindows,replacedIds:previous.map(o=>o.id).filter(Number.isInteger)};
+}
+
+function planApartmentFloor({kept,previous,cells,spec,minX,minZ,buildingId,level,elevation,
+    seed,wealth,condition,partitionMaterial,adjustGeneratedWindows}) {
+    const {width,depth,entranceCount}=spec;
+    const sectionWidth=width/entranceCount, objects=[], rooms=[], connections=[];
+    const generation={version:1,layout:'apartments',seed:String(seed),buildingType:'apartments',wealth,condition,partitionMaterial};
+    const surface=condition==='worn'?'worn':condition==='intact'?'':'chipped';
+    const add=(type,name,x,z,length,rotation,height)=>{
+        const apartmentDoor=name.startsWith('Квартира №');
+        x+=minX;z+=minZ;
+        const tile_x=Math.min(minX+width-1,Math.floor(x)),tile_y=Math.min(minZ+depth-1,Math.floor(z));
+        objects.push({type,name,tile_x,tile_y,properties:{building_id:buildingId,level,elevation,rotation,
+            offset_x:x-tile_x-.5,offset_z:z-tile_y-.5,dimensions:{width:length,depth:type==='wall'?.16:.18,height},
+            layout_generation:generation,
+            ...(type==='wall'?{visual_asset:'inner_wall',...(partitionMaterial?{surface_material:partitionMaterial}:{}),
+                ...(surface?{surface_state:surface}:{})}:{is_open:!apartmentDoor,has_door:true,
+                    color:apartmentDoor?'#514438':'#665c4c'})}});
+    };
+    const boundary=(x,z,length,rotation,door,name='Межкомнатная дверь',doorRotation=rotation)=>{
+        add('wall','Перегородка',x,z,length,rotation,2.4);
+        if(door) {
+            add('door',name,door[0],door[1],1.05,doorRotation,2);
+            connections.push({x:minX+door[0],z:minZ+door[1]});
+        }
+    };
+    const room=(id,name,left,front,right,back)=>{
+        const inside=cells.filter(c=>c.x>=minX+left&&c.x<minX+right&&c.z>=minZ+front&&c.z<minZ+back);
+        if(inside.length)rooms.push({id:`apartments-${level}-${id}`,name,cells:inside});
+    };
+    for(let index=0;index<entranceCount;index++) {
+        const x=index*sectionWidth,end=x+sectionWidth, stairs=x+4, bathroom=end-2;
+        const frontNumber=1+index*2+level*entranceCount*2, rearNumber=frontNumber+1;
+        const vertical=-Math.PI/2;
+        if(index>0)boundary(x,depth/2,depth,vertical);
+        // Верхняя и нижняя площадки выходят в один подъезд. Из разных
+        // концов площадки ведут самостоятельные двери в обе квартиры.
+        boundary(stairs,4,8,vertical,[stairs,1.5],`Квартира №${frontNumber}`,Math.PI/2);
+        boundary((x+end)/2,8,sectionWidth,0,[x+3,8],`Квартира №${rearNumber}`);
+        room(`entrance-${index}`,`Подъезд ${index+1} · коридор`,x,0,stairs,8);
+
+        boundary(bathroom,2,4,vertical,[bathroom,2.5],'Дверь санузла',Math.PI/2);
+        boundary((stairs+end)/2,4,end-stairs,0,[stairs+1.5,4]);
+        room(`hall-${frontNumber}`,`Квартира №${frontNumber} · Прихожая`,stairs,0,bathroom,4);
+        room(`bath-${frontNumber}`,`Квартира №${frontNumber} · Санузел`,bathroom,0,end,4);
+        if(end-stairs>=6) {
+            boundary(end-3,6,4,vertical,[end-3,6],'Дверь спальни',Math.PI/2);
+            room(`living-${frontNumber}`,`Квартира №${frontNumber} · Кухня-гостиная`,stairs,4,end-3,8);
+            room(`bedroom-${frontNumber}`,`Квартира №${frontNumber} · Спальня`,end-3,4,end,8);
+        } else {
+            room(`living-${frontNumber}`,`Квартира №${frontNumber} · Жилая комната с кухней`,stairs,4,end,8);
+        }
+
+        boundary(x+2,9,2,vertical,[x+2,9]);
+        boundary(stairs,9,2,vertical,[stairs,9],'Дверь кухни',Math.PI/2);
+        boundary((x+end)/2,10,sectionWidth,0,[x+3,10]);
+        room(`bath-${rearNumber}`,`Квартира №${rearNumber} · Санузел`,x,8,x+2,10);
+        room(`hall-${rearNumber}`,`Квартира №${rearNumber} · Прихожая`,x+2,8,stairs,10);
+        room(`kitchen-${rearNumber}`,`Квартира №${rearNumber} · Кухня`,stairs,8,end,10);
+        room(`living-${rearNumber}`,`Квартира №${rearNumber} · Спальня`,x,10,end,depth);
+    }
+    const conflictingWindows=adjustGeneratedWindows?kept.filter(o=>o.type==='window'&&o.properties?.building_generation
+        &&objects.some(p=>p.type==='wall'&&partitionMeetsWindow(p,o))):[];
+    if(objects.length)objects[0].properties.layout_rooms=rooms;
+    return {objects,rooms,connections,generation,conflictingWindows,replacedIds:previous.map(o=>o.id).filter(Number.isInteger)};
 }

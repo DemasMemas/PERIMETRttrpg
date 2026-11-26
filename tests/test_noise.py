@@ -3,7 +3,9 @@ from copy import deepcopy
 import pytest
 from app.extensions import db
 from app.models import LocationObject,LocationCombatState
+from app.models.templates import ItemTemplate
 from app.services.combat import CombatService
+from app.services.equipment_catalog import load_catalog
 from app.services.effects import apply_effect_to_health
 from app.services.noise import apply,space,hearing_modifier
 from test_grenade_rules import grenade_game
@@ -84,6 +86,28 @@ def test_outdoors_range_and_individual_headphones_order(grenade_game):
     assert next(r for r in result if r['character_id']==target.character_id)['noise_received']==20
     target.pos_x+=2;db.session.commit()
     assert all(r['character_id']!=target.character_id for r in apply(grenade_game['location'],actor.pos_x,actor.pos_y,0,40))
+
+
+@pytest.mark.parametrize('entry', [item for item in load_catalog() if item['category'] == 'headphones'],
+                         ids=lambda entry: entry['name'])
+def test_catalog_headphones_apply_noise_and_hearing_stats(grenade_game, entry):
+    actor = grenade_game['actor_location']
+    attrs = entry['attributes']
+    template = ItemTemplate(name=entry['name'], category='headphones', attributes=attrs)
+    db.session.add(template)
+    db.session.flush()
+    data = deepcopy(actor.character.data)
+    data['equipment'] = {'headphones': {'templateId': template.id}}
+    actor.character.data = data
+    db.session.commit()
+    hearing = CombatService._narrative_skill_check(data, 'skills.physical.awareness.hearing')
+    visual = CombatService._narrative_skill_check(data, 'skills.physical.awareness.visual')
+    assert hearing['equipment_modifier'] == attrs['awareness_bonus']
+    assert visual['equipment_modifier'] == 0
+    result, = apply(grenade_game['location'], actor.pos_x, actor.pos_y, 0, 40, target_ids=[actor.id])
+    received = (40 * result['space_coefficient'] - attrs['noise_absorption']) * attrs['deafening_coef']
+    assert result['noise_received'] == pytest.approx(received)
+    assert CombatService._deafness_level(actor.character.data) == pytest.approx(received)
 
 
 def test_noise_accumulates_and_decays_once_per_round_preserving_trauma_floor(grenade_game):

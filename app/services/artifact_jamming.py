@@ -3,14 +3,19 @@ import math
 
 from app.models import LocationCharacter, LocationObject
 from app.services.artifact_effects import equipped_artifacts
+from app.services.artifact_identity import artifact_catalog_name
 from app.services.explosion_geometry import distance
 
 AURAS = {'Железное сердце': 5, 'Полюс': 10}
 
 
 def aura(data):
-    names = {item.get('name') for item in equipped_artifacts(data)}
-    return next(((name, AURAS[name]) for name in ('Полюс', 'Железное сердце') if name in names), (None, 0))
+    sources = {}
+    for item in equipped_artifacts(data):
+        rule_name = artifact_catalog_name(item)
+        if rule_name in AURAS:
+            sources.setdefault(rule_name, item.get('name') or rule_name)
+    return next(((sources[name], AURAS[name]) for name in ('Полюс', 'Железное сердце') if name in sources), (None, 0))
 
 
 def local_sources(location_id, people=None):

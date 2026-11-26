@@ -1,0 +1,24 @@
+{
+  "asset": "megascans_concrete_industrial",
+  "sourceUrl": "https://www.fab.com/listings/a1de8af1-1db0-43d1-a3fe-c9e2e32d063e",
+  "author": "Quixel Megascans",
+  "license": "Fab Standard License",
+  "metersPerTile": 2,
+  "resolution": "1k",
+  "normalFormat": "OpenGL",
+  "sourceNormalFormat": "OpenGL",
+  "maps": {
+    "color": {
+      "file": "color.jpg",
+      "sha256": "788d6e62384583e31772e52dfb2682dff14cd83fd71ea6fcf8f3556ee82e7421"
+    },
+    "normal": {
+      "file": "normal.jpg",
+      "sha256": "59111812fb07de4ee5e1b358d40ecea6b37a3034a7af93f206bcdeca0f2c5c2d"
+    },
+    "arm": {
+      "file": "arm.jpg",
+      "sha256": "7d08457c157586f335448e04075181297b13675cc4b596007a5ba4f39aa8c1c1"
+    }
+  }
+}

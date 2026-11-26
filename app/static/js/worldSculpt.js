@@ -4,6 +4,7 @@ import { Server } from './api.js';
 import { showNotification } from './utils.js';
 import { isTypingTarget } from './cameraPan.js';
 import { bindNumericInput } from './worldNumericInputs.js';
+import { radiationTooltipLine } from './radiationReadings.js';
 
 let bindings;
 export function initWorldSculpt(lobbyId, state, selectTool) {
@@ -52,7 +53,7 @@ export function initWorldSculpt(lobbyId, state, selectTool) {
         for(const cell of changed.values())apply(cell,cell.height);
         updateWorldSculptHighlight(to.x,to.z,radius);
         const tile=getTile(Math.floor(to.x),Math.floor(to.z)),info=document.getElementById('tile-info-content');
-        if(tile&&info)info.innerHTML=`<b>(${Math.floor(to.x)}, ${Math.floor(to.z)})</b><br>Высота: ${Number(Number(tile.height).toFixed(3))}<br>Радиация: ${tile.radiation??0}`;
+        if(tile&&info)info.innerHTML=`<b>(${Math.floor(to.x)}, ${Math.floor(to.z)})</b><br>Высота: ${Number(Number(tile.height).toFixed(3))}<br>${radiationTooltipLine(tile.radiation)}`;
     }
     window.updateWorldSculpt=tick;
     window.beginWorldSculptStroke=(event,tile)=>{

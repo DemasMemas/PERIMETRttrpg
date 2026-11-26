@@ -2,6 +2,9 @@
 from copy import deepcopy
 import uuid
 
+from sqlalchemy import cast
+from sqlalchemy.dialects.postgresql import JSONB
+
 from app.extensions import db
 from app.models import LocationCharacter, LocationCombatState, Location, LocationObject
 from app.services.exceptions import ConflictError, PermissionDenied, ValidationError
@@ -56,17 +59,24 @@ def decide(location_id,user_id,event_id,actor_id,choice):
     if not event or actor_id not in event.get('gm_choices',[]):
         raise ConflictError('Решение уже принято или цель недоступна')
     actor=LocationCharacter.query.filter_by(id=actor_id,location_id=location_id).first()
+    if event.get('trigger')=='gm_explosion' and event.get('profile',{}).get('fuse') in {'round','turn_end'}:
+        # Совместимость с уже сохранённым поздним выбором целей запала.
+        event.update(trigger='short_fuse',remaining_actor_ids=list(state.turn_order or []))
     if choice=='include' and actor:
         if actor_id not in (state.turn_order or []):
             CombatService.add_combat_participant(location_id,user_id,actor_id,_commit=False,_allow_incapacitated=True)
-        if event['trigger']=='short_fuse':
+        if event['trigger']=='short_fuse' and actor_id not in event.get('remaining_actor_ids',[]):
             event.setdefault('remaining_actor_ids',[]).append(actor_id)
     else:
         event.setdefault('excluded_actor_ids',[]).append(actor_id)
     event['gm_choices'].remove(actor_id)
     # Два окна ГМа не должны применить одно решение и один урон дважды.
+    pending_column=LocationCombatState.pending_explosives
+    if db.session.get_bind().dialect.name=='postgresql':
+        # У JSON нет оператора равенства; JSONB сравнивает содержимое снимка.
+        pending_column=cast(pending_column,JSONB)
     claimed=LocationCombatState.query.filter_by(id=state.id).filter(
-        LocationCombatState.pending_explosives==expected).update(
+        pending_column==expected).update(
             {LocationCombatState.pending_explosives:events},synchronize_session=False)
     if claimed!=1:
         raise ConflictError('Состав участников взрыва уже изменился; обновите состояние боя')
@@ -85,6 +95,15 @@ def decide(location_id,user_id,event_id,actor_id,choice):
             state.area_effects=[*(state.area_effects or []),result['area']]
         detonations.append({'item_name':ready['item_name'],'impact':{'x':ready['x'],'y':ready['y']},
                             'detonated':True,'explosion':result})
+        from app.models import LobbyCharacter
+        from app.services.action_journal import append_result
+        from sqlalchemy.orm.attributes import flag_modified
+        source=db.session.get(LobbyCharacter,ready['profile'].get('source_character_id')) if ready['profile'].get('source_character_id') else None
+        if source:
+            data=deepcopy(source.data or {})
+            append_result(data,'explosion:'+ready['id'],'explosive_attack','Взрыв: '+ready['item_name'],result,
+                location_id=location_id,outcome='Детонация после решения ГМа о целях.')
+            source.data=data;flag_modified(source,'data')
     state.pending_explosives=events+[e for e in state.pending_explosives or [] if e.get('id') not in original_ids]
     current=db.session.get(LocationCharacter,state.current_location_character_id)
     if current:

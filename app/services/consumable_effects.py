@@ -192,6 +192,12 @@ def _with_consumption_cost(profile, name, section, description):
     if not isinstance(direct, dict):
         return profile
     name = str(name or '').strip().casefold()
+    if name == 'активированный уголь (таблетка)' and not profile.get('editor_version'):
+        direct = {key: value for key, value in direct.items() if key != 'action_points_delta'}
+        profile = {**profile, 'direct': direct,
+            'modifiers': [m for m in profile.get('modifiers') or [] if m.get('stat') != 'action_points'],
+            'effects': [e for e in profile.get('effects') or [] if not str(e.get('name') or '').startswith('ОД ')],
+        }
     if (name == 'плитка гематогена' and not profile.get('editor_version')
             and direct.get('exhaustion_if_no_water')):
         direct = dict(direct)
@@ -272,6 +278,11 @@ def enrich_imported_consumable(attributes, description, *, name=None, subcategor
     if set(old_direct) <= structural and not result.get('modifiers'):
         result['direct'].update(parsed.get('direct') or {})
     name = str(attributes['catalog_name']).casefold()
+    if name == 'ингибитор':
+        for field in ('delay', 'duration', 'sleep_duration'):
+            result['direct'].pop(field, None)
+        result['status_removals'] = []
+        result['notes'] = [note for note in result.get('notes', []) if note != 'inhibitor_cleanup']
     if ('movement_points_delta' not in parsed['direct']
             and _without_movement_duration(description) != description):
         result['direct'].pop('movement_points_delta', None)
@@ -296,7 +307,12 @@ def enrich_imported_consumable(attributes, description, *, name=None, subcategor
     if 'полукровка' in name:
         result['direct'].pop('infection_multiplier',None)
         result['direct']['infection_delta']=-50
-    if name=='морфин':
+    repeated_painkiller = name in {'анальгин (таблетка)', 'анальгин', 'аспирин (таблетка)', 'аспирин',
+                                  'ибупрофен (таблетка)', 'ибупрофен', 'настойка боярышника'}
+    if repeated_painkiller:
+        for field in ('pain_delta', 'duration', 'delay'):
+            result['direct'].pop(field, None)
+    if name=='морфин' or repeated_painkiller:
         result['effects']=[effect for effect in result.get('effects') or [] if effect.get('type')!='delayed_treatment']
     if name == 'регенеративный стимулятор звезда':
         result['direct']['exhaustion_delta'] = parsed['direct']['exhaustion_delta']
@@ -309,6 +325,8 @@ def enrich_imported_consumable(attributes, description, *, name=None, subcategor
         'препарат "радист"': ('exhaustion_delta', {'exhaustion', 'temporary_exhaustion', 'periodic_adjustment'}),
         'научный стимпак': ('radiation_delta', {'radiation', 'radiation_treatment'}),
         'стимулятор шумодав': (None, {'deafness'}),
+        'стимулятор гора': ('pain_delta', {'pain'}),
+        'питательный стимулятор': ('pain_delta', {'pain'}),
     }
     correction = periodic_corrections.get(name.replace('«', '"').replace('»', '"'))
     if correction:
@@ -318,9 +336,6 @@ def enrich_imported_consumable(attributes, description, *, name=None, subcategor
         result['effects'] = [effect for effect in result.get('effects') or [] if effect.get('type') not in kinds]
         if name == 'стимулятор шумодав':
             result['status_additions'] = [status for status in result.get('status_additions') or [] if status != 'deafness']
-    if ('питательный стимулятор' in name and old_direct.get('pain_delta') == 3
-            or name == 'стимулятор гора' and old_direct.get('pain_delta') == 1):
-        result['direct']['pain_delta'] = -1
     if parsed['direct'].get('temporary_limb_health_moves'):
         result['direct'].pop('temporary_limb_health_minutes', None)
     if re.search(r'(?:\d+|одно)\s+(?:перемещени|передвижени)', description, re.I):
@@ -338,7 +353,7 @@ def enrich_imported_consumable(attributes, description, *, name=None, subcategor
             if not duplicate:
                 result[field].append(deepcopy(entry))
     result, _ = correct_owl_profile(result, result['direct'], attributes['catalog_name'])
-    result['catalog_rules_version'] = '2026-11-04-duration'
+    result['catalog_rules_version'] = '2026-11-22-periodic-effects'
     return _with_consumption_cost(result, catalog_name, section, description)
 
 
@@ -358,6 +373,8 @@ def _effect(effect_type: str, value: Any = 0, *, remaining: Optional[int] = None
 
 def parse_consumable_effects(description: str) -> Dict[str, Any]:
     text = _normalize(description)
+    # Цена восстановления относится к работе с фильтром, а не к эффекту таблетки.
+    text = re.sub(r'восстановлени[ея] фильтра\s*(?:стоит|[-−–—])\s*24\s*ОД\b', '', text, flags=re.I)
     lower = text.lower()
     profile: Dict[str, Any] = {
         "direct": {},

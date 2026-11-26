@@ -113,6 +113,23 @@ def _activity_input(value):
     return {'id':identifier,'name':name.strip(),'duration_minutes':duration,'note':note.strip()}
 
 
+def delete_plan(lobby, plan_id, user_id, payload):
+    """Удаляет один план, сохраняя запрос, броски в чате и игровые ресурсы."""
+    _gm(lobby, user_id)
+    plan = _plan(lobby, plan_id, user_id)
+    if not isinstance(payload, dict) or set(payload) != {'revision'} or type(payload['revision']) is not int:
+        raise ValidationError('Укажите версию удаляемого плана')
+    if payload['revision'] != plan.revision:
+        raise ConflictError('План изменился. Обновите его перед удалением')
+    notice = {'lobby_id': lobby.id, 'request_id': plan.request_id, 'plan_id': plan.id, 'deleted': True}
+    recipients = {lobby.gm_id, plan.owner_id}
+    db.session.delete(plan)
+    _commit()
+    for recipient in recipients:
+        socketio.emit('time_plans_changed', notice, room=f'user_{recipient}')
+    return {'deleted': plan_id}
+
+
 def _owner_fields(activities):
     return [{key:entry[key] for key in ('id','name','duration_minutes','note')} for entry in activities]
 

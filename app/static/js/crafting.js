@@ -1,12 +1,24 @@
 import {Server} from './api.js';
 import {showNotification} from './utils.js';
-import {modificationTitle,renderModificationMap} from './modificationOptions.js';
+import {modificationTitle,modificationTargetLabel,renderModificationParts,renderModificationMap} from './modificationOptions.js';
 
 const el=(tag,text,css)=>{const e=document.createElement(tag);if(text!=null)e.textContent=text;if(css)e.className=css;return e;};
 const button=(text,action)=>{const b=el('button',text,'btn btn-secondary');b.type='button';b.onclick=action;return b;};
 const select=(label,rows)=>{
     const e=el('select',null,'form-control');e.setAttribute('aria-label',label);
     for(const [value,text] of rows){const option=el('option',text);option.value=value;e.append(option);}return e;
+};
+const signed=value=>`${value>=0?'+':''}${value}`;
+const materialList=materials=>materials.length?materials.map(m=>`${m.name} × ${m.quantity}`).join(', '):'Материалов не получится';
+const workCard=(title,css='')=>{const card=el('section',null,`crafting-info-card ${css}`);card.append(el('h4',title));return card;};
+const sceneDescription=(scene,lobbyId)=>{
+    const box=el('div',null,'crafting-scene');
+    if(!scene){box.append(el('p','Персонаж не находится в подлокации. Уточните место работы у игрока.'));return box;}
+    const link=el('a',scene.name);link.href=`/lobbies/${lobbyId}/page?location=${scene.location_id}`;link.target='_blank';link.rel='noopener';
+    link.title='Открыть место работы в новой вкладке';box.append(link);
+    box.append(el('p',`Клетка (${scene.x}, ${scene.y}) · ${scene.floor===0?'Наземный этаж':`Этаж ${scene.floor}`} · Глобальная карта (${scene.world_x}, ${scene.world_z})`,'crafting-muted'));
+    if(scene.description){const description=el('details',null,'crafting-scene-description');description.append(el('summary','Описание места'),el('p',scene.description));box.append(description);}
+    return box;
 };
 const ammoRecipeCategory=id=>({'recipe-v22':1,'recipe-v23':2,'recipe-v24':3,
     'recipe-v25':1,'recipe-v26':2,'recipe-v27':3,'recipe-v28':1,'recipe-v29':2,'recipe-v30':3})[id];
@@ -18,12 +30,22 @@ const recipeLabel=recipe=>{
         :recipe.output_count>1?recipe.output_name:recipe.name;
 };
 
+export function craftingAdditionalTabLabel(snapshot) {
+    const hasFlamethrowers=Boolean(snapshot.flamethrowers?.length);
+    const hasBuckshot=snapshot.buckshot_tuning!=null;
+    const hasHistory=Boolean(snapshot.state?.history?.length);
+    if(hasFlamethrowers&&hasBuckshot)return hasHistory?'Огнемёты, картечь и история':'Огнемёты и картечь';
+    if(hasFlamethrowers)return hasHistory?'Огнемёты и история':'Огнемёты';
+    if(hasBuckshot)return hasHistory?'Картечь и история':'Доработка картечи';
+    return hasHistory?'История работ':null;
+}
+
 export async function showCrafting({characterId,lobbyId,onSaved,recipeId='',stationId,modificationTarget}){
     document.getElementById('crafting-modal')?.closeCrafting?.();
     const modal=el('div',null,'modal');modal.id='crafting-modal';modal.style.display='flex';
     const panel=el('div',null,'modal-content');panel.style.cssText='max-width:900px;max-height:90vh;overflow:hidden;display:flex;flex-direction:column';
     modal.append(panel);document.body.append(modal);
-    const header=el('div',null,'block-header');header.append(el('h3','Создание, модификации и разбор'));
+    const header=el('div',null,'block-header'),windowTitle=el('h3','Создание, модификации и разбор');header.append(windowTitle);
     const socket=window.socket;
     const handlers={};
     const close=()=>{
@@ -36,8 +58,9 @@ export async function showCrafting({characterId,lobbyId,onSaved,recipeId='',stat
     header.append(button('×',close));panel.append(header);
     const body=el('div',null,'crafting-body');panel.append(body);
     let snapshot,busy=false,selectedRecipe=recipeId,searchValue='',generation=0,snapshotGeneration=0;
-    let operationError='';
+    let operationError='',view='workshop',requestsGeneration=0,blockedFinishJob;
     const meatBatchSettings = new Map();
+    const requestDrafts=new Map();
     let activeTab=modificationTarget?'modifications':'creation',selectedGroup='Все';
     const targetKey=entry=>String(entry.item.id || JSON.stringify(entry.path));
     const modSelection={target:modificationTarget && String(modificationTarget.id || JSON.stringify(modificationTarget.path))};
@@ -46,7 +69,8 @@ export async function showCrafting({characterId,lobbyId,onSaved,recipeId='',stat
         body.querySelectorAll('button,select,input').forEach(e=>{e.disabled=true;});
         try{
             const response=await Server.craft(targetId,{operation,operation_id:crypto.randomUUID(),character_revision:revision,...payload});
-            if(operation==='modify')activeTab='creation';
+            if (payload.enqueue && response.result?.queued_at != null) showNotification('Работа добавлена в очередь','success');
+            if(operation==='modify' && !payload.enqueue)activeTab='creation';
             if(targetId===characterId)await onSaved?.(response.data);
             await refresh();return response;
         }catch(error){
@@ -61,6 +85,8 @@ export async function showCrafting({characterId,lobbyId,onSaved,recipeId='',stat
         const fresh=await Server.getCrafting(characterId);
         if(requested!==snapshotGeneration||!modal.isConnected)return;
         snapshot=fresh;
+        if(view==='requests'){await showRequests();return;}
+        windowTitle.textContent='Создание, модификации и разбор';
         body.replaceChildren();
         if (operationError) {
             const error = el('p', operationError, 'error-message');
@@ -69,30 +95,43 @@ export async function showCrafting({characterId,lobbyId,onSaved,recipeId='',stat
         }
         const toolbar=el('div',null,'crafting-toolbar');
         toolbar.append(button('Обновить',refresh));
-        if(snapshot.is_gm)toolbar.append(button('Подтверждения условий сцены',showRequests));
+        if(snapshot.is_gm)toolbar.append(button('Заявки на условия рецептов',showRequests));
         const job=snapshot.state.current;
+        if (view === 'queue' && !job) view = 'workshop';
+        const queueMode = view === 'queue';
+        if (queueMode) {
+            toolbar.append(button('К текущей работе',()=>{view='workshop';activeTab='creation';void refresh();}));
+        } else if (snapshot.queue_allowed) {
+            toolbar.append(button('Добавить в очередь',()=>{view='queue';activeTab='salvage';void refresh();}));
+        }
         panel.classList.toggle('crafting-workshop',activeTab==='modifications');
-        if(job&&activeTab==='modifications'){
+        if(job && !queueMode && activeTab==='modifications'){
             toolbar.append(button('К текущей работе',()=>{activeTab='creation';void refresh();}));
             body.append(toolbar);
             renderModifications(body,true);
             return;
         }
         body.append(toolbar);
-        if(job){
+        if(job && !queueMode){
             const minutes=Math.ceil(job.remaining_seconds/60);
             const status=job.phase==='preparing'
                 ? `Подготовка · осталось ${minutes} мин. ${job.at_station?'Побудьте рядом с аппаратом.':'Вернитесь к аппарату, чтобы продолжить.'}`
                 : job.phase==='running'?`Аппарат работает сам · осталось ${minutes} мин. Можно уйти.`
                 : job.phase==='ready'?(job.at_station?'Партия готова.':'Партия готова. Вернитесь к аппарату за результатом.')
-                : job.remaining_seconds>0?`Работа идёт. Осталось ${minutes} мин игрового времени.`:'Время работы прошло. Можно завершить создание.';
+                : job.remaining_seconds>0?`Работа идёт. Осталось ${minutes} мин игрового времени.`:'Время работы прошло. Можно завершить работу.';
             body.append(el('h4',job.name),el('p',status));
             if(job.station_usage?.tool_use_saved)body.append(el('p','«Конструктор» сохранил заряд инструмента станка.'));
             if(job.kind==='book'){
                 body.append(el('p','Чтение книги продолжается в КПК → Файлы.'));
                 return;
             }
-            if(job.kind==='salvage')body.append(el('p',`Разбор: к100 + ${job.bonus} по таблице добычи.`));
+            if(job.kind==='salvage'){
+                const summary=workCard('Разбор снаряжения');
+                summary.append(el('p',`В работе: ${job.escrow[0]?.item.name||job.name} × ${job.quantity}. До завершения предмет недоступен.`),
+                    el('p',`При завершении: к100 ${signed(job.bonus)}. Чем выше итог, тем больше добыча.`),
+                    el('p','После завершения предмет исчезнет, а материалы попадут в инвентарь. До завершения работу можно отменить и вернуть предмет.','crafting-warning'));
+                body.append(summary);
+            }
             else if(job.kind==='buckshot_tuning')body.append(el('p','Доработанная картечь теряет 25 урона за метр после пятого.'));
             else body.append(el('p',`Итоговая СЛ: ${job.quote.difficulty}. ${job.quote.automatic_success?'Автоуспех.':'Успех: к100 строго выше СЛ.'}`));
             const choices=[];
@@ -102,11 +141,27 @@ export async function showCrafting({characterId,lobbyId,onSaved,recipeId='',stat
                     const choice=select('Компонент при неудаче',job.escrow.map((e,index)=>[index,`${e.item.name} · зарезервировано ${e.amount}`]));body.append(choice);choices.push(choice);
                 }
             }
-            const finish=button(job.kind==='buckshot_tuning'?'Забрать картечь':job.phase?'Забрать результат · к100':'Завершить · к100',
-                ()=>act('finish',{job_id:job.id,chosen_loss:choices.map(e=>Number(e.value))}));
-            finish.disabled=job.remaining_seconds>0||Boolean(job.phase&&!job.at_station);body.append(finish);
+            const finishMessage = el('p', null, 'crafting-warning');
+            finishMessage.setAttribute('role', 'alert');
+            finishMessage.hidden = true;
+            const blockedReason = job.salvage_roll?.awaiting_gm
+                ? 'Для завершения разбора дождитесь решения ГМа.'
+                : job.remaining_seconds > 0
+                    ? `Время работы ещё не истекло. Осталось ${minutes} мин игрового времени.`
+                    : job.phase && !job.at_station ? 'Вернитесь к аппарату, чтобы забрать результат.' : '';
+            const explainWait = ()=>{
+                blockedFinishJob = job.id;
+                finishMessage.hidden = false;
+                finishMessage.textContent = blockedReason;
+            };
+            if (blockedReason && blockedFinishJob === job.id) explainWait();
+            const finish=button(job.kind==='buckshot_tuning'?'Забрать картечь':job.phase?'Забрать результат · к100':'Завершить · к100', ()=>{
+                if (blockedReason) return explainWait();
+                return act('finish',{job_id:job.id,chosen_loss:choices.map(e=>Number(e.value))});
+            });
+            finish.dataset.waiting = String(Boolean(blockedReason));
+            body.append(finish);
             if(job.salvage_roll?.awaiting_gm){
-                finish.disabled=true;
                 body.append(el('p',`Результат ${job.salvage_roll.total}: в книге эта строка не заполнена. Предмет сохранён, нужен выбор ГМа.`));
                 if(snapshot.is_gm){
                     const bands=snapshot.catalog.salvage[job.salvage_kind];
@@ -114,20 +169,33 @@ export async function showCrafting({characterId,lobbyId,onSaved,recipeId='',stat
                     body.append(ruling,button('ГМ: применить строку таблицы',()=>act('finish',{job_id:job.id,salvage_band:Number(ruling.value)})));
                 }
             }
-            body.append(button('Отменить работу',async()=>{if(window.confirm('Отменить работу и вернуть зарезервированные компоненты?'))await act('cancel',{job_id:job.id});}));
+            const cancelMessage = job.kind === 'modification'
+                ? 'Отменить установку? Заряды и материалы за начатую работу будут списаны.'
+                : 'Отменить работу и вернуть зарезервированные компоненты?';
+            body.append(button('Отменить работу',async()=>{if(window.confirm(cancelMessage))await act('cancel',{job_id:job.id});}));
+            body.append(finishMessage);
+            renderQueue(body);
             if(job.escrow.length)body.append(el('h4','Зарезервированные компоненты'));
             for(const entry of job.escrow)body.append(el('p',`${entry.item.name} × ${entry.amount}`));
             return;
         }
+        if (queueMode) {
+            body.append(el('p','Работы идут по порядку. Время второй работы начнёт идти, когда пройдёт время первой. Каждый результат нужно забрать отдельно.','crafting-muted'));
+            renderQueue(body);
+        }
         const tabs=el('div',null,'crafting-tabs');tabs.setAttribute('role','tablist');body.append(tabs);
         const panes={creation:el('section',null,'crafting-pane'),modifications:el('section',null,'crafting-pane'),salvage:el('section',null,'crafting-pane'),other:el('section',null,'crafting-pane')};
-        for(const [key,label] of [['creation','Создание'],['modifications','Модификации'],['salvage','Разбор'],['other','Другое']]){
+        const extraLabel=craftingAdditionalTabLabel(snapshot);
+        const availableTabs = queueMode ? [['creation','Создание'],['modifications','Модификации'],['salvage','Разбор']]
+            : [['creation','Создание'],['modifications','Модификации'],['salvage','Разбор'],...(extraLabel?[['other',extraLabel]]:[])];
+        if(!availableTabs.some(([key])=>key===activeTab))activeTab='creation';
+        for(const [key,label] of availableTabs){
             const tab=button(label,()=>{activeTab=key;activateTab();});tab.setAttribute('role','tab');tab.dataset.craftingTab=key;tabs.append(tab);
             panes[key].dataset.craftingPane=key;body.append(panes[key]);
         }
         const activateTab=()=>{
             panel.classList.toggle('crafting-workshop',activeTab==='modifications');
-            for(const [key,pane] of Object.entries(panes)){pane.hidden=key!==activeTab;const tab=tabs.querySelector(`[data-crafting-tab="${key}"]`);tab.setAttribute('aria-selected',String(key===activeTab));tab.classList.toggle('is-active',key===activeTab);}
+            for(const [key,pane] of Object.entries(panes)){pane.hidden=key!==activeTab;const tab=tabs.querySelector(`[data-crafting-tab="${key}"]`);if(tab){tab.setAttribute('aria-selected',String(key===activeTab));tab.classList.toggle('is-active',key===activeTab);}}
         };
         activateTab();
         const filter=el('input',null,'form-control');filter.type='search';filter.placeholder='Поиск рецепта';filter.setAttribute('aria-label','Поиск рецепта');filter.value=searchValue;panes.creation.append(filter);
@@ -215,7 +283,7 @@ export async function showCrafting({characterId,lobbyId,onSaved,recipeId='',stat
                     let statusIndex=0;
                     for(const component of plan.recipe.components){
                         if(/^доступ к |^в округе должна быть мебель из дерева или готовые доски$|^трава$/i.test(component.name)){
-                            preview.append(el('p',component.name));continue;
+                            if(/^трава$/i.test(component.name))preview.append(el('p',component.name));continue;
                         }
                         const status=plan.component_status?.[statusIndex++];
                         const options=status?.alternatives || component.alternatives || [component];
@@ -229,9 +297,12 @@ export async function showCrafting({characterId,lobbyId,onSaved,recipeId='',stat
                                 `${option.name} ${option.available}/${option.required}`).join(' или ')));
                         }
                     }
-                    for(const missing of plan.other_missing || plan.missing)preview.append(el('p',missing,'error-message'));
-                    const start=button(plan.preparation_seconds?'Начать подготовку':'Начать создание',()=>act('start',{recipe_id:recipe.id,tool_option:Number(tool.value),approval_id:approval?.id,...ammoPayload}));
-                    start.disabled=plan.missing.length>0;preview.append(start);
+                    for(const missing of plan.other_missing || plan.missing)if(!missing.startsWith('Нужно подтверждение условий ГМом:'))preview.append(el('p',missing,'error-message'));
+                    const queueBlocked = queueMode && (plan.station_id || plan.preparation_seconds);
+                    if (queueBlocked) preview.append(el('p','Для работы у станка или аппарата сначала завершите текущую работу.','crafting-warning'));
+                    const start=button(queueMode?'Поставить создание в очередь':plan.preparation_seconds?'Начать подготовку':'Начать создание',
+                        ()=>act('start',{recipe_id:recipe.id,tool_option:Number(tool.value),approval_id:approval?.id,enqueue:queueMode,...ammoPayload}));
+                    start.disabled=plan.missing.length>0 || Boolean(queueBlocked);preview.append(start);
                 }catch(error){if(quoteGeneration===generation)preview.replaceChildren(el('p',error.message));}
             };
             tool.onchange=updateQuote;
@@ -240,11 +311,16 @@ export async function showCrafting({characterId,lobbyId,onSaved,recipeId='',stat
             if(ammo){ammo.onchange=()=>{fillAmmoVariants();void updateQuote();};ammoVariant.onchange=updateQuote;}
             await updateQuote();
             if(!modal.isConnected||selectedRecipe!==recipe.id)return;
-            if(recipe.components.some(component=>/^доступ к |^в округе должна быть мебель из дерева или готовые доски$/i.test(component.name))){
-                detail.append(el('h4','Условие сцены'),el('p','ГМ подтверждает доступ к указанному в рецепте условию. Это не меняет СЛ и действует для одной работы.'));
-                detail.append(button('Попросить подтверждение ГМа',()=>act('request_tool',{recipe_id:recipe.id})));
-                for(const request of snapshot.state.tool_requests||[])if(request.recipe_id===recipe.id&&request.environment)
-                    detail.append(el('p',`Условие сцены: ${{pending:'ожидает ГМа',approved:'подтверждено',rejected:'отклонено'}[request.status]}${request.used?' · использовано':''}`));
+            const conditions=recipe.components.filter(component=>/^доступ к |^в округе должна быть мебель из дерева или готовые доски$/i.test(component.name));
+            if(conditions.length){
+                const condition=workCard('ГМ должен проверить место работы','crafting-condition-card');
+                for(const component of conditions)condition.append(el('p',component.name,'crafting-condition-text'));
+                condition.append(sceneDescription(snapshot.scene,lobbyId),el('p','Отправьте заявку. ГМ проверит это условие в указанном месте и ответит в окне «Заявки на условия рецептов». Подтверждение нужно для одной работы; материалы и инструменты всё равно понадобятся.'));
+                const latest=snapshot.state.tool_requests?.filter(r=>r.recipe_id===recipe.id&&r.environment).at(-1);
+                if(latest)condition.append(el('p',latest.used?'Предыдущее подтверждение уже использовано.':({pending:'Заявка отправлена — ожидаем решения ГМа.',approved:'ГМ подтвердил условие. Можно начать работу, если выполнены остальные требования.',rejected:'ГМ не подтвердил условие. Уточните, чего не хватает, прежде чем отправлять новую заявку.'}[latest.status]),'crafting-status'));
+                if(latest?.comment)condition.append(el('p',`Ответ ГМа: ${latest.comment}`));
+                const ask=button('Отправить заявку ГМу',()=>act('request_tool',{recipe_id:recipe.id}));
+                ask.disabled=Boolean(latest&&!latest.used&&['pending','approved'].includes(latest.status));condition.append(ask);detail.append(condition);
             }
         };
         recipes.onchange=()=>{void show();paintCards();};
@@ -253,10 +329,9 @@ export async function showCrafting({characterId,lobbyId,onSaved,recipeId='',stat
             paintCards();
         };
         paintCards();
-        await show();
-        if(snapshot.targets.length)renderModifications(panes.modifications);
+        if(snapshot.targets.length)renderModifications(panes.modifications,false,queueMode);
         else panes.modifications.append(el('p','Нет снаряжения для модификации.'));
-        renderSalvage(panes.salvage);
+        renderSalvage(panes.salvage, queueMode);
         renderFlamethrowers(panes.other);
         if(snapshot.buckshot_tuning!=null){
             const tuning=el('section');tuning.append(el('h4','Доработка картечи 12×70'));
@@ -270,7 +345,24 @@ export async function showCrafting({characterId,lobbyId,onSaved,recipeId='',stat
             }else tuning.append(el('p','В инвентаре нет картечи для доработки.'));
             panes.other.append(tuning);
         }
-        if(snapshot.state.history?.length){panes.other.append(el('h4','Последние работы'));for(const result of snapshot.state.history.slice(-5).reverse())panes.other.append(el('p',`${result.name}: ${result.cancelled?'отменено':result.spoiled_by_station?'результат испорчен кустарным станком':result.success?'готово':'неудача'}${result.roll!=null?(result.kind==='salvage'?` · к100 ${result.roll} + ${result.bonus} = ${result.total} · ${result.materials.map(m=>`${m.name} ×${m.quantity}`).join(', ')||'без добычи'}`:` · к100 ${result.roll}, СЛ ${result.difficulty}`):''}`));}
+        if(snapshot.state.history?.length){
+            panes.other.append(el('h4','Последние работы'));
+            for(const result of snapshot.state.history.slice(-5).reverse()){
+                const status=result.cancelled?'отменено':result.spoiled_by_station?'результат испорчен кустарным станком':result.success?'готово':'неудача';
+                let details='';
+                if(result.roll!=null){
+                    if(result.kind==='salvage'){
+                        const modifier=result.bonus<0?` − ${Math.abs(result.bonus)}`:result.bonus>0?` + ${result.bonus}`:'';
+                        const materials=result.materials.map(m=>`${m.name} × ${m.quantity}`).join(', ')||'без добычи';
+                        details=` · к100 ${result.roll}${modifier} = ${result.total} · ${materials}`;
+                    }else{
+                        details=` · к100 ${result.roll}, СЛ ${result.difficulty}`;
+                    }
+                }
+                panes.other.append(el('p',`${result.name} · ${status}${details}`));
+            }
+        }
+        await show();
     };
     const renderFlamethrowers=container=>{
         if(!snapshot.flamethrowers?.length)return;
@@ -313,31 +405,100 @@ export async function showCrafting({characterId,lobbyId,onSaved,recipeId='',stat
             }));
         }
     };
-    const renderSalvage=container=>{
-        container.append(el('h4','Разбор предметов'));
-        const candidates=snapshot.inventory.filter(e=>e.salvage_kind && (e.item.category!=='ammo'||Number(e.item.quantity)>=20));
-        const tools=snapshot.inventory.filter(e=>e.salvage_tool_bonus>0);
-        if(!candidates.length)container.append(el('p','Нет предметов для разбора. Подходят оружие, броня, гранаты, электроника и стопки от 20 одинаковых патронов.'));
-        if(!candidates.length)return;
-        container.append(el('p','Инструмент не обязателен, но даёт бонус к броску разбора.'));
-        const section=el('div',null,'crafting-salvage');container.append(section);
-        const target=select('Предмет для разбора',candidates.map((e,i)=>[i,e.item.name]));
-        const tool=select('Инструмент для разбора',[['','Без инструмента'],...tools.map((e,i)=>[i,`${e.item.name} · +${e.salvage_tool_bonus}`])]);
-        const amount=el('input',null,'form-control');amount.type='number';amount.min=1;amount.step=1;amount.value=1;amount.setAttribute('aria-label','Количество для разбора');
-        const update=()=>{const item=candidates[Number(target.value)].item;amount.disabled=item.category!=='ammo';amount.value=item.category==='ammo'?Math.min(Number(item.quantity)||1,20):1;amount.max=item.quantity||1;};
-        target.onchange=update;update();
-        section.append(el('label','Предмет'),target,el('label','Инструмент (необязательно)'),tool,el('label','Количество (для патронов)'),amount,button('Начать разбор',async()=>{
-            const payload={path:candidates[Number(target.value)].path,quantity:Number(amount.value)};
-            if(tool.value!=='')payload.tool_path=tools[Number(tool.value)].path;
-            try{
-                const result=(await Server.craft(characterId,{operation:'quote_salvage',...payload})).result;
-                if(window.confirm(`${result.name}: разбор займёт ${result.duration_seconds/60} мин. Бросок к100 + ${result.bonus}. После завершения предмет исчезнет. Начать?`))await act('salvage',payload);
-            }catch(error){showNotification(error.message,'system');}
-        }));
+    const renderQueue = container => {
+        const queue = snapshot.state.queue || [];
+        if (!queue.length) return;
+        const card = workCard('Очередь работ');
+        const list = el('ol');
+        for (const job of queue) {
+            const row = el('li');
+            const status = job.remaining_seconds === 0 ? 'Время прошло. Можно забрать результат после предыдущей работы.'
+                : job.starts_in_seconds > 0 ? `Начнётся через ${Math.ceil(job.starts_in_seconds / 60)} мин · готовность через ${Math.ceil(job.remaining_seconds / 60)} мин`
+                    : `В работе · осталось ${Math.ceil(job.remaining_seconds / 60)} мин`;
+            const cancellation = job.kind === 'modification' && job.starts_in_seconds === 0
+                ? `Отменить «${job.name}»? Набор вернётся. Заряды и материалы за начатую установку будут списаны.`
+                : `Убрать «${job.name}» из очереди и вернуть зарезервированные компоненты?`;
+            row.append(el('strong',job.name), el('p',status,'crafting-muted'),
+                button('Убрать из очереди', async ()=>{
+                    if (window.confirm(cancellation)){
+                        await act('cancel',{job_id:job.id});
+                    }
+                }));
+            list.append(row);
+        }
+        card.append(list);
+        container.append(card);
     };
-    const renderModifications=(container,readOnly=false)=>{
+    const renderSalvage=(container,queueMode)=>{
+        container.append(el('h4','Разбор предметов'));
+        const candidates=snapshot.inventory.filter(e=>e.salvage_kind && (e.salvage_kind!=='ammo'||Number(e.item.quantity)>=20));
+        const tools=snapshot.inventory.filter(e=>e.salvage_tool_bonus>0);
+        const intro=el('p','Получите материалы из ненужного снаряжения. Работать можно вне боя; время работы проходит вместе с игровым временем комнаты. Выберите предмет — ниже появятся расчёт броска и возможная добыча.','crafting-muted');
+        container.append(intro);
+        if(!candidates.length)container.append(el('p','Сейчас нечего разобрать. Подходят оружие, броня, гранаты, электроника и стопки от 20 одинаковых патронов. Сначала перенесите предмет в доступный инвентарь.','crafting-empty'));
+        if(!candidates.length)return;
+        const section=el('div',null,'crafting-salvage-layout');container.append(section);
+        const settings=workCard('1. Что разбираем'),preview=workCard('2. Что получится');section.append(settings,preview);
+        const target=select('Предмет для разбора',candidates.map((e,i)=>[i,`${e.item.name} · в наличии ${e.item.quantity||1}`]));
+        const tool=select('Инструмент для разбора',[['','Без инструмента · +0'],...tools.map((e,i)=>[i,`${e.item.name} · ${signed(e.salvage_tool_bonus)} к броску`])]);
+        const amountRow=el('label','Количество патронов','crafting-salvage-amount');
+        const amount=el('input',null,'form-control');amount.type='number';amount.min=20;amount.step=1;amount.required=true;amount.setAttribute('aria-label','Количество для разбора');
+        amountRow.append(amount);
+        const targetLabel=el('label','Предмет для разбора','crafting-field');targetLabel.append(target);
+        const toolLabel=el('label','Инструмент','crafting-field');toolLabel.append(tool);
+        const info=el('p',null,'crafting-muted');
+        settings.append(targetLabel,amountRow,toolLabel,el('p','Можно работать без инструмента. Выбранный инструмент даёт бонус и остаётся у персонажа.','crafting-muted'),info);
+        let quoteVersion=0;
+        const payload=()=>({path:candidates[Number(target.value)].path,quantity:Number(amount.value),
+            ...(tool.value!==''?{tool_path:tools[Number(tool.value)].path}:{})});
+        const updatePreview=async()=>{
+            const version=++quoteVersion;
+            preview.replaceChildren(el('h4','2. Что получится'));
+            if(!amount.disabled&&!amount.checkValidity()){
+                preview.append(el('p',`Выберите от 20 до ${amount.max} одинаковых патронов. Количество должно быть целым.`,'crafting-warning'));return;
+            }
+            preview.append(el('p','Рассчитываем время и добычу…'));
+            try{
+                const result=(await Server.craft(characterId,{operation:'quote_salvage',...payload()})).result;
+                if(version!==quoteVersion||!preview.isConnected)return;
+                preview.replaceChildren(el('h4','2. Что получится'));
+                const facts=el('div',null,'crafting-facts');
+                for(const [label,value] of [['Предмет',`${result.name} × ${result.quantity}`],['Время',`${result.duration_seconds/60} минут`],['Бросок при завершении',`к100 ${signed(result.bonus)}`]]){
+                    const fact=el('div');fact.append(el('small',label),el('strong',value));facts.append(fact);
+                }
+                preview.append(facts);
+                const calculation=el('details',null,'crafting-calculation');calculation.append(el('summary','Из чего складывается бросок'));
+                for(const row of result.breakdown){const line=el('div',null,'crafting-calculation-row');line.append(el('span',row.label),el('strong',signed(row.value)));calculation.append(line);}
+                preview.append(calculation);
+                if(result.modifications)preview.append(el('p',`Модификаций: ${result.modifications}. Каждая увеличивает выход материалов на 25%.`));
+                if(result.utilizer_risk_percent)preview.append(el('p','«Утилизатор»: добыча × 1,5, но есть 10% риска потерять все материалы.','crafting-warning'));
+                if(result.result_shift)preview.append(el('p',`Особые черты сдвигают добычу на ${Math.abs(result.result_shift)} ${result.result_shift>0?'ступень выше':'ступень ниже'}. Это уже учтено в таблице.`));
+                preview.append(el('h5','Возможная добыча'));
+                const table=el('table',null,'crafting-outcomes'),thead=el('thead'),tr=el('tr');
+                for(const label of ['Выпадет на к100','Шанс к100','Материалы'])tr.append(el('th',label));thead.append(tr);table.append(thead);
+                const tbody=el('tbody');
+                for(const outcome of result.outcomes){const row=el('tr');row.append(el('td',outcome.roll_min===outcome.roll_max?outcome.roll_min:`${outcome.roll_min}–${outcome.roll_max}`),el('td',`${outcome.roll_max-outcome.roll_min+1}%`),el('td',materialList(outcome.materials)));tbody.append(row);}
+                table.append(tbody);preview.append(table,el('p','Бонусы уже учтены: первый столбец показывает именно число на кубе. Количество материалов округляется вниз.','crafting-muted'));
+                preview.append(el('p',`После завершения ${result.name} × ${result.quantity} исчезнет. Материалы будут выданы в инвентарь. До завершения можно отменить работу и вернуть предмет.`,'crafting-warning'));
+                for(const missing of result.missing||[])preview.append(el('p',missing,'crafting-warning'));
+                const start=button(queueMode?'Поставить разбор в очередь':'Начать разбор',()=>act('salvage',{...payload(),enqueue:queueMode}));start.disabled=Boolean(result.missing?.length);start.classList.add('crafting-salvage-start');preview.append(start);
+            }catch(error){if(version===quoteVersion&&preview.isConnected)preview.replaceChildren(el('h4','Разбор пока недоступен'),el('p',error.message,'crafting-warning'));}
+        };
+        const update=()=>{
+            const entry=candidates[Number(target.value)];
+            const isAmmo=entry.salvage_kind==='ammo';
+            amountRow.hidden=amount.disabled=!isAmmo;
+            amount.value=isAmmo?20:1;
+            amount.max=entry.item.quantity||1;
+            info.textContent=isAmmo?'Разбирается выбранное количество. Остаток патронов сохранится.':'Разбирается один экземпляр. Перед работой извлеките содержимое и снимите навесные модули.';
+            void updatePreview();
+        };
+        target.onchange=update;update();
+        tool.onchange=updatePreview;amount.oninput=updatePreview;
+    };
+    const renderModifications=(container,readOnly=false,queueMode=false)=>{
         if(!snapshot.targets.length){container.append(el('p','Нет снаряжения для модификации.'));return;}
-        const targets=select('Предмет для модификации',snapshot.targets.map(entry=>[targetKey(entry),entry.item.name||entry.item.model]));
+        const targets=select('Предмет для модификации',snapshot.targets.map(entry=>[targetKey(entry),modificationTargetLabel(entry)]));
         if(modSelection.target!=null){
             if(!snapshot.targets.some(entry=>targetKey(entry)===modSelection.target)){
                 const missing=el('option','Для выбранного предмета нет схемы');missing.value='';missing.disabled=true;targets.prepend(missing);
@@ -346,12 +507,14 @@ export async function showCrafting({characterId,lobbyId,onSaved,recipeId='',stat
             targets.value=modSelection.target;
         }
         const label=el('label','Предмет для модификации','modification-target-label');label.append(targets);container.append(label);
+        const parts=el('div',null,'modification-parts');parts.setAttribute('aria-label','Части шлема');container.append(parts);
         const form=el('div',null,'modification-workspace');container.append(form);let quoteVersion=0;
         const redraw=()=>{
             modSelection.target=targets.value;
             const target=snapshot.targets.find(entry=>targetKey(entry)===targets.value);
             form.replaceChildren();
-            if(!target)return;
+            if(!target){parts.hidden=true;return;}
+            renderModificationParts(parts,snapshot.targets,target,entry=>{targets.value=targetKey(entry);redraw();});
             const choices=snapshot.catalog.modifications.filter(r=>r.family===target.slots.family);
             const map=el('div',null,'modification-map'),sidebar=el('aside',null,'modification-inspector');
             const ruleInfo=el('div',null,'modification-inspector-info'),fields=el('div',null,'modification-inspector-fields');
@@ -398,8 +561,14 @@ export async function showCrafting({characterId,lobbyId,onSaved,recipeId='',stat
                     if(plan.station_name)preview.append(el('p',`${plan.station_name} · риск порчи результата ${plan.spoil_chance}%`));
                     if(plan.generator_difficulty_bonus)preview.append(el('p',`Питание от генератора · −${plan.generator_difficulty_bonus} к СЛ`));
                     if(plan.material_value)preview.append(el('p',`Материалы на ${plan.material_value} ₽ будут потрачены при начале установки.`));
-                    preview.append(el('p',`Итоговая СЛ ${plan.difficulty} · ${plan.tool_uses===1?'1 заряд':`${plan.tool_uses} зарядов`} · ${plan.duration_seconds/60} мин`),el('p',`Установка у специалиста: ${plan.professional_price} ₽`),
-                        button('Установить самостоятельно',()=>act('modify',payload)));
+                    preview.append(el('p',`Итоговая СЛ ${plan.difficulty} · ${plan.tool_uses===1?'1 заряд':`${plan.tool_uses} зарядов`} · ${plan.duration_seconds/60} мин`),el('p',`Установка у специалиста: ${plan.professional_price} ₽`));
+                    if (queueMode && plan.station_id) {
+                        preview.append(el('p','Для модификации на станке сначала завершите текущую работу.','crafting-warning'));
+                    } else {
+                        if (queueMode) preview.append(el('p','Набор и материалы будут заняты до окончания работы. При отмене до её начала заряды и материалы сохранятся.','crafting-muted'));
+                        preview.append(button(queueMode?'Поставить модификацию в очередь':'Установить самостоятельно',
+                            ()=>act('modify',{...payload,enqueue:queueMode})));
+                    }
                 }catch(error){if(version===quoteVersion)preview.replaceChildren(el('p',error.message));}
             };
             const unavailableReason=rule=>rule.scientist_only?'Только у учёного'
@@ -433,18 +602,70 @@ export async function showCrafting({characterId,lobbyId,onSaved,recipeId='',stat
         targets.onchange=redraw;redraw();
     };
     const showRequests=async()=>{
-        const response=await Server.getCraftingRequests(lobbyId);body.replaceChildren(button('Назад',refresh),el('h4','Подтверждения условий сцены'));
-        body.append(el('p','Подтверждение открывает рецепт с условием сцены для одной работы и не меняет СЛ.'));
-        if(!response.requests.length)body.append(el('p','Ожидающих заявок нет.'));
-        for(const request of response.requests){
-            const row=el('div',null,'loadout-group');row.append(el('strong',request.character_name),el('p',`${request.recipe_name}: проверить условие сцены`));
-            for(const [label,approved] of [['Подтвердить',true],['Отклонить',false]])row.append(button(label,async()=>{await act('approve_tool',{request_id:request.id,modifier:0,approved},request.character_id,request.revision);await showRequests();}));
-            body.append(row);
-        }
+        const previousScroll=view==='requests'?body.scrollTop:0;
+        const focusedComment=document.activeElement?.dataset.recipeRequestComment;
+        const caret=document.activeElement?.selectionStart;
+        view='requests';panel.classList.remove('crafting-workshop');
+        windowTitle.textContent='Заявки на условия рецептов';
+        const requested=++requestsGeneration;
+        const toolbar=el('div',null,'crafting-toolbar');
+        toolbar.append(button('К рецептам',()=>{view='workshop';void refresh();}),button('Обновить заявки',showRequests));
+        body.replaceChildren(toolbar);
+        const guide=workCard('Как ответить на заявку','crafting-request-guide');
+        const steps=el('ol');
+        for(const step of ['Откройте место работы по ссылке и проверьте выделенное условие рецепта.',
+            'Если условие выполнено — подтвердите. Если нет — отклоните. В пояснении игроку укажите, чего не хватает.'])steps.append(el('li',step));
+        guide.append(steps,el('p','Вы разрешаете одну работу по этому рецепту. Подтверждение не создаёт предмет, не выдаёт материалы и не меняет сложность броска. После ответа игрок возвращается к рецепту и сам начинает работу.','crafting-muted'));body.append(guide);
+        if(operationError)body.append(el('p',operationError,'error-message'));
+        const list=el('div',null,'crafting-request-list');list.append(el('p','Загружаем заявки…'));body.append(list);
+        try{
+            const response=await Server.getCraftingRequests(lobbyId);
+            if(requested!==requestsGeneration||view!=='requests'||!modal.isConnected)return;
+            list.replaceChildren();
+            if(!response.requests.length)list.append(el('p','Новых заявок нет. Игрок отправляет заявку из нужного рецепта кнопкой «Отправить заявку ГМу».','crafting-empty'));
+            for(const request of response.requests){
+                const card=workCard(request.recipe_name,'crafting-request-card');
+                const heading=el('div',null,'crafting-request-heading');heading.append(el('strong',request.character_name),el('span','Ожидает решения','crafting-status'));card.prepend(heading);
+                const layout=el('div',null,'crafting-request-layout');
+                const condition=el('div');condition.append(el('h5','Что нужно проверить'));
+                for(const text of request.conditions||[])condition.append(el('p',text,'crafting-condition-text'));
+                if(!request.conditions?.length)condition.append(el('p','Условие старого рецепта не найдено. Уточните его у игрока; подтвердить такую заявку нельзя.','crafting-warning'));
+                const place=el('div');place.append(el('h5',request.scene_recorded?'Где подана заявка':'Где персонаж сейчас'));
+                place.append(sceneDescription(request.scene_recorded?request.scene:request.current_scene,lobbyId));
+                if(!request.scene_recorded)place.append(el('p','Старая заявка: место подачи не записано. Показано текущее положение персонажа.','crafting-muted'));
+                if(request.scene_recorded&&['location_id','x','y','floor'].some(key=>request.scene?.[key]!==request.current_scene?.[key])){
+                    place.append(el('p','После подачи заявки положение персонажа изменилось. Уточните, где он собирается работать.','crafting-warning'),el('h5','Сейчас персонаж здесь'),sceneDescription(request.current_scene,lobbyId));
+                }
+                if(request.requested_day!=null){const minutes=request.requested_minutes||0;place.append(el('p',`Подана: день ${request.requested_day}, ${String(Math.floor(minutes/60)).padStart(2,'0')}:${String(minutes%60).padStart(2,'0')} игрового времени`,'crafting-muted'));}
+                layout.append(condition,place);card.append(layout);
+                const draft=requestDrafts.get(request.id)||{value:'',open:false};
+                const explanation=el('details',null,'crafting-scene-description');explanation.open=draft.open;
+                explanation.append(el('summary','Добавить пояснение игроку'));
+                const noteLabel=el('label','Комментарий для игрока (необязательно)','crafting-field');
+                const note=el('textarea',null,'form-control');note.rows=2;note.maxLength=500;note.placeholder='Например: рядом только металлическая мебель. Найдите доски.';note.setAttribute('aria-label','Комментарий для игрока');note.dataset.recipeRequestComment=request.id;note.value=draft.value;
+                note.oninput=()=>requestDrafts.set(request.id,{value:note.value,open:explanation.open});
+                explanation.ontoggle=()=>requestDrafts.set(request.id,{value:note.value,open:explanation.open});
+                noteLabel.append(note);explanation.append(noteLabel);card.append(explanation);
+                const actions=el('div',null,'crafting-request-actions');
+                for(const [label,approved] of [['Условие выполнено — подтвердить',true],['Условие не выполнено — отклонить',false]]){
+                    const decide=button(label,async()=>{
+                        const result=await act('approve_tool',{request_id:request.id,modifier:0,approved,comment:note.value.trim()},request.character_id,request.revision);
+                        if(result){requestDrafts.delete(request.id);showNotification(`${request.character_name}: ${approved?'условие подтверждено для одной работы':'заявка отклонена'}.`,'system');}
+                    });
+                    decide.disabled=approved&&!request.conditions?.length;if(approved)decide.classList.add('crafting-approve');actions.append(decide);
+                }
+                card.append(actions);list.append(card);
+            }
+            if(focusedComment){
+                const note=[...list.querySelectorAll('textarea')].find(input=>input.dataset.recipeRequestComment===focusedComment);
+                if(note){note.focus({preventScroll:true});if(caret!=null)note.setSelectionRange(caret,caret);}
+            }
+            body.scrollTop=previousScroll;
+        }catch(error){if(requested===requestsGeneration&&view==='requests')list.replaceChildren(el('p',`Не удалось загрузить заявки: ${error.message}`,'error-message'));}
     };
     const refreshIfIdle=()=>{if(!modal.isConnected){close();return;}if(!busy)void refresh().catch(()=>{});};
-    handlers.character_data_updated=event=>{if(Number(event?.character_id)===Number(characterId))refreshIfIdle();};
-    handlers.lobby_time_updated=()=>{if(snapshot?.state.current?.phase)refreshIfIdle();};
+    handlers.character_data_updated=event=>{if(view==='requests'||Number(event?.character_id)===Number(characterId))refreshIfIdle();};
+    handlers.lobby_time_updated=()=>{if(view!=='queue' && snapshot?.state.current)refreshIfIdle();};
     handlers.character_moved=event=>{
         if(Number(event?.character_id)===Number(characterId)&&snapshot?.state.current?.phase)refreshIfIdle();
     };

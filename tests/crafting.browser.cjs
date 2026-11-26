@@ -23,7 +23,7 @@ module.exports=async({peer,page,request,recipient,token,api,read})=>{
     assert.ok(!saved.inventory.pockets.some(item=>item.name==='КПК'));
     await request(api+'/time',{game_day:1,game_time_minutes:30},token,'PATCH');
     await peer.evaluate("[...document.querySelectorAll('#crafting-modal button')].find(b=>b.textContent==='Обновить').click();true");
-    await peer.until("[...document.querySelectorAll('#crafting-modal button')].some(b=>b.textContent==='Завершить · к100'&&!b.disabled)",'Прошли двадцать игровых минут');
+    await peer.until("[...document.querySelectorAll('#crafting-modal button')].some(b=>b.textContent==='Завершить · к100'&&b.dataset.waiting==='false')",'Прошли двадцать игровых минут');
     await peer.evaluate("[...document.querySelectorAll('#crafting-modal button')].find(b=>b.textContent==='Завершить · к100').click();true");
     await peer.until(`(async()=>{const {Server}=await import('/static/js/api.js');const c=await Server.getCharacter(${recipient.id});return !c.data.crafting.current&&c.data.inventory.pockets.some(i=>i.name==='Фонарик')})()`,'Фонарик действительно получен один раз');
     await peer.until("[...document.querySelectorAll('#crafting-modal .crafting-recipe-detail p')].some(p=>p.textContent==='Металлические детали 0/1')",'Материалы показаны как имеется/нужно');

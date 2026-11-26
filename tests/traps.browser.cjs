@@ -119,12 +119,12 @@ async function checkStashAndBuckshot({page,request,token,api,loc,lobby,location,
     await page.evaluate(`document.querySelector('[aria-label="Количество картечи для доработки"]').value=10;
         ${button('Начать доработку')}.click();true`);
     const collect=button('Забрать картечь');
-    await page.until(`${collect}?.disabled`,'Партия зарезервирована и ожидает час');
+    await page.until(`${collect}?.dataset.waiting === 'true'`,'Партия зарезервирована и ожидает час');
     const clock=await request(api,null,token,'GET');
     const next=clock.game_day*1440+clock.game_time_minutes+60;
     await request(api+'/time',{game_day:Math.floor(next/1440),game_time_minutes:next%1440},token,'PATCH');
     await page.evaluate(`${button('Обновить')}.click();true`);
-    await page.until(`${collect} && !${collect}.disabled`,'Картечь можно забрать');
+    await page.until(`${collect}?.dataset.waiting === 'false'`,'Картечь можно забрать');
     await page.evaluate(`${collect}.click();true`);
     await page.until(`!${collect} && document.querySelector('#crafting-modal [data-crafting-tab=other]')`,'Работа завершена');
     const items=(await request(sheet,null,token,'GET')).data.inventory.pockets;

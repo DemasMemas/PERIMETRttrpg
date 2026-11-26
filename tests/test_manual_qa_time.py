@@ -61,3 +61,46 @@ def test_npc_and_mutant_clocks_pause_until_gm_opts_them_in_and_can_be_disabled_a
     clock(3)
     assert remaining(npc) == 60
     assert remaining(mutant) == 0
+
+
+def test_rest_list_uses_npc_activity_set_in_the_sheet(client, checks, auth_headers):
+    npc = make(checks, 'НПС', {'is_npc': True})
+    mutant = make(checks, 'Мутант', {'is_mutant': True})
+    player = make(checks, 'Персонаж игрока', {})
+    endpoint = f'/lobbies/{checks["lobby"].id}'
+    gm = auth_headers(checks['actor_user'])
+    npc_url = f'/lobbies/characters/{npc.id}'
+
+    def listed():
+        response = client.get(endpoint + '/characters', headers=gm)
+        assert response.status_code == 200
+        return {row['id'] for row in response.json if row['listed_for_rest']}
+
+    def can_join_group():
+        response = client.get(endpoint + '/world-groups', headers=gm)
+        assert response.status_code == 200
+        return {row['id'] for row in response.json['available_characters']}
+
+    assert player.id in listed() and not {npc.id, mutant.id} & listed()
+    denied = client.put(npc_url, headers=auth_headers(checks['target_user']), json={'time_active': True})
+    assert denied.status_code == 403
+    assert client.put(npc_url, headers=gm, json={'time_active': 'true'}).status_code == 400
+    assert client.put(f'/lobbies/characters/{mutant.id}', headers=gm, json={'time_active': True}).status_code == 400
+    for enabled in (True, False):
+        saved = client.put(npc_url, headers=gm, json={'time_active': enabled})
+        assert saved.status_code == 200
+        assert saved.json['data']['_time_active'] is enabled
+        assert (npc.id in listed()) is enabled
+        assert (npc.id in can_join_group()) is enabled
+    assert player.id in listed()
+    assert mutant.id not in can_join_group()
+
+
+def test_sheet_can_disable_preexisting_npc_group_permission(client, checks, auth_headers):
+    npc = make(checks, 'НПС старой кампании', {'is_npc': True, 'can_join_group': True})
+    from app.services.character_roles import can_join_world_group
+    assert can_join_world_group(npc) and not npc.time_active
+    result = client.put(f'/lobbies/characters/{npc.id}', headers=auth_headers(checks['actor_user']),
+                        json={'time_active': False})
+    assert result.status_code == 200, result.json
+    assert not can_join_world_group(npc)

@@ -199,7 +199,7 @@ export function initMapEditorQuickMenu({ isEnabled, isLocation, selectTool, loca
             && event.target.closest?.('dialog.location-building-dialog')) return;
 
         if (!isLocation() && ['KeyQ', 'KeyE'].includes(event.code)
-            && window.rotateWorldObjectPlacement?.(event.code === 'KeyE' ? 1 : -1)) {
+            && window.rotateWorldObjectPlacement?.(event.code === 'KeyE' ? 1 : -1, 0)) {
             window.startMapRotationHold?.(event,
                 (direction, fraction) => window.rotateWorldObjectPlacement(direction, fraction),
                 () => window.getWorldObjectRotationContext?.());
@@ -210,7 +210,7 @@ export function initMapEditorQuickMenu({ isEnabled, isLocation, selectTool, loca
         }
 
         if (isLocation() && ['KeyQ', 'KeyE'].includes(event.code)
-            && window.rotateLocationPlacement?.(event.code === 'KeyE' ? 1 : -1)) {
+            && window.rotateLocationPlacement?.(event.code === 'KeyE' ? 1 : -1, 0)) {
             window.startMapRotationHold?.(event,
                 (direction, fraction) => window.rotateLocationPlacement(direction, fraction),
                 () => window.getLocationRotationContext?.(),

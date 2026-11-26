@@ -64,6 +64,9 @@ def consume(data):
     return order
 
 
+ROLL_BONUS = 3
+
+
 def boost_roll(data,rolls,*,advantage=False,disadvantage=False):
     import random
     order=consume(data)
@@ -72,7 +75,7 @@ def boost_roll(data,rolls,*,advantage=False,disadvantage=False):
     if advantage==disadvantage:rolls=rolls[:1]
     if advantage!=disadvantage and len(rolls)<2:rolls=[*rolls,random.randint(1,20)]
     roll=max(rolls) if advantage and not disadvantage else min(rolls) if disadvantage and not advantage else rolls[0]
-    return rolls,roll,3 if order else 0
+    return rolls,roll,ROLL_BONUS if order else 0
 
 
 def refusal(actor,target_id,choice):

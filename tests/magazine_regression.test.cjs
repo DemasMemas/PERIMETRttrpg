@@ -40,9 +40,10 @@ test('Collector настоящего события сохраняет толь�
 function fakeSheet({inventoryVisible=true,installed=false,weaponVisible=true}={}){
     const visible=()=>[{}],hidden=()=>[];
     const row={dataset:{widgetIdentity:JSON.stringify({id:MAGAZINE_ID})},innerText:MAGAZINE_NAME,getClientRects:inventoryVisible?visible:hidden};
-    const span={textContent:MAGAZINE_NAME+' (7/15)',getClientRects:weaponVisible?visible:hidden};
+    const magazine={textContent:MAGAZINE_NAME+' (7/15)',getClientRects:weaponVisible?visible:hidden,
+        querySelector:()=>({textContent:MAGAZINE_NAME})};
     const inventory={getClientRects:inventoryVisible?visible:hidden,querySelectorAll:()=>installed?[]:[row]};
-    const weapon={getClientRects:weaponVisible?visible:hidden,querySelectorAll:selector=>selector==='span'?(installed?[span]:[]):selector.includes('unequipMagazine')?(installed?[{}]:[]):(installed?[]:[{}])};
+    const weapon={getClientRects:weaponVisible?visible:hidden,querySelectorAll:selector=>selector==='.loadout-magazine'?(installed?[magazine]:[]):selector.includes('unequipMagazine')?(installed?[{}]:[]):(installed?[]:[{}])};
     const selectors={'#sheet-tab-inventory':inventory,'#weapons-container [data-weapon-index="0"]':weapon,'#character-sheet-modal':{getClientRects:visible}};
     return{document:{querySelector:selector=>{assert.ok(Object.hasOwn(selectors,selector));return selectors[selector];}},getComputedStyle:()=>({display:'block',visibility:'visible'})};
 }

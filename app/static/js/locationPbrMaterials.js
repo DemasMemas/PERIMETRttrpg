@@ -46,6 +46,22 @@ function loadTexture(url, colorSpace = false) {
     return textureCache.get(url);
 }
 
+export function applyLocationSRGBOutput(material, renderer) {
+    if (!renderer || renderer.outputColorSpace !== THREE.LinearSRGBColorSpace) return;
+    const previousCompile = material.onBeforeCompile;
+    const previousKey = material.customProgramCacheKey();
+    material.onBeforeCompile = (shader, activeRenderer) => {
+        previousCompile.call(material, shader, activeRenderer);
+        // Цветовая карта уже декодирована. Кодируем освещённый материал для вывода в линейной сцене.
+        shader.fragmentShader = shader.fragmentShader.replace(
+            '#include <colorspace_fragment>',
+            '#include <colorspace_fragment>\ngl_FragColor = sRGBTransferOETF(gl_FragColor);',
+        );
+    };
+    material.customProgramCacheKey = () => `${previousKey}:location-srgb-output`;
+    material.needsUpdate = true;
+}
+
 function replaceShaderChunk(shader, name, uvName) {
     const token = `#include <${name}>`;
     const chunk = THREE.ShaderChunk[name];
@@ -78,13 +94,19 @@ function addLocationHeightParallax(material, texture, maps) {
                 uniform float locationParallaxScale;
                 uniform vec2 locationParallaxFade;
                 uniform vec2 locationHeightRange;
-                float locationSampleHeight(vec2 uv) {
-                    float height = texture2D(locationHeightMap, uv).r;
+                float locationSampleHeight(vec2 uv, vec2 dx, vec2 dy) {
+                    #if __VERSION__ >= 300
+                        float height = textureGrad(locationHeightMap, uv, dx, dy).r;
+                    #elif defined(GL_EXT_shader_texture_lod)
+                        float height = texture2DGradEXT(locationHeightMap, uv, dx, dy).r;
+                    #else
+                        float height = texture2D(locationHeightMap, uv).r;
+                    #endif
                     return clamp((height - locationHeightRange.x) / (locationHeightRange.y - locationHeightRange.x),
                         0.0, 1.0);
                 }
                 float locationHeightSelfShadow(vec2 uv, float baseHeight, vec3 lightDirection,
-                    vec3 tangent, vec3 bitangent, vec3 surfaceNormal, float fade) {
+                    vec3 tangent, vec3 bitangent, vec3 surfaceNormal, float fade, vec2 dx, vec2 dy) {
                     vec3 lightTangent = vec3(dot(lightDirection, tangent), dot(lightDirection, bitangent),
                         dot(lightDirection, surfaceNormal));
                     if (lightTangent.z <= 0.03 || lightTangent.z >= 0.95 || fade <= 0.001) return 1.0;
@@ -97,7 +119,7 @@ function addLocationHeightParallax(material, texture, maps) {
                         float stepFraction = float(stepIndex) * 0.16;
                         vec2 sampleUv = uv + rayDirection * locationParallaxScale * stepFraction;
                         float rayHeight = baseHeight + stepFraction;
-                        float sampleHeight = locationSampleHeight(sampleUv);
+                        float sampleHeight = locationSampleHeight(sampleUv, dx, dy);
                         float blocked = smoothstep(rayHeight + 0.01, rayHeight + 0.06, sampleHeight);
                         shadow = min(shadow, mix(1.0, 0.2, blocked));
                     }
@@ -126,20 +148,23 @@ function addLocationHeightParallax(material, texture, maps) {
             vec3 locationParallaxViewTangent = vec3(dot(locationParallaxView, locationParallaxTangent),
                 dot(locationParallaxView, locationParallaxBitangent),
                 max(abs(dot(locationParallaxView, locationParallaxNormal)), 0.2));
-            float locationParallaxHeight = locationSampleHeight(vMapUv) - 0.5;
+            float locationParallaxHeight = locationSampleHeight(vMapUv, locationParallaxDu1, locationParallaxDu2) - 0.5;
             float locationParallaxDistanceFade = 1.0 - smoothstep(locationParallaxFade.x,
                 locationParallaxFade.y, length(vViewPosition));
             vec2 locationParallaxOffset = locationParallaxViewTangent.xy / locationParallaxViewTangent.z
                 * locationParallaxHeight * locationParallaxScale * locationParallaxDistanceFade;
             locationParallaxOffset = clamp(locationParallaxOffset, vec2(-0.025), vec2(0.025));
             vec2 locationParallaxUv = vMapUv + locationParallaxOffset;
-            float locationReliefHeight = locationSampleHeight(locationParallaxUv);
+            // Compute the gradients before sampling inside the cavity branch and the shadow loop.
+            vec2 locationReliefDx = dFdx(locationParallaxUv);
+            vec2 locationReliefDy = dFdy(locationParallaxUv);
+            float locationReliefHeight = locationSampleHeight(locationParallaxUv, locationReliefDx, locationReliefDy);
             float locationCavityShade = 1.0;
             if (locationParallaxDistanceFade > 0.001) {
                 // Короткое затенение краями трещин заметно и в рассеянном свете.
                 vec2 cavityStep = vec2(0.006, 0.005);
-                float rimHeight = max(locationSampleHeight(locationParallaxUv + cavityStep),
-                    locationSampleHeight(locationParallaxUv - cavityStep));
+                float rimHeight = max(locationSampleHeight(locationParallaxUv + cavityStep, locationReliefDx, locationReliefDy),
+                    locationSampleHeight(locationParallaxUv - cavityStep, locationReliefDx, locationReliefDy));
                 float cavity = smoothstep(0.045, 0.24, rimHeight - locationReliefHeight);
                 locationCavityShade = 1.0 - 0.52 * cavity * locationParallaxDistanceFade;
             }
@@ -149,7 +174,7 @@ function addLocationHeightParallax(material, texture, maps) {
                 locationReliefSun[0].color *= locationHeightSelfShadow(locationParallaxUv,
                     locationReliefHeight, directionalLights[0].direction,
                     locationParallaxTangent, locationParallaxBitangent, locationParallaxNormal,
-                    locationParallaxDistanceFade);
+                    locationParallaxDistanceFade, locationReliefDx, locationReliefDy);
                 // Подменяем только солнце внутри штатного расчёта света. Фонари и лампы остаются отдельными.
                 #define directionalLights locationReliefSun
             #endif
@@ -175,19 +200,77 @@ function addLocationHeightParallax(material, texture, maps) {
     material.needsUpdate = true;
 }
 
-export function applyLocationPbrMaterial(material, maps, renderer) {
+function applyLocationSurfaceTint(material, tint, luminance) {
+    const previousCompile = material.onBeforeCompile;
+    const previousKey = material.customProgramCacheKey();
+    material.onBeforeCompile = (shader, renderer) => {
+        previousCompile.call(material, shader, renderer);
+        shader.uniforms.locationSurfaceTint = {value: new THREE.Color(tint)};
+        shader.uniforms.locationSurfaceLuminance = {value: luminance};
+        shader.fragmentShader = shader.fragmentShader.replace('#include <common>', `#include <common>
+            uniform vec3 locationSurfaceTint;
+            uniform float locationSurfaceLuminance;`);
+        const fragment = THREE.ShaderChunk.map_fragment.replace('diffuseColor *= sampledDiffuseColor;', `
+            float surfaceTone = dot(sampledDiffuseColor.rgb, vec3(0.2126, 0.7152, 0.0722));
+            sampledDiffuseColor.rgb = clamp(locationSurfaceTint * (surfaceTone / locationSurfaceLuminance), 0.0, 1.0);
+            diffuseColor *= sampledDiffuseColor;`);
+        shader.fragmentShader = shader.fragmentShader.replace('#include <map_fragment>', fragment);
+    };
+    material.customProgramCacheKey = () => `${previousKey}:location-surface-tint`;
+}
+
+export function applyLocationSurfaceWear(material) {
+    const compile=material.onBeforeCompile.bind(material),programKey=material.customProgramCacheKey.bind(material);
+    const key=programKey();
+    material.customProgramCacheKey=()=>`${key}:location-surface-wear`;
+    material.onBeforeCompile=(shader,renderer)=>{
+        compile(shader,renderer);
+        shader.vertexShader=shader.vertexShader
+            .replace('#include <common>', '#include <common>\nvarying vec3 wearPosition;\nvarying vec3 wearNormal;')
+            .replace('#include <begin_vertex>', `#include <begin_vertex>
+                wearPosition = (modelMatrix * vec4(position, 1.)).xyz;
+                wearNormal = normalize(mat3(modelMatrix) * normal);
+            `);
+        shader.fragmentShader=shader.fragmentShader.replace('#include <common>',`#include <common>
+            varying vec3 wearPosition;
+            varying vec3 wearNormal;
+            float wearHash(vec2 p) { return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453); }
+        `);
+        shader.fragmentShader=shader.fragmentShader.replace('#include <color_fragment>',`#include <color_fragment>
+            vec3 wearAxis = abs(wearNormal);
+            vec2 wearUv = wearAxis.y > .65 ? wearPosition.xz
+                : wearAxis.x > .65 ? wearPosition.zy : wearPosition.xy;
+            vec2 wearCell = floor(wearUv * 1.65);
+            vec2 wearCenter = vec2(wearHash(wearCell + 8.7), wearHash(wearCell - 17.3)) * .64 + .18;
+            vec2 wearOffset = fract(wearUv * 1.65) - wearCenter;
+            float wearSize = mix(.025,.10,wearHash(wearCell + 24.1));
+            float wearEdge = length(wearOffset * vec2(1.,1.65))
+                + (wearHash(floor(wearUv * 135.))-.5)*.018;
+            float wearChip = (1.-smoothstep(wearSize*.68,wearSize+.006,wearEdge))
+                * step(.83,wearHash(wearCell));
+            diffuseColor.rgb *= 1. + wearChip * .28;
+        `);
+    };
+}
+
+export function applyLocationPbrMaterial(material, maps, renderer, {fallbackColor, tint, luminance, colorScale = 1} = {}) {
     if (!maps?.color || !maps.normal || !maps.arm) return false;
     material.userData.pbrActive = true;
-    material.color.set(0xffffff);
+    material.color.set(tint ?? fallbackColor ?? 0xffffff);
+    if (colorScale !== 1) material.color.multiplyScalar(colorScale);
+    applyLocationSRGBOutput(material, renderer);
+    if (tint && luminance > 0) applyLocationSurfaceTint(material, tint, luminance);
     Promise.all([loadColorTexture(maps, renderer), loadTexture(maps.normal), loadTexture(maps.arm)])
         .then(([color, normal, arm]) => {
             if (!material.userData.pbrActive) return;
+            material.color.set(0xffffff);
+            if (colorScale !== 1) material.color.multiplyScalar(colorScale);
             material.map = color;
             material.normalMap = normal;
             material.aoMap = arm;
             material.roughnessMap = arm;
             material.metalnessMap = arm;
-            material.metalness = 1;
+            material.metalness = maps.metalnessFactor ?? 1;
             material.roughness = 1;
             material.aoMapIntensity = 0.7;
             material.userData.pbrMapsReady = true;
@@ -255,4 +338,47 @@ export function alignLocationPbrFloorUvs(geometry, mesh, metersPerTile = 2) {
     }
     uv.needsUpdate = true;
     geometry.setAttribute('uv2', uv.clone());
+}
+
+export function alignLocationPbrWallUvs(geometry, mesh, rotation, [tileWidth, tileHeight]) {
+    const {position, normal, uv} = geometry.attributes;
+    if (!position || !normal || !uv) return;
+    const point = new THREE.Vector3();
+    const cos = Math.cos(rotation);
+    const sin = Math.sin(rotation);
+    for (let index = 0; index < position.count; index++) {
+        point.fromBufferAttribute(position, index);
+        mesh.localToWorld(point);
+        const along = point.x * cos - point.z * sin;
+        const across = point.x * sin + point.z * cos;
+        const nx = normal.getX(index);
+        const nz = normal.getZ(index);
+        if (Math.abs(normal.getY(index)) > 0.5) {
+            uv.setXY(index, along / tileWidth, across / tileHeight);
+        } else {
+            // Сдвиг от положения плоскости отличает параллельные стены и сохраняет стыки секций.
+            const horizontal = Math.abs(nx) > Math.abs(nz)
+                ? (-across + along * .31) * Math.sign(nx)
+                : (along + across * .31) * Math.sign(nz);
+            uv.setXY(index, horizontal / tileWidth, point.y / tileHeight);
+        }
+    }
+    uv.needsUpdate = true;
+    geometry.setAttribute('uv2', uv.clone());
+}
+
+export function alignLocationPbrRoofUvs(mesh, section, metersPerTile) {
+    const {position, normal, uv} = mesh.geometry.attributes;
+    const [originX, originZ] = section.origin;
+    for (let i = 0; i < position.count; i++) {
+        const nx = normal.getX(i), ny = normal.getY(i), nz = normal.getZ(i);
+        if (Math.abs(ny) < .25) continue;
+        const x = (position.getX(i) + originX) * mesh.scale.x;
+        const z = (position.getZ(i) + originZ) * mesh.scale.z;
+        const alongX = Math.abs(nx) > Math.abs(nz) + 1e-6;
+        const rise = (alongX ? nx / mesh.scale.x : nz / mesh.scale.z) / (ny / mesh.scale.y);
+        uv.setXY(i, (alongX ? -z : x) / metersPerTile, (alongX ? x : z) * Math.hypot(1, rise) / metersPerTile);
+    }
+    uv.needsUpdate = true;
+    mesh.geometry.setAttribute('uv2', uv.clone());
 }

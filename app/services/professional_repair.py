@@ -14,6 +14,7 @@ from app.services.combat import CombatService
 from app.services.equipment_modifications import rule
 from app.services.equipment_repair import (
     ARMOR_CATEGORIES,WEAPON_CATEGORIES,_repair_armor,_repair_weapon,resolve_item_path,
+    gas_mask_repair_state, GAS_MASK_REPAIR_UNAVAILABLE,
 )
 from app.services.exceptions import ConflictError,ValidationError
 from app.services.item_template_lookup import resolve_item_template
@@ -53,6 +54,8 @@ def _prepare(location_id,user_id,payload):
     if type(item.get('quantity',1)) is not int or item.get('quantity',1)!=1:
         raise ValidationError('Перед ремонтом разделите стопку на отдельные экземпляры')
     template=resolve_item_template(item,location.lobby_id)
+    if gas_mask_repair_state(item,template) is not None:
+        raise ValidationError(GAS_MASK_REPAIR_UNAVAILABLE)
     if not template or not template.price or template.price<=0 or 'price' in ((template.attributes or {}).get('unspecified_fields') or []):
         raise ValidationError('Для предмета нет подтверждённой каталожной цены ремонта')
     category=str(item.get('category') or template.category or '').casefold()

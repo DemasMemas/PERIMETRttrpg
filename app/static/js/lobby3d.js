@@ -10,6 +10,7 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { updateRain } from './weather.js';
 import { createAnomalyEffect, animateAnomalyEffects } from './anomalies.js';
 import { createFpsCounter } from './fpsCounter.js';
+import { createRenderFrameDiagnostics } from './renderFrameDiagnostics.js';
 import { horizontalCameraAxes, isTypingTarget } from './cameraPan.js';
 import { roadNode, roadConnectsAt, roadSurfaceHeight } from './worldRoadTopology.js';
 import { buildRoadSurface, ROAD_SURFACE_LIFT } from './worldRoadSurface.js';
@@ -56,7 +57,6 @@ let lastModifiers = { alt: false, shift: false };
 const globalCameraKeys = new Set();
 let lastChunkVisibilityAt = -Infinity;
 let lastHoverRaycastAt = -Infinity;
-const CHUNK_VISIBILITY_REFRESH_MS = 500;
 const HOVER_RAYCAST_REFRESH_MS = 250;
 const MOVING_CAMERA_RAYCAST_REFRESH_MS = 100;
 const SHADOW_REFRESH_MS = 250;
@@ -244,6 +244,8 @@ const houseMat = new THREE.MeshStandardMaterial();
 const fenceMat = po2Fence.material;
 
 const scene = new THREE.Scene();
+// Корень мира неподвижен. Иначе его updateMatrix принудительно обновляет все матрицы потомков каждый кадр.
+scene.matrixAutoUpdate = false;
 // Одна программа материалов и для ясной погоды, и для тумана: меняется только uniform.
 export const WORLD_HORIZON_HAZE = .0018;
 scene.fog = new THREE.FogExp2(0xaab4b6, WORLD_HORIZON_HAZE);
@@ -346,24 +348,34 @@ const worldTerrainShadowReceiver = `
     #endif
     float terrainShadowTap(sampler2D shadowMap, vec2 uv, vec3 coord, vec2 slope, float bias) {
         float correction = clamp(dot(slope, uv - coord.xy), -0.00055, 0.00055);
-        return step(coord.z + bias + correction, unpackRGBAToDepth(texture2D(shadowMap, uv)));
+        #if __VERSION__ >= 300
+            vec4 packedDepth = textureLod(shadowMap, uv, 0.0);
+        #else
+            vec4 packedDepth = texture2D(shadowMap, uv);
+        #endif
+        return step(coord.z + bias + correction, unpackRGBAToDepth(packedDepth));
     }
     float terrainShadowBilinear(sampler2D shadowMap, vec2 size, vec2 uv, vec3 coord, vec2 slope, float bias) {
+        float shadow = 1.0;
         #ifdef WORLD_TERRAIN_DEPTH_TEXTURE
         float gradient = dot(abs(slope), 1.0 / size);
         if (gradient < 0.00004) {
             float correction = clamp(dot(slope, uv - coord.xy), -0.00055, 0.00055);
             // Аппаратное сравнение четырёх соседних глубин за одну выборку.
-            return texture(worldTerrainDepth, vec3(uv, coord.z + bias + correction - gradient * 0.25));
-        }
+            shadow = textureGrad(worldTerrainDepth, vec3(uv, coord.z + bias + correction - gradient * 0.25),
+                vec2(0.0), vec2(0.0));
+        } else
         #endif
-        vec2 grid = uv * size - 0.5;
-        vec2 p = (floor(grid) + 0.5) / size, f = fract(grid), texel = 1.0 / size;
-        float a = terrainShadowTap(shadowMap, p, coord, slope, bias);
-        float b = terrainShadowTap(shadowMap, p + vec2(texel.x, 0.0), coord, slope, bias);
-        float c = terrainShadowTap(shadowMap, p + vec2(0.0, texel.y), coord, slope, bias);
-        float d = terrainShadowTap(shadowMap, p + texel, coord, slope, bias);
-        return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+        {
+            vec2 grid = uv * size - 0.5;
+            vec2 p = (floor(grid) + 0.5) / size, f = fract(grid), texel = 1.0 / size;
+            float a = terrainShadowTap(shadowMap, p, coord, slope, bias);
+            float b = terrainShadowTap(shadowMap, p + vec2(texel.x, 0.0), coord, slope, bias);
+            float c = terrainShadowTap(shadowMap, p + vec2(0.0, texel.y), coord, slope, bias);
+            float d = terrainShadowTap(shadowMap, p + texel, coord, slope, bias);
+            shadow = mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+        }
+        return shadow;
     }
     float getWorldTerrainShadow(sampler2D shadowMap, vec2 size, float bias, float radius, vec4 projected) {
         vec3 coord = projected.xyz / projected.w;
@@ -672,6 +684,8 @@ if (!renderer.isUnavailableRenderer) {
 const globalCanvasContainer = document.getElementById('canvas-container');
 globalCanvasContainer.appendChild(renderer.domElement);
 const worldFpsCounter = createFpsCounter(globalCanvasContainer, 'Карта');
+const worldFrameDiagnostics = createRenderFrameDiagnostics({container:globalCanvasContainer,renderer,
+    label:'Глобальная карта',getCamera:()=>camera,getControls:()=>controls});
 if (renderer.isUnavailableRenderer) {
     window.webGLUnavailable = true;
     showWebGLUnavailable(globalCanvasContainer);
@@ -1312,7 +1326,8 @@ function updateFarAnomalyInstances(chunk, visible) {
         if (chunk.farAnomalies) chunk.farAnomalies.visible = false;
         return;
     }
-    const far = [];
+    const far = chunk.farAnomalyScratch || (chunk.farAnomalyScratch = []);
+    far.length = 0;
     for (const lod of chunk.anomalyLODs) {
         anomalyVisibilitySphere.center.copy(lod.position);
         anomalyVisibilitySphere.radius = lod.userData.cullRadius;
@@ -1342,6 +1357,7 @@ function updateFarAnomalyInstances(chunk, visible) {
         mesh.instanceMatrix.needsUpdate = true;
         mesh.instanceColor.needsUpdate = true;
         chunk.farAnomalyActive = far;
+        chunk.farAnomalyScratch = previous;
     }
     mesh.visible = mesh.count > 0;
 }
@@ -2223,6 +2239,7 @@ function flushWorldTerrainRefresh() {
     pendingWorldTerrainChunks.clear();
     pendingWorldTerrainFullChunks.clear();
     pendingWorldRoadChunks.clear();
+    lastChunkVisibilityAt = -Infinity;
     lastHoverRaycastAt = -Infinity;
     if (metrics && metrics.fullLoadMs === null) {
         metrics.terrainRefreshMs += performance.now() - startedAt;
@@ -2234,6 +2251,7 @@ function flushWorldTerrainRefresh() {
 function refreshWorldTerrainNeighborhood(cx, cy, tileX = null, tileZ = null,
     deferred = false, refreshRoads = false, refreshWater = false, refreshTexture = false,
     loadRefresh = false) {
+    lastChunkVisibilityAt = -Infinity;
     const offsetsX = tileX === null ? [-1, 0, 1]
         : tileX === 0 ? [-1, 0] : tileX === CHUNK_SIZE - 1 ? [0, 1] : [0];
     const offsetsZ = tileZ === null ? [-1, 0, 1]
@@ -2918,6 +2936,7 @@ function rebuildChunkObjects(entry, groups = null) {
         entry.anomalyLODs = anomalyLODs;
         entry.farAnomalies = createFarAnomalyInstances(anomalyLODs);
         entry.farAnomalyActive = [];
+        entry.farAnomalyScratch = [];
     }
     entry.objectIndices = objectIndices;
     entry.objectBoundsDirty = true;
@@ -3546,6 +3565,7 @@ function animate() {
     requestAnimationFrame(animate);
     // The sublocation has its own renderer; do not render the hidden world behind it.
     if (document.hidden || window.isLocationActive) {
+        worldFrameDiagnostics?.stop();
         worldFpsCounter.pause();
         worldPerfSampleAt = now;
         worldFrameWorkMs = 0;
@@ -3554,6 +3574,7 @@ function animate() {
         return;
     }
     const frameWorkStartedAt = performance.now();
+    worldFrameDiagnostics?.beginFrame(now);
     if (!renderer.isUnavailableRenderer) {
         window.updateWorldClipboard?.();
         window.updateWorldSculpt?.(now);
@@ -3563,7 +3584,8 @@ function animate() {
         const cameraMoved = worldCameraChanged;
         worldCameraChanged = false;
         if (cameraMoved || worldShadowsDirty) fitWorldShadowCamera();
-        if (cameraMoved || worldShadowsDirty || now - lastChunkVisibilityAt >= CHUNK_VISIBILITY_REFRESH_MS) {
+        // В покое состав чанков и LOD не меняется. Загрузка/правки явно сбрасывают отметку.
+        if (cameraMoved || worldShadowsDirty || lastChunkVisibilityAt === -Infinity) {
             updateChunkVisibility();
             worldTrees.updateVisible(camera, chunkFrustum, renderer.domElement.height);
             lastChunkVisibilityAt = now;
@@ -3578,6 +3600,7 @@ function animate() {
 
         if ((lastMouseX !== 0 || lastMouseY !== 0)
             && !cameraDragActive
+            && (globalCameraKeys.size === 0 || brushActive)
             && (hoverRaycastPending
                 || (cameraMoved && now - lastHoverRaycastAt >= MOVING_CAMERA_RAYCAST_REFRESH_MS)
                 || now - lastHoverRaycastAt >= HOVER_RAYCAST_REFRESH_MS)) {
@@ -3588,7 +3611,11 @@ function animate() {
     }
 
     if (!renderer.isUnavailableRenderer) {
+        worldFrameDiagnostics?.beginGpu();
         renderer.render(scene, camera);
+        if(worldFrameDiagnostics?.running)worldFrameDiagnostics.frame(performance.now(),{cpuMs:performance.now()-frameWorkStartedAt,
+            calls:renderer.info.render.calls,triangles:renderer.info.render.triangles,
+            programs:renderer.info.programs?.length||0});
         const metrics = window.worldLoadMetrics;
         if (metrics && metrics.firstFrameMs === null && chunksMap.size) {
             metrics.firstFrameMs = now - metrics.startedAt;
@@ -3683,6 +3710,12 @@ window.addEventListener('pointermove', (event) => {
         hoverRaycastPending = true;
         return;
     }
+    // Пассивное наведение достаточно обработать один раз в кадре.
+    // Во время WASD отложенный выбор выполнится после отпускания клавиш.
+    if (!brushActive) {
+        hoverRaycastPending = true;
+        return;
+    }
     performRaycast(event.clientX, event.clientY);
 
     if(window.worldEditorTool==='height'&&document.getElementById('world-water-level-enabled')?.checked)return;
@@ -3737,7 +3770,7 @@ window.addEventListener('keydown', (e) => {
 
 window.addEventListener('keyup', (e) => {
     if (['KeyW', 'KeyA', 'KeyS', 'KeyD'].includes(e.code)) {
-        globalCameraKeys.delete(e.code);
+        if (globalCameraKeys.delete(e.code)) hoverRaycastPending = true;
     }
     if (e.key === 'Alt') {
         lastModifiers.alt = false;

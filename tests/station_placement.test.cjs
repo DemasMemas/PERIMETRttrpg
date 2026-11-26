@@ -5,7 +5,7 @@ function setup(send){
     const scene={add(ghost){ghost.parent=this;},remove(){}};
     const context=vm.createContext({currentLocationData:{},currentLocationId:5,pendingStationPlacement:null,
         combatState:{status:'idle'},window:Object.assign(new EventTarget(),{currentLobbyId:2}),AbortController,scene,crypto:{randomUUID:()=> 'station-operation'},
-        getLocationCharacterById:()=>({floorLevel:0}),canControlCharacter:()=>true,
+        STATION_REACH:3,getLocationCharacterById:()=>({floorLevel:0,posX:4,posY:4}),canControlCharacter:()=>true,
         findLocationAsset:()=>({id:'station_electrician',baseType:'household_workbench',dimensions:[1.6,.7,.9]}),
         placementForLocationAsset:asset=>({type:asset.baseType,visualAsset:asset.id}),
         clearPendingCombatAction(){},hideStructureInteraction(){},closeMapEditorQuickMenu(){},showNotification(){},
@@ -26,6 +26,10 @@ function setup(send){
 test('предпросмотр и отмена не списывают предмет и не создают объект',()=>{
     const {context:c,requests,disposed}=setup();
     c.updateStationPreview(1,1);assert.equal(c.pendingStationPlacement.ghost.visible,true);
+    c.point={x:7.4,z:4.5,floor_level:0};c.updateStationPreview(1,1);
+    assert.equal(c.pendingStationPlacement.ghost.visible,true);
+    c.point={x:7.6,z:4.5,floor_level:0};c.updateStationPreview(1,1);
+    assert.equal(c.pendingStationPlacement.ghost.visible,false);
     c.point={x:5,z:5,floor_level:1};c.updateStationPreview(1,1);
     assert.equal(c.pendingStationPlacement.ghost.visible,false);
     const signal=c.pendingStationPlacement.keys.signal;

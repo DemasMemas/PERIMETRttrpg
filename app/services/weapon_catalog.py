@@ -5,6 +5,47 @@ from datetime import datetime, timedelta
 import re
 
 
+SHOOTING_KNIFE = 'Нож стреляющий'
+SHOOTING_KNIFE_MELEE = {'damage': 50, 'accuracy': 1, 'armor_piercing': 25, 'bleeding': 'Среднее',
+                       'weight_class': 'Лёгкое', 'allowed_attacks': ['Колющий', 'Режущий']}
+_SHOOTING_KNIFE_FIREARM = {'damage': 95, 'accuracy': 1, 'noise': 0, 'range': 8, 'ergonomics': 100,
+                          'min_strength': 5, 'caliber': 'СП-4', 'fixedMagazine': True, 'magazine_size': 1,
+                          'fire_modes': {'single_shot_options': [1]}}
+
+
+def is_shooting_knife(item):
+    return isinstance(item, dict) and str(item.get('name') or item.get('model') or '').strip().casefold() in {
+        SHOOTING_KNIFE.casefold(), 'стреляющий нож'}
+
+
+def shooting_knife_attributes(item, attributes):
+    if not is_shooting_knife(item):
+        return attributes
+    values = {**_SHOOTING_KNIFE_FIREARM, **attributes}
+    if item.get('category') == 'melee_weapon' or attributes.get('damage') == SHOOTING_KNIFE_MELEE['damage'] and not attributes.get('caliber'):
+        values.update(_SHOOTING_KNIFE_FIREARM)
+    values.update(knife_melee=deepcopy(SHOOTING_KNIFE_MELEE), allowed_attacks=SHOOTING_KNIFE_MELEE['allowed_attacks'][:],
+                  fixedMagazine=True, magazine_size=1)
+    return values
+
+
+def normalize_shooting_knife(item):
+    if not is_shooting_knife(item):
+        return
+    legacy = item.get('category') == 'melee_weapon' or str(item.get('subcategory') or '').casefold() == 'оружие ближнего боя'
+    attributes = shooting_knife_attributes(item, item.get('attributes') or {})
+    if legacy:
+        for key in ('damage', 'accuracy', 'noise', 'range', 'ergonomics', 'caliber'):
+            item[key] = _SHOOTING_KNIFE_FIREARM[key]
+        from flask import has_app_context
+        if has_app_context():
+            from app.models.templates import ItemTemplate
+            template = ItemTemplate.query.filter_by(name=SHOOTING_KNIFE, category='weapon').order_by(ItemTemplate.id).first()
+            if template:
+                item['templateId'] = template.id
+    item.update(category='weapon', subcategory='Пистолеты', attributes=attributes, fixedMagazine=True)
+
+
 def is_standard_nvg(item):
     name = re.sub(r'\s+', '', str((item or {}).get('name') or '')).casefold()
     return name in {'пнв-1п', 'сидр-1г', 'supernova', 'очкипнв-1п', 'монокулярсидр-1г', 'пнвsupernova'}
@@ -53,6 +94,21 @@ def _repair_size_fields(item):
     return item
 
 
+def repair_shotgun_description(item):
+    if str(item.get('name') or item.get('model') or '').strip().casefold() != 'дробовик ремень 787':
+        return item
+    # В исходной таблице заголовок следующего раздела попал в ячейку примечания.
+    stray_heading = r'(?:^|(?<=[.!?])\s+)Пулем[её]ты\.?\s*$'
+    if isinstance(item.get('description'), str):
+        item['description'] = re.sub(stray_heading, '', item['description'], flags=re.I)
+    attributes = item.get('attributes')
+    if isinstance(attributes, dict):
+        for key in ('special_rules', 'source_description'):
+            if isinstance(attributes.get(key), str):
+                attributes[key] = re.sub(stray_heading, '', attributes[key], flags=re.I)
+    return item
+
+
 def normalize_character_weapons(data):
     """Меняет только переданный снимок снаряжения, не исходную запись БД."""
     def visit(value, weapon=False):
@@ -60,15 +116,18 @@ def normalize_character_weapons(data):
             for child in value:
                 visit(child, weapon)
         elif isinstance(value, dict):
+            normalize_shooting_knife(value)
             if is_standard_nvg(value):value.update(weight=1,volume=1)
             if weapon or value.get("category") == "weapon":
                 _repair_size_fields(value)
+                repair_shotgun_description(value)
             for key in ("contents", "pouches", "installedModules", "storedItem", "installedMagazine"):
                 visit(value.get(key))
     visit(data.get("weapons"), True)
     inventory = data.get("inventory") or {}
     visit(inventory.get("backpack"))
     visit(inventory.get("pockets"))
+    visit(inventory.get("held"))
     for item in (data.get("equipment") or {}).values():
         visit(item)
     return data
@@ -95,6 +154,7 @@ def normalize_template(data):
     data = deepcopy(data)
     _repair_size_fields(data)
     attributes = data.get("attributes") or {}
+    attributes = shooting_knife_attributes(data, attributes)
     data["attributes"] = attributes
     attributes["slots"] = attachment_slots(data.get("subcategory"), attributes.get("slots"))
-    return data
+    return repair_shotgun_description(data)

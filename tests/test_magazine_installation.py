@@ -63,8 +63,16 @@ def pay(client, case, auth_headers):
     url = f"/lobbies/{case['lobby'].id}/locations/{case['location'].id}/combat/end_turn"
     response = client.post(url, headers=auth_headers(case['actor_user']), json={})
     assert response.status_code == 200, response.json
-    response = client.post(url, headers=auth_headers(case['target_user']), json={})
+    return end_target_turn(client, case, auth_headers)
+
+
+def end_target_turn(client, case, auth_headers):
+    url = f"/lobbies/{case['lobby'].id}/locations/{case['location'].id}/combat/end_turn"
+    response = client.post(url, headers=auth_headers(case['target_user']), json={
+        'location_character_id': case['target_location'].id,
+    })
     assert response.status_code == 200, response.json
+    assert response.json['current_character']['location_character_id'] == case['actor_location'].id
     return response.json
 
 
@@ -215,6 +223,146 @@ def test_invalid_selection_does_not_pay_or_change_inventory(client, case, auth_h
     data['health'].setdefault('combatMeta',{})['actionJournal']=deepcopy(history)
     assert case['actor_character'].data == data
     assert DeferredCombatAction.query.count() == 0
+
+
+@pytest.mark.parametrize('in_combat', [False, True])
+@pytest.mark.parametrize('stale_template_ids', [False, True])
+def test_pihta_magazine_rejects_pz_even_with_empty_imported_ids(client, case, auth_headers, in_combat, stale_template_ids):
+    from app.schemas.templates import ItemTemplateSchema
+    case['weapon_template'].name = 'Пистолет Зосимова (ПЗ)'
+    case['weapon_template'].attributes = {'caliber': '9x18'}
+    pihta = ItemTemplate(name='ПП Пихта', category='weapon', attributes={'caliber': '9x18'})
+    db.session.add(pihta)
+    case['template'].name = 'Магазин ПП Увеличенный 9x18'
+    case['template'].attributes = {'caliber': '9x18', 'capacity': 30, 'reload_time_od': 2,
+        'compatible_weapons': [case['weapon_template'].id] if stale_template_ids else [],
+        'import_source': 'equipment_workbook', 'compatible_weapon_names': ['ПП Пихта']}
+    data = deepcopy(case['actor_character'].data)
+    data['weapons'][0].update(name=case['weapon_template'].name, attributes={'caliber': '9x18'})
+    # Старый сохранённый экземпляр пытается разрешить установку в ПЗ.
+    contents(data)[0].update(ammo=[], attributes={'caliber': '9x18', 'compatible_weapons': [case['weapon_template'].id]})
+    case['actor_character'].data = data
+    if not in_combat:
+        LocationCombatState.query.delete()
+    db.session.commit()
+    before = deepcopy(case['actor_character'].data)
+    points = case['actor_location'].action_points_current
+    response = start(client, case, auth_headers) if in_combat else outside(client, case, auth_headers)
+    assert response.status_code == 400, response.json
+    assert 'не подходит' in response.json['error']['message']
+    assert contents(case['actor_character'].data) == contents(before)
+    assert case['actor_character'].data['weapons'] == before['weapons']
+    assert case['actor_location'].action_points_current == points
+    exported = ItemTemplateSchema().dump(case['template'])
+    assert exported['attributes']['compatible_weapons'] == [pihta.id]
+    assert exported['attributes']['compatible_weapons_restricted'] is True
+    catalog_response = client.get(f"/lobbies/{case['lobby'].id}/templates?category=magazine",
+                                  headers=auth_headers(case['actor_user']))
+    assert catalog_response.status_code == 200, catalog_response.json
+    catalog_magazine = next(item for item in catalog_response.json['global'] if item['id'] == case['template'].id)
+    assert catalog_magazine['attributes']['compatible_weapons'] == [pihta.id]
+    # В Пихту тот же экземпляр устанавливается с сохранением идентичности.
+    allowed = deepcopy(before)
+    allowed['weapons'][0].update(templateId=pihta.id, name=pihta.name)
+    assert install_magazine(allowed, 0, case['path'])['id'] == 'new-magazine'
+    assert case['template'].attributes['compatible_weapons'] == ([case['weapon_template'].id] if stale_template_ids else [])
+
+
+def test_unresolved_magazine_model_is_not_a_universal_caliber_fallback(client, case):
+    from app.schemas.templates import ItemTemplateSchema
+    case['template'].attributes = {'caliber': '9x19', 'compatible_weapon_names': ['Неизвестная модель']}
+    db.session.flush()
+    data = deepcopy(case['actor_character'].data)
+    with pytest.raises(ValidationError, match='не подходит'):
+        install_magazine(data, 0, case['path'])
+    exported = ItemTemplateSchema().dump(case['template'])['attributes']
+    assert exported['compatible_weapons'] == []
+    assert exported['compatible_weapons_restricted'] is True
+
+
+@pytest.mark.parametrize('template_attributes,restricted', [({}, True), ({'compatible_weapons': None}, True),
+                                                         ({'compatible_weapons': []}, False)])
+def test_saved_magazine_constraints_survive_missing_template_fields(client, case, template_attributes, restricted):
+    case['template'].attributes = template_attributes
+    db.session.flush()
+    data = deepcopy(case['actor_character'].data)
+    contents(data)[0]['attributes']['compatible_weapons'] = [999999]
+    if restricted:
+        with pytest.raises(ValidationError, match='не подходит'):
+            install_magazine(data, 0, case['path'])
+    else:
+        assert install_magazine(data, 0, case['path'])['id'] == 'new-magazine'
+
+
+@pytest.mark.parametrize('magazine_name,allowed_name,rejected_name', [
+    ('Магазин Пистолетный 9x18', 'Пистолет Зосимова', 'ПП Пихта'),
+    ('Барабанный Магазин ПП .45 acp', 'ПП СП Коч-7', 'ПП УмКа-88'),
+    ('Барабанный Магазин ПП Увеличенный .45 acp', 'ПП Тихонова', 'ПП СП Коч-7'),
+    ('Магазин Кукушка Увеличенный 12x70', 'Дробовик Кукушка 12', 'Автоматический Дробовик Отбойник'),
+    ('Магазин Отбойник 12x70', 'Автоматический Дробовик Отбойник', 'Дробовик Кукушка 12'),
+    ('Магазин Снайперский Брусова 7.62x54', 'Снайперская Винтовка Брусова (СВБ)', 'ПМП Турок'),
+    ('Пулеметный короб 7,62x54', 'ПМП Турок', 'Снайперская Винтовка Брусова (СВБ)'),
+    ('Клипса СП-4', 'Пистолет МПС - Шторм', 'Пистолет СПБ'),
+    ('Магазин Пистолетный СП-4', 'Пистолет СПБ', 'Пистолет МПС - Шторм'),
+    ('Магазин 5.7x28', 'ПП Петухова', 'Пистолет Двадцать-восемь'),
+    ('Магазин Пистолетный 9x19', 'Пистолет Февраль', 'ПП-19 Буйвол'),
+])
+def test_catalog_magazine_families_do_not_mix_at_same_caliber(client, magazine_name, allowed_name, rejected_name):
+    from app.services.equipment_catalog import load_catalog
+    from app.schemas.templates import ItemTemplateSchema
+    catalog = {(entry['category'], entry['name']): entry for entry in load_catalog()}
+    records = []
+    for category, name in [('magazine', magazine_name), ('weapon', allowed_name), ('weapon', rejected_name)]:
+        record = ItemTemplate(**deepcopy(catalog[(category, name)]))
+        db.session.add(record)
+        records.append(record)
+    db.session.flush()
+    magazine, allowed, rejected = records
+    item = {'id': 'source-magazine', 'category': 'magazine', 'templateId': magazine.id,
+        'name': magazine.name, 'quantity': 1, 'attributes': deepcopy(magazine.attributes)}
+    def snapshot(weapon):
+        return {'weapons': [{'templateId': weapon.id, 'name': weapon.name}],
+                'inventory': {'pockets': [deepcopy(item)]}}
+    path = ['inventory', 'pockets', 0]
+    data = snapshot(rejected)
+    before = deepcopy(data)
+    with pytest.raises(ValidationError, match='не подходит'):
+        install_magazine(data, 0, path)
+    assert data == before
+    allowed_data = snapshot(allowed)
+    assert install_magazine(allowed_data, 0, path)['id'] == item['id']
+    ids = ItemTemplateSchema().dump(magazine)['attributes']['compatible_weapons']
+    assert allowed.id in ids and rejected.id not in ids
+
+
+def test_ppp_alias_only_resolves_the_matching_caliber(client):
+    from app.services.magazine_compatibility import compatible_weapon_ids
+    pihta = ItemTemplate(name='ПП Пихта', category='weapon', attributes={'caliber':'9x18'})
+    petukhov = ItemTemplate(name='ПП Петухова', category='weapon', attributes={'caliber':'5,7 x 28'})
+    db.session.add_all([pihta, petukhov])
+    db.session.flush()
+    assert compatible_weapon_ids({'caliber':'5.7x28', 'compatible_weapon_names':['ППП']}) == {str(petukhov.id)}
+    assert compatible_weapon_ids({'compatible_weapon_names':['ППП']}) == {str(petukhov.id)}
+    assert compatible_weapon_ids({'caliber':'9x18', 'compatible_weapon_names':['ППП']}) == set()
+
+
+def test_author_confirmed_aks_alias_and_retired_svb_model(client):
+    from app.services.magazine_compatibility import compatible_weapon_ids, serialize_magazine_compatibility
+    names = ['Автомат Марьянова Складной-95 (АМС-95)',
+             'Автомат Марьянова Складной-95 Укороченный (АМС-95У)',
+             'Снайперская Винтовка Брусова (СВБ)', 'СВБ-М']
+    weapons = [ItemTemplate(name=name, category='weapon', attributes={'caliber':caliber})
+               for name,caliber in zip(names,['5.45x39','5.45x39','7.62x54','7.62x54'])]
+    db.session.add_all(weapons)
+    db.session.flush()
+    assert compatible_weapon_ids({'compatible_weapon_names':['АКС-95']}) == {str(weapons[0].id)}
+    attributes = {'import_source':'equipment_workbook', 'caliber':'7.62x54',
+                  'compatible_weapon_names':['СВБ','СВБ-М']}
+    assert compatible_weapon_ids(attributes) == {str(weapons[2].id)}
+    serialized = serialize_magazine_compatibility({'category':'magazine','name':'Магазин Брусова',
+                                                  'description':'СВБ, СВБ-М', 'attributes':attributes})
+    assert serialized['attributes']['compatible_weapon_names'] == ['СВБ']
+    assert 'СВБ-М' not in serialized['description']
 
 
 def test_failed_commit_rolls_back_installation_and_ready_marker(client, case, auth_headers, monkeypatch):

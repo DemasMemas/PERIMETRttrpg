@@ -12,8 +12,15 @@ module.exports=async({page,request,token,lobby,base,connect,debugPort,safeSessio
         await client.call('Input.dispatchMouseEvent',{type:'mouseReleased',...p,button:'left',buttons:0,clickCount:1});
     };
     const button=async(client,selector)=>{
+        await client.call('Page.bringToFront');
         await client.until(`document.querySelector(${JSON.stringify(selector)})?.getClientRects().length`,'кнопка доступна');
-        const p=await client.evaluate(`(()=>{const e=document.querySelector(${JSON.stringify(selector)});e.scrollIntoView({block:'nearest'});const r=e.getBoundingClientRect();return{x:r.x+r.width/2,y:r.y+r.height/2}})()`);
+        await client.until(`(()=>{const e=document.querySelector(${JSON.stringify(selector)});
+            if(!e||e.disabled)return false;
+            e.scrollIntoView({block:'center',behavior:'instant'});
+            const r=e.getBoundingClientRect(),x=r.x+r.width/2,y=r.y+r.height/2;
+            return e.contains(document.elementFromPoint(x,y))})()`,'кнопка принимает нажатие');
+        const p=await client.evaluate(`(()=>{const r=document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect();
+            return{x:r.x+r.width/2,y:r.y+r.height/2}})()`);
         await click(client,p);
     };
     const targetPoint=async(client,x,y)=>client.evaluate(`(()=>{locationControls.object.updateMatrixWorld(true);const p=new T.Vector3(${x+.5},1,${y+.5}).project(locationControls.object),r=document.querySelector('#location-container canvas').getBoundingClientRect();return{x:r.x+(p.x+1)*r.width/2,y:r.y+(1-p.y)*r.height/2}})()`);
@@ -28,7 +35,10 @@ module.exports=async({page,request,token,lobby,base,connect,debugPort,safeSessio
         await request(`/lobbies/characters/${actor.id}`,{data:{...fresh.data,weapons:[],equipment:{},
             skills:{physical:{strength:{base:10},agility:{base:10},will:{base:10}},other:{tactics:{base:80}}},
             health:{current:700,max:700,painLevel:0,effects:[]},
-            inventory:{pockets:[{id:'grenade-test',name:'Граната РГД-5',category:'grenade',quantity:2,attributes:{}}]}}},token,'PUT');
+            inventory:{pockets:[
+                {id:'grenade-test',name:'Граната РГД-5',category:'grenade',quantity:2,attributes:{}},
+                {id:'launcher-test',name:'Подствольный дымовой',category:'grenade',quantity:1,attributes:{}},
+            ]}}},token,'PUT');
         const protection={durability:10000,maxDurability:10000,protection:{physical:80},attributes:{}};
         const victim=await request(`/lobbies/${lobby.id}/characters`,{name:'Цель гранаты',data:{basic:{is_npc:true},
             skills:{physical:{strength:{base:10},will:{base:10}}},equipment:{armor:{...protection,name:'Проверочная броня'},helmet:{...protection,name:'Проверочный шлем'}},
@@ -52,6 +62,28 @@ module.exports=async({page,request,token,lobby,base,connect,debugPort,safeSessio
         await peer.call('Page.navigate',{url:roomHref});
         await waitForDocument(peer,{href:roomHref,label:'начальная загрузка второго клиента'});
         await enter(peer);await enter(page);
+        const actorSheet = `/lobbies/characters/${actor.id}`;
+        const armed = await request(actorSheet,null,player.access_token,'GET');
+        await request(actorSheet+'/hands',{operation:'take',hand:'left',path:['inventory','pockets',1],
+            item_id:'launcher-test',character_revision:armed.data._revision},player.access_token);
+        const heldLauncher = `L.sceneGraphicsForTest().characters.get(${actor.id})?.humanAppearanceModel
+            ?.getObjectByName("held_grenade_L_underbarrel_smoke")`;
+        for (const client of [page,peer]) await client.until(`Boolean(${heldLauncher})`,'подствольный выстрел виден в руке');
+        await peer.evaluate(`window.openCharacterSheet(${actor.id},'inventory')`);
+        await peer.until('document.querySelector("#held-items-container .item-name")?.textContent.includes("Положить на землю")','действия в руке');
+        const place = await peer.evaluate(`(()=>{
+            const buttons=[...document.querySelectorAll("#held-items-container .item-name button")];
+            if(buttons.some(button=>button.textContent==="Метнуть"))throw Error("Подствольный выстрел можно метнуть");
+            const button=buttons.find(button=>button.textContent==="Положить на землю");
+            button.scrollIntoView({block:"nearest"});
+            const r=button.getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2};
+        })()`);
+        await click(peer,place);
+        for (const client of [page,peer]) {
+            await client.until(`!${heldLauncher} && Boolean(L.sceneGraphicsForTest().scene.getObjectByName("grenade_underbarrel_smoke"))`,
+                'подствольный выстрел лежит на земле и исчез из руки');
+        }
+        await peer.evaluate('window.closeCharacterSheet();true');
         if(await page.evaluate('!document.querySelector("#panel-chat").hidden'))await button(page,'#chat-toggle');
         await page.evaluate(`(()=>{const list=document.querySelector('#panel-chat .chat-messages');for(let i=0;i<100;i++){const row=document.createElement('div');row.textContent='Проверка прокрутки '+i;list.append(row)}})()`);
         await button(page,'#chat-toggle');
@@ -84,6 +116,12 @@ module.exports=async({page,request,token,lobby,base,connect,debugPort,safeSessio
         const pending=(await state()).pending_explosives;
         assert.equal(pending.length,1);assert.equal(pending[0].trigger,'short_fuse');
         assert.deepEqual([pending[0].x,pending[0].y],[41,51]);
+        const marker=`L.sceneGraphicsForTest().scene.children.find(node=>node.userData.grenadeEventId===${JSON.stringify(pending[0].id)})`;
+        for (const client of [page,peer]) {
+            await client.until(`Boolean(${marker}?.visible && ${marker}?.getObjectByName("grenade_rgd5")
+                && ${marker}?.getObjectByName("pending_grenade_ring")?.visible)`,
+                'брошенная РГД-5 видна на поверхности вместе с оранжевым кольцом');
+        }
         assert.equal((await request(`/lobbies/characters/${victim.id}`,null,token,'GET')).data.health.current,700,'цель ещё не получила урон');
         await peer.evaluate(`L.showCombatActionMenu(innerWidth/2,innerHeight/2,${actor.id})`);
         const gain=await peer.evaluate(`(()=>{const b=document.querySelector('#combat-action-menu [aria-label="Получить ОП"]');if(!b||b.getAttribute('aria-disabled')==='true')throw Error('Получение ОП недоступно: '+b?.dataset.unavailableReason);const r=b.getBoundingClientRect();return{x:r.x+r.width/2,y:r.y+r.height/2}})()`);
@@ -111,6 +149,7 @@ module.exports=async({page,request,token,lobby,base,connect,debugPort,safeSessio
         assert.ok(saved.data.health.current<700&&saved.data.health.current>0);
         assert.equal((await state()).current_character.action_points_current,4,'оставшиеся ОД возвращаются после личной реакции');
         assert.equal((await state()).pending_explosives.length,0);
+        for (const client of [page,peer]) await client.until(`!${marker}`,'модель и кольцо убраны после взрыва');
         assert.equal((await request(`/lobbies/characters/${outsider.id}`,null,token,'GET')).data.health.current,700,'исключённая цель не повреждена');
         for(const client of [page,peer])await client.until(`grenadeSheets.some(e=>e.character_id===${victim.id}&&e.updates?.data?.health?.current===${saved.data.health.current})`,'лист цели обновлён у обоих');
         const reloadEpoch=await peer.evaluate('performance.timeOrigin');
@@ -118,6 +157,7 @@ module.exports=async({page,request,token,lobby,base,connect,debugPort,safeSessio
         await waitForDocument(peer,{href:roomHref,afterEpoch:reloadEpoch,label:'повторная загрузка после взрыва'});
         await enter(peer);
         assert.equal((await state()).pending_explosives.length,0);
+        await peer.until(`!${marker}`,'модель взорванной гранаты отсутствует после загрузки');
         assert.equal((await request(`/lobbies/characters/${victim.id}`,null,token,'GET')).data.health.current,saved.data.health.current);
         // Отдельная проверка штатного лечения контузии; гарантированный успех навыком, без подмены d20.
         const treatment=await request(`/lobbies/characters/${victim.id}`,null,token,'GET');

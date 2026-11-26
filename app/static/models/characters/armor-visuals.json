@@ -1,0 +1,20 @@
+{
+  "leather": {"name":"Кожаная куртка","style":"jacket","cloth":"#665a40","panel":"#777052","pockets":2},
+  "bandit": {"name":"Бандитская куртка","style":"jacket","cloth":"#624732","panel":"#44372c","pockets":3},
+  "chemical": {"name":"Костюм Химзащиты","style":"hazmat","cloth":"#a47835","panel":"#735e32","helmet":"hood"},
+  "traveler": {"name":"Броня путника","style":"jacket","cloth":"#845b39","panel":"#566674","pockets":4,"plate":"split","shoulder":1},
+  "suit": {"name":"Бронекостюм","style":"suit","cloth":"#635d4d","panel":"#795e42","plate":"segmented","forearm":1,"knees":1},
+  "cupola": {"name":"Комбинезон Купол","style":"hazmat","cloth":"#8d7c3c","panel":"#51573d","helmet":"bubble","knees":1},
+  "shutter": {"name":"Бронекостюм Затвор","style":"suit","cloth":"#504a3d","panel":"#767e76","plate":"segmented","shoulder":2,"forearm":1,"thigh":1,"knees":1,"shins":1},
+  "falcon": {"name":"Комбинезон Сокол","style":"suit","cloth":"#646046","panel":"#927247","plate":"bib","shoulder":1,"pockets":2,"knees":1},
+  "raider": {"name":"Комбинезон налетчика","style":"suit","cloth":"#615b3e","panel":"#7c7951","plate":"split","shoulder":1,"knees":1},
+  "scales": {"name":"Комбинезон Весы","style":"suit","cloth":"#74634a","panel":"#586552","plate":"bib","shoulder":2,"thigh":1,"pockets":2,"knees":1},
+  "guardian": {"name":"Комбинезон Страж","style":"suit","cloth":"#464a37","panel":"#747958","plate":"segmented","shoulder":2,"forearm":2,"thigh":1,"knees":1,"shins":1,"gloves":"gloves_military"},
+  "foundry": {"name":"Бронекостюм Литейщик","style":"suit","cloth":"#5f4a37","panel":"#899793","plate":"bib","shoulder":3,"forearm":3,"thigh":1,"knees":1,"shins":1,"gloves":"gloves_military"},
+  "pshn": {"name":"Бронекостюм ПШНХ-2","style":"suit","cloth":"#554a35","panel":"#a48b56","plate":"split","shoulder":3,"forearm":2,"thigh":1,"knees":1,"shins":1,"gloves":"gloves_military"},
+  "army": {"name":"Армейский бронежилет","style":"carrier","cloth":"#63644e","panel":"#777b57","plate":"webbing"},
+  "wind": {"name":"Комбинезон Ветер","style":"suit","cloth":"#8b6d3f","panel":"#b18a49","plate":"bib","shoulder":1,"forearm":1,"knees":1,"gloves":"gloves_work"},
+  "exo": {"name":"Экзоскелет","style":"suit","cloth":"#514b40","panel":"#a39163","plate":"segmented","shoulder":3,"forearm":3,"thigh":1,"knees":1,"shins":1,"frame":1,"helmet":"exo"},
+  "cupola_m": {"name":"Комбинезон Купол-М","style":"hazmat","cloth":"#706048","panel":"#838674","helmet":"rectangle","knees":1},
+  "coffin": {"name":"Комбинезон ГРОБ","style":"hazmat","cloth":"#81724a","panel":"#a4683f","plate":"bib","shoulder":2,"helmet":"reinforced","knees":1}
+}

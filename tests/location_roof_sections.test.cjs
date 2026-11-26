@@ -3,6 +3,61 @@ const read=n=>fs.readFileSync(path.join(__dirname,'../app/static/js',n),'utf8');
 const url=s=>'data:text/javascript;base64,'+Buffer.from(s).toString('base64');
 async function modules(){const roof=url(read('locationRoofSections.js'));return {r:await import(roof),h:await import(url(read('locationHouseGenerator.js').replace("'./locationRoofSections.js'",`'${roof}'`)))};}
 const contains=(poly,x,z)=>poly.every((a,i)=>{const b=poly[(i+1)%poly.length];return (b[0]-a[0])*(z-a[2])-(b[2]-a[2])*(x-a[0])>1e-8;});
+
+test('Кровля в руинах использует один материал и не продлевает перегородки в чердак',async()=>{
+    const {r,h}=await modules();
+    for (const [type,material] of [['gable','megascans_corrugated_metal'],['flat','megascans_concrete_floor']]) {
+        const plan=h.planBuildingShell({minX:0,minZ:0,width:12,depth:10,storeys:2,buildingId:'house',seed:'different walls',roofType:type,condition:'ruins'});
+        const roofs=plan.objects.filter(o=>o.type==='roof');
+        assert.ok(roofs.length && roofs.every(o=>o.properties.surface_material===material));
+        const partitions=plan.objects.filter(r.isInteriorPartition);
+        assert.ok(partitions.length && partitions.every(o=>o.properties.dimensions.height===2.4 && !o.properties.roof_wall));
+        const wall={type:'wall',tile_x:5,tile_y:5,properties:{level:1,visual_asset:'inner_wall',dimensions:{width:3,depth:.14,height:2.4}}};
+        assert.ok(!r.planEditableRoofs([...plan.objects,wall],roofs[0].properties.roof_section.bodies).walls.some(o=>o.object===wall));
+    }
+});
+test('волны профнастила направлены вдоль ската и сходятся на стыке секций', async () => {
+    const {r:R} = await modules();
+    const THREE = await import('../app/static/vendor/three-0.162.0/build/three.module.min.js');
+    const body = R.roofBodyDefaults({x:0,z:0,width:6,depth:4,type:'shed',direction:'east',overhang:0});
+    const edge = (z0, z1) => {
+        const {roof_section:section} = R.roofSectionProperties([body], R.roofRect(0,z0,6,z1), 3,(z0+z1)/2,0);
+        const geometry = R.createCorrugatedRoofGeometry(THREE, R.roofSectionPanels(section), {section, ...section.nativeSize});
+        const {position, uv, color} = geometry.attributes;
+        const vertices = [];
+        for (let i = 0; i < position.count; i++) {
+            if (color.getX(i) !== 1) continue;
+            const x = position.getX(i) + section.origin[0];
+            const z = position.getZ(i) + section.origin[1];
+            assert.ok(Math.abs(uv.getX(i) + z / 2) < 1e-6);
+            if (Math.abs(z - 2.1) < 1e-6) vertices.push([x, position.getY(i), uv.getX(i), uv.getY(i)]);
+        }
+        geometry.dispose();
+        assert.ok(vertices.length >= 2);
+        return [...new Set(vertices.map(vertex => vertex.map(value => value.toFixed(6)).join(',')))].sort();
+    };
+    assert.deepEqual(edge(0, 2.1), edge(2.1, 4));
+});
+
+test('сквозной пролом убирает середину секции кровли и оставляет края', async () => {
+    const {r:R} = await modules();
+    const A = await import(url(read('locationArchitecture.js')));
+    const body = R.roofBodyDefaults({x:0,z:0,width:4,depth:4,type:'gable',direction:'north'});
+    const properties = R.roofSectionProperties([body], R.roofRect(0,0,4,4), 2,2,0);
+    const parts = A.slabWithBreach(4,4,0);
+    const data = R.roofSectionWithBreach(properties.roof_section,parts.map(A.slabPartPolygon));
+    const triangles = [];
+    for (let i=0; i<data.length; i+=9) triangles.push([i,i+3,i+6].map(j=>[data[j],data[j+2]]));
+    assert.ok(triangles.length > 0);
+    for (const triangle of triangles) {
+        const [x,z] = triangle.reduce(([x,z],[a,b])=>[x+a/3,z+b/3],[0,0]);
+        assert.ok(parts.some(part=>A.floorPartContains(part,x,z)));
+    }
+    assert.equal(parts.some(part=>A.floorPartContains(part,0,0)),false);
+    assert.equal(parts.some(part=>A.floorPartContains(part,-1.42,-.61)),true);
+    assert.equal(parts.some(part=>A.floorPartContains(part,-1.42,-.461)),false);
+});
+
 test('flat, shed and joined gable roofs tile orthogonal bodies once without covering courts',async()=>{
     const {r,h}=await modules();
     for(const shape of ['rectangle','L','T','compound','U','C','cross'])for(const type of ['flat','shed','gable']) {
@@ -49,7 +104,20 @@ test('independent tall house and lower shed retain their own geometry and editab
     assert.deepEqual(updated.roof_section.bounds,section.properties.roof_section.bounds);
     const intact=r.planEditableRoofs([],bodies,{condition:'intact',seed:'same'});
     const ruins=r.planEditableRoofs([],bodies,{condition:'ruins',seed:'same'});
-    assert.ok(ruins.objects.length<intact.objects.length/2);
+    const projectedArea = plan => plan.objects.reduce((sum,{properties:{roof_geometry:vertices=[]}}) => {
+        for (let i=0;i<vertices.length;i+=9) {
+            const [ax,,az,bx,,bz,cx,,cz]=vertices.slice(i,i+9);
+            sum += Math.abs((bx-ax)*(cz-az)-(bz-az)*(cx-ax))/4;
+        }
+        return sum;
+    },0);
+    assert.ok(projectedArea(ruins)<projectedArea(intact)/2);
+    const cut = ruins.objects.find(o=>o.properties.roof_section?.openings?.some(({points})=>
+        points.some(([x,z],i)=>Math.abs(x-points[(i+1)%points.length][0])>.01
+            && Math.abs(z-points[(i+1)%points.length][1])>.01)));
+    assert.ok(cut,'Кромка обрушения пересекает секции под углом');
+    const rebuilt = r.rebuildRoofSection(cut,bodies);
+    assert.deepEqual(rebuilt.roof_section.openings,cut.properties.roof_section.openings);
 });
 test('roof edits retain per-section offsets, scales and signed storey moves',async()=>{
     const {r}=await modules();

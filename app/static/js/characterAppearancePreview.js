@@ -4,7 +4,7 @@ import {
 } from './characterAppearance.js';
 import { mountLocationModel, releaseLocationModel } from './locationModelAssets.js';
 
-export function mountCharacterAppearancePreview(host, initialAppearance) {
+export function mountCharacterAppearancePreview(host, initialAppearance, initialDevices = {}) {
     if (!host) return { update() {}, dispose() {} };
     let renderer;
     try {
@@ -29,7 +29,8 @@ export function mountCharacterAppearancePreview(host, initialAppearance) {
     const root = new THREE.Group();
     scene.add(root);
     let appearance = initialAppearance;
-    let signature = JSON.stringify(appearance);
+    let devices = initialDevices;
+    let signature = JSON.stringify([appearance, devices]);
     let model = null;
     let disposed = false;
     let renderedWidth = 0;
@@ -73,19 +74,21 @@ export function mountCharacterAppearancePreview(host, initialAppearance) {
 
     mountLocationModel(root, HUMAN_APPEARANCE_ASSET, HUMAN_APPEARANCE_DIMENSIONS, instance => {
         model = instance;
+        instance.userData.onAppearanceTextureReady = draw;
         root.add(instance);
-        applyCharacterAppearanceModel(model, appearance);
+        applyCharacterAppearanceModel(model, appearance, 'standing', { devices });
         host.replaceChildren(renderer.domElement);
         draw();
     }, () => { host.textContent = 'Не удалось загрузить модель.'; });
 
     return {
-        update(value) {
-            const next = JSON.stringify(value);
+        update(value, deviceModels = {}) {
+            const next = JSON.stringify([value, deviceModels]);
             if (next === signature) return;
             signature = next;
             appearance = value;
-            if (model) applyCharacterAppearanceModel(model, appearance);
+            devices = deviceModels;
+            if (model) applyCharacterAppearanceModel(model, appearance, 'standing', { devices });
             draw();
         },
         dispose() {
@@ -95,6 +98,7 @@ export function mountCharacterAppearancePreview(host, initialAppearance) {
             releaseLocationModel(root);
             const materials = new Set();
             root.traverse(child => {
+                if (child.userData.characterTorsoGearGeometry) child.geometry.dispose();
                 for (const material of Array.isArray(child.material) ? child.material : [child.material]) {
                     if (material) materials.add(material);
                 }

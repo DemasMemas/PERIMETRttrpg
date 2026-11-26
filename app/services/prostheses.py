@@ -200,7 +200,6 @@ def _set_energy(data, prosthesis, remaining):
 
 
 def _install_cells(data, prosthesis, paths, required):
-    from app.services.magazine import inventory_slot
     from app.services.portable_lights import walk
 
     if not isinstance(paths, list) or len(paths) != required:
@@ -208,24 +207,18 @@ def _install_cells(data, prosthesis, paths, required):
     available = {tuple(path): item for path, item in walk(data, True)
         if path[0] in {'inventory', 'equipment'} and 'installedModules' not in path and type(path[-1]) is int
         and power_cells.kind(item) == 'rechargeable' and power_cells.usable(item)}
-    slots = []
-    chosen = set()
+    chosen = {}
     for path in paths:
         if not isinstance(path, list) or any(type(part) not in (str, int) for part in path):
             raise ValidationError('Выберите аккумуляторы из инвентаря')
         address = tuple(path)
-        if address not in available or address in chosen:
+        if address not in available or chosen.get(address, 0) >= power_cells.cell_count(available[address]):
             raise ValidationError('Выберите разные заряженные аккумуляторы из инвентаря')
-        chosen.add(address)
-        parent, index = inventory_slot(data, path)
-        slots.append((parent, index, parent[index]))
+        chosen[address] = chosen.get(address, 0) + 1
     _return_cells(data, prosthesis)
-    for parent, index, _ in sorted(slots, key=lambda slot: slot[1], reverse=True):
-        parent.pop(index)
-    cells = [cell for _, _, cell in slots]
-    for cell in cells:
-        if not cell.get('id'):
-            cell['id'] = uuid4().hex
+    cells = [None] * required
+    for order, path in sorted(enumerate(paths), key=lambda entry: entry[1][-1], reverse=True):
+        cells[order] = power_cells.take_one(data, path)
     prosthesis['rechargeableCells'] = cells
     prosthesis['energy_seconds'] = 86400 * sum(power_cells.percentage(cell) for cell in cells) / (required * 100)
 

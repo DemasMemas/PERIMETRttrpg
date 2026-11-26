@@ -23,9 +23,10 @@ export async function openDosimeter({characterId,itemId,itemPath,operate}){
         const close=node('button','Закрыть');close.type='button';close.onclick=()=>modal.remove();
         if(!selected){panel.append(node('p','Дозиметр перемещён. Откройте его снова.'),close);return;}
         itemId ||= selected.item.id;
-        const state=selected.item.deviceState||{},remaining=state.remaining_seconds??604800;
+        const state=selected.item.deviceState||{},duration=Number(selected.item.attributes?.battery_duration_seconds)||604800;
+        const remaining=state.remaining_seconds??duration*(Number(selected.item.attributes?.power??100)/100);
         if(selected.item.electronicsState?.burned){panel.append(node('p','Прибор сгорел: использование и ремонт невозможны'),close);return;}
-        panel.append(node('p',`${state.on?'Включён':'Выключен'} · батарейка: ${(remaining/6048).toFixed(1)}%`));
+        panel.append(node('p',`${state.on?'Включён':'Выключен'} · батарейка: ${(remaining/duration*100).toFixed(1)}%`));
         const act=async(operation,extra={})=>{
             if(busy)return;busy=true;for(const button of panel.querySelectorAll('button'))button.disabled=true;
             try{await operate({operation,path:selected.path,source_id:itemId,...extra});invalidateRadiationReadings();await read();}

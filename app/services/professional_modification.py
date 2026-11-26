@@ -10,7 +10,7 @@ from app.models import LocationCombatState
 from app.services.character_interaction import CharacterInteractionService
 from app.services.character_roles import is_npc
 from app.services.combat import CombatService
-from app.services.crafting import modification_target_plan, modification_targets
+from app.services.crafting import modification_target, modification_target_plan
 from app.services.equipment_modifications import install, make_record, slots as item_slots
 from app.services.exceptions import ConflictError, ValidationError
 from app.services.professional_repair import markup_value
@@ -42,8 +42,7 @@ def _prepare(location_id, user_id, payload):
             raise ValidationError('Для открытия слота не выбирают модификацию')
         if settings.get('repair_enabled') is not True:
             raise ValidationError('Открыть слот можно только у НПС-механика')
-        target = next((entry['item'] for entry in modification_targets(actor.character.data or {})
-                       if entry['path'] == path), None)
+        target = modification_target(actor.character.data or {}, path)
         if not target or not isinstance(payload.get('item_id'), str) or target.get('id') != payload['item_id']:
             raise ConflictError('Предмет перемещён. Откройте услугу заново.')
         from app.services.workbenches import for_item, require
@@ -122,8 +121,7 @@ def perform(location_id, user_id, payload):
     if balance(actor_data) < plan['price']:
         raise ValidationError('Не хватает денег на услугу')
     if plan.get('action') == 'unlock_slot':
-        target = next(entry['item'] for entry in modification_targets(actor_data)
-                      if entry['path'] == plan['target_path'])
+        target = modification_target(actor_data, plan['target_path'], materialize_visor=True)
         target['unlockedModificationSlots'] = int(target.get('unlockedModificationSlots') or 0) + 1
         label = 'Открытие слота у механика'
         outcome = f"{plan['item_name']}: открыт слот, {plan['price']} ₽"
@@ -137,7 +135,7 @@ def perform(location_id, user_id, payload):
         label = 'Установка модификации КПК у электрика'
         outcome = f"{plan['item_name']}: {plan['rule_name']}, {plan['price']} ₽"
     else:
-        common = modification_target_plan(actor_data, payload)
+        common = modification_target_plan(actor_data, payload, materialize_visor=True)
         target = common['target']
         from app.services.character_traits import background_is
         record = make_record(plan['rule_id'], gunsmith=background_is(specialist_data, 'Оружейник'),

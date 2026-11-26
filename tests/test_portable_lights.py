@@ -19,6 +19,56 @@ def belt_mount(actor):
     actor.character.data=data;db.session.commit()
 
 
+@pytest.mark.parametrize('in_combat', [False, True])
+@pytest.mark.parametrize('kind', ['hand', 'glow'])
+def test_device_tab_can_transfer_held_light_without_losing_power(client, grenade_game, auth_headers, in_combat, kind):
+    actor = install(grenade_game['actor_location'], on=True)
+    data = deepcopy(actor.character.data)
+    item = data['inventory']['pockets'][0]
+    if kind == 'glow':
+        item.update(name='ХИС', attributes={})
+        item['glowState'] = {'activated': True, 'remaining_seconds': 1234, 'color':'#dcf0aa'}
+    else:
+        item['lightPower'] = {'uses_left': 6, 'elapsed_seconds': 123}
+    data['health']['combatMeta']['portableLights'][0]['hand'] = 'right'
+    actor.character.data = data
+    if not in_combat:
+        LocationCombatState.query.filter_by(location_id=actor.location_id).one().status = 'inactive'
+    db.session.commit()
+    power_before = deepcopy(item.get('glowState') if kind == 'glow' else item['lightPower'])
+    points = actor.action_points_current
+    for hand in ['left','right']:
+        response = operate(client, grenade_game, auth_headers, 'prepare', mount='hand', hand=hand)
+        assert response.status_code == 200, response.json
+        current = actor.character.data['inventory']['pockets'][0]
+        assert (current.get('glowState') if kind == 'glow' else current['lightPower']) == power_before
+        held = bindings(actor.character.data)
+        assert len(held) == 1 and held[0]['hand'] == hand and held[0]['on'] is True
+        assert response.json['light_operation']['action_points'] == (1 if in_combat else 0)
+    assert actor.action_points_current == points - (2 if in_combat else 0)
+    db.session.expire_all()
+    assert bindings(actor.character.data)[0]['hand'] == 'right'
+
+
+def test_device_hand_transfer_stows_target_hand_item_and_keeps_one_binding(client, grenade_game, auth_headers):
+    actor = install(grenade_game['actor_location'], on=True)
+    data = deepcopy(actor.character.data)
+    data['health']['combatMeta']['portableLights'][0]['hand'] = 'right'
+    data['inventory']['held'] = [{'id':'held-bread','name':'Батон','category':'consumable','quantity':1,'volume':1}]
+    data['health']['combatMeta']['heldItemHands'] = {'held-bread':'left'}
+    actor.character.data = data
+    db.session.commit()
+    points = actor.action_points_current
+    response = operate(client, grenade_game, auth_headers, 'prepare', mount='hand', hand='left')
+    assert response.status_code == 200, response.json
+    assert not actor.character.data['inventory']['held']
+    stored = [item for name in ['pockets','backpack'] for item in actor.character.data['inventory'][name]]
+    assert sum(item['id']=='held-bread' for item in stored) == 1
+    assert len(bindings(actor.character.data)) == 1
+    assert bindings(actor.character.data)[0]['hand'] == 'left'
+    assert actor.action_points_current == points - 2
+
+
 def test_belt_mount_frees_hand_keeps_power_and_stops_after_belt_is_removed(client,grenade_game,auth_headers):
     from app.services.portable_lights import held_hand
     actor=install(grenade_game['actor_location']);belt_mount(actor);before=actor.action_points_current
@@ -42,6 +92,31 @@ def test_belt_mount_frees_hand_keeps_power_and_stops_after_belt_is_removed(clien
     status=client.get(f'/lobbies/characters/{actor.character_id}/portable-lights',headers=auth_headers(grenade_game['actor_user'])).json
     assert status['lights'][0]['mount_available'] is False
     assert operate(client,grenade_game,auth_headers,'toggle').status_code==400
+
+
+@pytest.mark.parametrize('glow_name,shape', [('ХИС', 'his'), ('Светящаяся палочка', 'glowstick')])
+def test_held_light_visuals_track_each_hand_and_legacy_slots(grenade_game, glow_name, shape):
+    actor = install(grenade_game['actor_location'], on=True)
+    data = deepcopy(actor.character.data)
+    data['inventory']['pockets'].append({'id': 'test-glow', 'name': glow_name, 'category': 'misc',
+        'glowState': {'activated': True, 'remaining_seconds': 180, 'color': '#68beff'}})
+    lights = bindings(data)
+    lights[0]['hand'] = 'left'
+    lights.append({'id': 'test-glow', 'mount': 'hand', 'on': True, 'hand': 'right'})
+    actor.character.data = data
+    sources = ready_sources(actor)
+    assert [(source['hand'], source['visual_model']) for source in sources] == [
+        ('left', 'flashlight_hand_left'), ('right', f'{shape}_hand')]
+    assert equipped_device_visuals(data, sources, actor=actor) == {
+        'flashlight_hand_left': '#ffe5b5', f'{shape}_hand': '#68beff'}
+    # Запись о второй руке могла отсутствовать в сохранении до появления двух слотов.
+    lights[0]['hand'] = 'right'
+    lights[1].pop('hand')
+    sources = ready_sources(actor)
+    assert [(source['hand'], source['visual_model']) for source in sources] == [
+        ('right', 'flashlight_hand'), ('left', f'{shape}_hand_left')]
+    assert equipped_device_visuals(data, sources, actor=actor) == {
+        'flashlight_hand': '#ffe5b5', f'{shape}_hand_left': '#68beff'}
 
 
 def test_belt_mount_requires_upgrade_and_allows_only_one_light(client,grenade_game,auth_headers):
@@ -107,10 +182,12 @@ def test_unloading_belt_discount_includes_attached_light_once(grenade_game):
 
 def install(actor,*,kind='hand',on=False):
     data=deepcopy(actor.character.data)
-    data['inventory']={'pockets':[{'id':f'light-{actor.id}','name':'Улучшенный фонарик' if kind=='improved' else 'Фонарик',
+    name = {'head': 'Налобный фонарик', 'improved': 'Улучшенный фонарик'}.get(kind, 'Фонарик')
+    data['inventory']={'pockets':[{'id':f'light-{actor.id}','name':name,
         'category':'misc','quantity':1,'attributes':{'portable_light':kind}}], 'backpack':[]}
     if on:
-        data['health'].setdefault('combatMeta',{})['portableLights']=[{'id':f'light-{actor.id}','mount':'head','on':True,'period_used':True}]
+        data['health'].setdefault('combatMeta',{})['portableLights']=[{'id':f'light-{actor.id}',
+            'mount':'head' if kind == 'head' else 'hand','on':True,'period_used':True}]
     actor.character.data=data;flag_modified(actor.character,'data');db.session.commit()
     return actor
 
@@ -122,8 +199,8 @@ def operate(client,case,auth_headers,operation,**payload):
               'character_revision':actor.character.revision,**payload})
 
 
-@pytest.mark.parametrize('in_combat,new_charge,expected_on',[(False,7,True),(False,0,False),(True,7,None)])
-def test_hand_lamp_replacement_is_one_action_only_outside_combat(client,grenade_game,auth_headers,in_combat,new_charge,expected_on):
+@pytest.mark.parametrize('in_combat,new_charge,expected_on',[(False,7,True),(False,0,False),(True,7,False)])
+def test_hand_lamp_replacement_in_and_out_of_combat(client,grenade_game,auth_headers,in_combat,new_charge,expected_on):
     actor=install(grenade_game['actor_location']);data=deepcopy(actor.character.data)
     old=data['inventory']['pockets'][0];old['lightPower']={'uses_left':6,'elapsed_seconds':123,'scheduled_on':True}
     data['inventory']['pockets'].append({'id':'replacement-lamp','name':'Улучшенный фонарик','category':'misc','quantity':1,
@@ -131,19 +208,16 @@ def test_hand_lamp_replacement_is_one_action_only_outside_combat(client,grenade_
     data['health'].setdefault('combatMeta',{})['portableLights']=[{'id':old['id'],'mount':'hand','on':True}]
     actor.character.data=data
     if not in_combat:LocationCombatState.query.filter_by(location_id=actor.location_id).one().status='inactive'
-    db.session.commit();before=deepcopy(actor.character.data);points=actor.action_points_current
+    db.session.commit();points=actor.action_points_current
     response=operate(client,grenade_game,auth_headers,'prepare',path=['inventory','pockets',1],source_id='replacement-lamp',mount='hand')
-    if in_combat:
-        assert response.status_code==400
-        assert bindings(actor.character.data)==bindings(before) and actor.character.data['inventory']==before['inventory']
-    else:
-        assert response.status_code==200,response.json
-        assert bindings(actor.character.data)==[{'id':'replacement-lamp','mount':'hand','on':expected_on}]
-        old,new=actor.character.data['inventory']['pockets']
-        assert old['lightPower']=={'uses_left':6,'elapsed_seconds':123,'scheduled_on':False}
-        assert new['lightPower']['uses_left']==new_charge and new['lightPower']['elapsed_seconds']==321
-        assert response.json['light_operation']['action_points']==0
-    assert actor.action_points_current==points
+    assert response.status_code==200,response.json
+    assert bindings(actor.character.data)==[{'id':'replacement-lamp','mount':'hand','on':expected_on,'hand':'right'}]
+    old,new=actor.character.data['inventory']['pockets']
+    assert old['lightPower']=={'uses_left':6,'elapsed_seconds':123,'scheduled_on':False}
+    assert new['lightPower']['uses_left']==new_charge and new['lightPower']['elapsed_seconds']==321
+    cost = 2 if in_combat else 0
+    assert response.json['light_operation']['action_points']==cost
+    assert actor.action_points_current==points-cost
 
 
 def test_prepare_toggle_and_battle_end_consume_one_use(client,grenade_game,auth_headers):
@@ -160,6 +234,31 @@ def test_prepare_toggle_and_battle_end_consume_one_use(client,grenade_game,auth_
     assert actor.character.data['inventory']['pockets'][0]['lightPower']['uses_left']==9
 
 
+@pytest.mark.parametrize('joined_later', [False, True])
+def test_light_charge_follows_battle_participation(grenade_game, joined_later):
+    actor = install(grenade_game['actor_location'], on=True)
+    other = install(grenade_game['target_location'], on=True)
+    gm_id = grenade_game['lobby'].gm_id
+    state = LocationCombatState.query.filter_by(location_id=actor.location_id).one()
+    state.status = 'idle'
+    db.session.commit()
+
+    CombatService.start_combat(actor.location_id, gm_id, [actor.id], actor.id)
+    assert bindings(actor.character.data)[0]['battle_used']
+    assert not bindings(other.character.data)[0].get('battle_used')
+    if joined_later:
+        CombatService.add_combat_participant(actor.location_id, gm_id, other.id)
+        CombatService.remove_combat_participant(actor.location_id, gm_id, other.id)
+    CombatService.end_combat(actor.location_id, gm_id)
+
+    def uses_left(person):
+        light_power = person.character.data['inventory']['pockets'][0].get('lightPower', {})
+        return light_power.get('uses_left', 10)
+
+    assert uses_left(actor) == 9
+    assert uses_left(other) == (9 if joined_later else 10)
+
+
 def test_visor_mount_light_and_nvg_keep_real_power_and_stop_when_visor_is_removed(client,grenade_game,auth_headers):
     from app.services.equipment_modifications import make_record,install as install_modification
     from app.services.weapon_modules import uses_nvg
@@ -173,7 +272,7 @@ def test_visor_mount_light_and_nvg_keep_real_power_and_stop_when_visor_is_remove
     actor.character.data=data;db.session.commit();path=['equipment','helmet','installedModules',0,'installedModules',1]
     status=client.get(f'/lobbies/characters/{actor.character_id}/portable-lights',headers=auth_headers(grenade_game['actor_user']))
     assert next(item for item in status.json['lights'] if item['id']=='visor-light')['visor_mount']
-    assert equipped_device_visuals(actor.character.data, []) == {'pnv1p': None, 'flashlight_visor': None}
+    assert equipped_device_visuals(actor.character.data, []) == {'pnv1p': '#9ee867', 'flashlight_visor': None}
     before=actor.action_points_current
     assert operate(client,grenade_game,auth_headers,'prepare',path=path,source_id='visor-light',mount='head').status_code==200
     assert operate(client,grenade_game,auth_headers,'toggle',path=path,source_id='visor-light').status_code==200
@@ -181,11 +280,15 @@ def test_visor_mount_light_and_nvg_keep_real_power_and_stop_when_visor_is_remove
     assert uses_nvg(actor.character.data) and ready_sources(actor)[0]['mount']=='head'
     assert ready_sources(actor)[0]['visual_model'] == 'flashlight_visor'
     assert equipped_device_visuals(actor.character.data, ready_sources(actor)) == {
-        'pnv1p': None, 'flashlight_visor': '#ffe5b5',
+        'pnv1p': '#9ee867', 'flashlight_visor': '#ffe5b5',
     }
     owned=deepcopy(actor.character.data);advance(owned,600)
     assert owned['equipment']['helmet']['installedModules'][0]['installedModules'][1]['lightPower']['uses_left']==6
     visor=owned['equipment']['helmet']['installedModules'][0]
+    visor['installedModules'][0]['raised'] = True
+    assert equipped_device_visuals(owned, [])['pnv1p_raised'] is None
+    visor['installedModules'][0].update(raised=False, lightPower={'uses_left': 0})
+    assert equipped_device_visuals(owned, [])['pnv1p'] is None
     with pytest.raises(ValidationError,match='фонарь'):install_modification(visor,make_record('armor-g19'),replacing='armor-g18')
     owned['equipment']['helmet']['installedModules']=[];owned['inventory']['backpack']=[visor]
     actor.character.data=owned
@@ -305,7 +408,7 @@ def test_carried_glow_illuminates_in_all_directions(client, grenade_game, auth_h
     ('hand','standing',1.2,.35),('hand','sitting',.8,.35),('hand','prone',.28,.74),('belt','standing',1,.35)])
 def test_emitter_uses_mount_height_instead_of_ground(grenade_game,mount,posture,height,forward):
     from app.services.portable_lights import mount_forward, mount_height
-    actor=install(grenade_game['actor_location'],on=True);actor.posture=posture
+    actor=install(grenade_game['actor_location'],kind='head' if mount=='head' else 'hand',on=True);actor.posture=posture
     actor.facing_x,actor.facing_y=0,1
     # Наличие крепления на поясе проверяется отдельными сценариями.
     assert mount_height(mount,posture)==height
@@ -330,7 +433,7 @@ def test_old_light_template_serializes_current_range_without_changing_storage(na
 
 
 def test_night_accuracy_glare_and_nvg_blindness(grenade_game):
-    actor=install(grenade_game['actor_location'],on=True);target=install(grenade_game['target_location'],on=True)
+    actor=install(grenade_game['actor_location'],on=True);target=install(grenade_game['target_location'],kind='head',on=True)
     actor.facing_x,actor.facing_y=1,0
     target.pos_x,target.pos_y=actor.pos_x+10,actor.pos_y;target.facing_x,target.facing_y=-1,0
     grenade_game['lobby'].game_time_minutes=0;db.session.commit()
@@ -338,10 +441,77 @@ def test_night_accuracy_glare_and_nvg_blindness(grenade_game):
     assert shooting(actor,target,'aimed')['accuracy']==-1
     data=deepcopy(actor.character.data);data['equipment']={'helmet':{'installedModules':[{'slotType':'nvg','active':True}]}}
     actor.character.data=data;flag_modified(actor.character,'data');db.session.commit()
+    state=LocationCombatState.query.filter_by(location_id=actor.location_id).one()
+    state.status='active';state.turn_order=[actor.id,target.id]
     assert shooting(actor,target,'aimed')['blinded']
     assert shooting(actor,target,'unaimed')['blinded']
+    actor.facing_x,actor.facing_y=2,1
+    assert shooting(actor,target,'unaimed')['blinded']
+    actor.facing_x,actor.facing_y=8,5
+    assert 0 < illumination(actor,nvg=True,combat_state=state)['nvg_glare']['coverage'] < .5
+    partial = shooting(actor,target,'unaimed')
+    assert not partial['blinded'] and partial['accuracy'] == 0
+    actor.facing_x,actor.facing_y=1,0
+    state.turn_order=[actor.id]
+    assert not shooting(actor,target,'unaimed')['blinded']
+    state.turn_order=[actor.id,target.id]
     target.facing_x=1
     assert not shooting(actor,target,'unaimed')['blinded']
+
+
+@pytest.mark.parametrize('distance', [.75, 2, 8, 16, 25, 26])
+def test_nvg_glare_uses_the_range_from_the_lens(grenade_game, distance):
+    source = install(grenade_game['actor_location'], kind='head', on=True)
+    observer = grenade_game['target_location']
+    source.facing_x, source.facing_y = 1, 0
+    observer.pos_x, observer.pos_y = source.pos_x + distance, source.pos_y
+    observer.facing_x, observer.facing_y = -1, 0
+    state = LocationCombatState.query.filter_by(location_id=source.location_id).one()
+    state.status, state.turn_order = 'active', [source.id, observer.id]
+    light = illumination(observer, nvg=True, combat_state=state)
+    if distance <= 25:
+        assert light['nvg_glare']['strength'] > .9
+        assert light['nvg_blindness'] == 100
+    else:
+        assert light['nvg_glare'] is None
+        assert light['nvg_blindness'] == 0
+
+
+def test_nvg_near_handheld_light_has_halo_below_view_without_blindness(grenade_game):
+    source = install(grenade_game['actor_location'], on=True)
+    observer = grenade_game['target_location']
+    bindings(source.character.data)[0]['mount'] = 'hand'
+    source.facing_x, source.facing_y = 1, 0
+    observer.pos_x, observer.pos_y = source.pos_x + 1, source.pos_y
+    observer.facing_x, observer.facing_y = -1, 0
+    state = LocationCombatState.query.filter_by(location_id=source.location_id).one()
+    state.status, state.turn_order = 'active', [source.id, observer.id]
+    light = illumination(observer, nvg=True, combat_state=state)
+    assert light['nvg_glare']['coverage'] == 0
+    assert light['nvg_glare']['strength'] > 0
+    assert light['nvg_blindness'] == 0
+    source.facing_x = -1
+    assert illumination(observer, nvg=True, combat_state=state)['nvg_glare'] is None
+
+
+@pytest.mark.parametrize('obstacle', ['wall', 'floor'])
+def test_nvg_glare_respects_real_geometry_between_lens_and_eye(grenade_game, obstacle):
+    source = install(grenade_game['actor_location'], kind='head', on=True)
+    observer = grenade_game['target_location']
+    source.facing_x, source.facing_y = 1, 0
+    observer.pos_x, observer.pos_y = source.pos_x + 6, source.pos_y
+    observer.facing_x, observer.facing_y = -1, 0
+    if obstacle == 'floor':
+        observer.floor_level = 1
+        properties = {'level': 1, 'dimensions': {'width': 4, 'depth': 4, 'height': .12}}
+    else:
+        properties = {'rotation': math.pi / 2, 'dimensions': {'width': 3, 'depth': .2, 'height': 3}}
+    assert illumination(observer, nvg=True)['nvg_glare']
+    blocker = LocationObject(location_id=source.location_id, type=obstacle,
+                             tile_x=source.pos_x + 3, tile_y=source.pos_y, properties=properties)
+    db.session.add(blocker)
+    db.session.flush()
+    assert illumination(observer, nvg=True)['nvg_glare'] is None
 
 
 def test_improved_light_removes_residual_penalty(grenade_game):
@@ -390,7 +560,7 @@ def test_hand_light_changes_ergonomics_and_occupies_hand(client,grenade_game,aut
     rifle={'id':'light-rifle','name':'Винтовка','category':'weapon','subcategory':'Штурмовая винтовка'}
     pistol={'name':'Пистолет','subcategory':'Пистолеты'}
     assert ergonomics(actor,rifle)==-25 and ergonomics(actor,pistol)==0
-    data=deepcopy(actor.character.data);data['weapons']=[rifle];data['health']['combatMeta']['weaponGripHands']=1
+    data=deepcopy(actor.character.data);data['weapons']=[rifle];data['health']['combatMeta'].update(weaponGripHands=1,weaponPrimaryHand='left')
     actor.character.data=data;actor.drawn_weapon_index=0;flag_modified(actor.character,'data');db.session.commit()
     assert not CombatService._has_usable_free_hand(actor)
     data['health']['combatMeta']['portableLights'][0].update(mount='taped',weapon_id='light-rifle')
@@ -432,6 +602,67 @@ def test_head_mount_and_removal_in_combat_are_paid(client,grenade_game,auth_head
     assert actor.action_points_current==before-3 and not bindings(actor.character.data)
 
 
+@pytest.mark.parametrize('helmet,allowed', [
+    (None, True), ('Берет', True), ('Шапка', True), ('Кепка', True), ('Панама', True), ('Ушанка', True),
+    ('Советский котелок 68Г', False), ('Шлем Витязь 4В76', False), ('Шлем Ударник', False),
+    ('Шлем Ударник-М', False), ('Шлем Первопроходец', False), ('Шлем Блокпост', False),
+    ('Шлем Воевода', False), ('Шлем Кузнец', False), ('Шлем КыСа-2', False), ('Шлем Гусар', False),
+    ('Шлем ШЗ-13м', False), ('Шлем Карбованец', False), ('Шлем Волк-А', False),
+])
+def test_strap_headlamp_is_compatible_with_soft_headwear_and_masks(client, grenade_game, auth_headers, helmet, allowed):
+    actor = install(grenade_game['actor_location'], kind='head')
+    data = deepcopy(actor.character.data)
+    data.setdefault('equipment', {}).update(gasMask={'name': 'Противогаз ГП-5', 'category': 'gas_mask'},
+                                            mask={'name': 'Балаклава', 'category': 'mask'})
+    if helmet:
+        data['equipment']['helmet'] = {'name': helmet, 'category': 'helmet'}
+    actor.character.data = data
+    db.session.commit()
+    assert operate(client, grenade_game, auth_headers, 'prepare', mount='head').status_code == (200 if allowed else 400)
+    if allowed:
+        assert equipped_device_visuals(actor.character.data, []) == {'headlamp': None}
+    else:
+        # Старый ременной фонарь поверх шлема можно снять, сам источник уже погашен.
+        legacy = deepcopy(data)
+        legacy['health'].setdefault('combatMeta', {})['portableLights'] = [
+            {'id': f'light-{actor.id}', 'mount': 'head', 'on': True},
+        ]
+        actor.character.data = legacy
+        db.session.commit()
+        assert ready_sources(actor) == []
+        assert equipped_device_visuals(legacy, []) == {}
+        assert operate(client, grenade_game, auth_headers, 'stow').status_code == 200
+
+
+@pytest.mark.parametrize('modification,model', [('armor-g25', 'headlamp_shroud'),('armor-g18', 'headlamp_visor')])
+def test_headlamp_on_helmet_requires_a_real_device_mount(client, grenade_game, auth_headers, modification, model):
+    from app.services.equipment_modifications import make_record
+    actor = install(grenade_game['actor_location'], kind='head')
+    data = deepcopy(actor.character.data)
+    lamp = data['inventory']['pockets'].pop()
+    lamp['slotType'] = 'light'
+    helmet = {'id':'helmet','name':'Шлем Гусар','category':'helmet','installedModules':[]}
+    data.setdefault('equipment', {})['helmet'] = helmet
+    mount = helmet if modification == 'armor-g25' else {'id':'visor','slotType':'visor','installedModules':[]}
+    if mount is not helmet:
+        helmet['installedModules'].append(mount)
+    path = ['equipment','helmet','installedModules']
+    if mount is not helmet:
+        path += [0,'installedModules']
+    path += [0]
+    mount['installedModules'] = [lamp]
+    actor.character.data = deepcopy(data)
+    db.session.commit()
+    assert operate(client, grenade_game, auth_headers, 'prepare', path=path, mount='head').status_code == 400
+    mount['modifications'] = [make_record(modification)]
+    actor.character.data = deepcopy(data)
+    db.session.commit()
+    assert equipped_device_visuals(actor.character.data, []) == {model: None}
+    assert operate(client, grenade_game, auth_headers, 'prepare', path=path, mount='head').status_code == 200
+    assert operate(client, grenade_game, auth_headers, 'toggle', path=path).status_code == 200
+    assert ready_sources(actor)[0]['visual_model'] == model
+
+
 def test_battery_underpayment_rolls_back_item_and_charge(client,grenade_game,auth_headers):
     actor=install(grenade_game['actor_location']);data=deepcopy(actor.character.data)
     data['inventory']['backpack']=[{'name':'Батарейка','quantity':1}]
@@ -470,7 +701,8 @@ def test_glow_stick_split_ignite_throw_and_expire(client,grenade_game,auth_heade
     assert actor.action_points_current==before-2
     assert ready_sources(actor)[0]['radial'] and ready_sources(actor)[0]['range']==5
     assert ready_sources(actor)[0]['color'] == '#f9666b'
-    assert not CombatService._has_usable_free_hand(actor)
+    assert actor.drawn_weapon_index is None
+    assert CombatService._has_usable_free_hand(actor)
     monkeypatch.setattr('app.services.brigadier_order.boost_roll',lambda data,rolls,**kwargs:([20],20,0))
     result=CombatService.perform_action(location.id,grenade_game['lobby'].gm_id,actor.id,
         'throw_item',item_path=['inventory','pockets',1],item_id=sticks[1]['id'],

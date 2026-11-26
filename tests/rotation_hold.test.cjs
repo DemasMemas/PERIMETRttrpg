@@ -10,9 +10,11 @@ async function harness(){
  const tick=t=>{time=t;const pending=[...frames.values()];frames.clear();pending.forEach(fn=>fn(t));};
  return {h,start,tick,deltas,frames,setContext:v=>context=v,setEnabled:v=>enabled=v};
 }
-test('Короткое нажатие не добавляет угол к исходному шагу 15 градусов',async()=>{
- const h=await harness();h.start();h.tick(16);h.tick(100);h.h.release('KeyE');h.tick(300);
- assert.deepEqual(h.deltas,[]);assert.equal(h.frames.size,0);
+test('Короткое нажатие делает один шаг 15 градусов при отпускании',async()=>{
+ const h=await harness();h.start();h.tick(16);h.tick(100);
+ assert.deepEqual(h.deltas,[]);
+ h.h.release('KeyE');h.tick(300);
+ assert.deepEqual(h.deltas,[15]);assert.equal(h.frames.size,0);
 });
 test('Удержание даёт дробные углы независимо от частоты кадров и останавливается без шага на отпускании',async()=>{
  const h=await harness();h.start();for(let t=10;t<=680;t+=10)h.tick(t);
@@ -86,4 +88,51 @@ test('Подлокация: отмена удержания удаляет previ
 test('Подлокация: смена сцены перед сохранением не записывает старую группу',async()=>{
  const h=await localPreviewHarness();h.c.previewLocationRotationHold(20);await h.c.editorHeldRotation.ready;
  h.c.currentLocationData={id:2};h.c.finishLocationRotationHold(true);await h.c.editorHotkeyRotationQueue;assert.equal(h.calls.length,0);
+});
+
+function localScaleHarness(){
+ const source=fs.readFileSync(path.join(__dirname,'../app/static/js/locationScene.js'),'utf8');
+ const first=source.indexOf('export async function scaleSelectedLocationAssets(');
+ const last=source.indexOf('export async function updateSelectedLocationAssetDetails(',first);
+ const dimensions={width:4,height:2.4,depth:.2},saved=[],previews=[],resizes=[],frames=new Map();
+ const c=vm.createContext({editorHeldScale:null,editorScaleSave:Promise.resolve(),editorPaste:false,editorMoveMode:false,
+  editorRotateMode:false,editorResizeMode:false,editorSelection:{id:1},editorSelections:[{id:1}],
+  document:{hidden:false,querySelector:()=>null},performance:{now:()=>0},identity:'one',
+  scene:{add:m=>previews.push(m),remove:m=>previews.splice(previews.indexOf(m),1)},
+  locationObjectMeshes:[],objectMeshes:[],getEditorSource:()=>({type:'wall'}),
+  getPrimaryLocationEditorAsset:()=>({kind:'structure',resizable:true,dimensions}),
+  createEditorGroupMovePreview:()=>({children:[{scale:{set:(...next)=>resizes.push(next)}}]}),
+  getLocationRotationContext:()=>c.identity,disposeLocationObject:()=>{},
+  requestAnimationFrame:callback=>{const id=frames.size+1;frames.set(id,callback);return id;},
+  cancelAnimationFrame:id=>frames.delete(id),
+  resizedUniformDimensions:(base,factor)=>Object.fromEntries(Object.entries(base).map(([key,value])=>[key,value*factor])),
+  validAssetDimensions:()=>true,updateSelectedLocationAssetGroup:async transform=>{
+   saved.push(transform({kind:'structure',resizable:true,dimensions}));return true;
+  },showNotification:message=>{throw Error(message);}});
+ vm.runInContext(source.slice(first,last).replaceAll('export ',''),c);
+ return {c,saved,previews,resizes,frames};
+}
+
+test('Подлокация: + меняет размер при удержании и сохраняет его одним действием после отпускания',async()=>{
+ const {c,saved,previews,resizes,frames}=localScaleHarness();
+ c.startLocationScaleHold('Equal',true);
+ await c.editorHeldScale.ready;
+ const [id,callback]=[...frames.entries()][0];
+ frames.delete(id);callback(670);
+ assert.equal(previews.length,1);assert.equal(saved.length,0);
+ assert.ok(resizes.at(-1)[0]>1.5);
+ c.finishLocationScaleHold(true);await c.editorScaleSave;
+ assert.equal(previews.length,0);assert.equal(frames.size,0);assert.equal(saved.length,1);
+ assert.ok(Math.abs(saved[0].dimensions.width-4*resizes.at(-1)[0])<1e-8);
+});
+
+test('Подлокация: короткий минус уменьшает размер один раз, отмена и смена выделения подавляют сохранение',async()=>{
+ const {c,saved,previews}=localScaleHarness();
+ c.startLocationScaleHold('Minus',false);c.finishLocationScaleHold(true);await c.editorScaleSave;
+ assert.equal(saved.length,1);assert.ok(Math.abs(saved[0].dimensions.width-4/1.1)<1e-8);
+ c.startLocationScaleHold('Minus',false);await c.editorHeldScale.ready;c.finishLocationScaleHold(false);
+ assert.equal(previews.length,0);assert.equal(saved.length,1);
+ c.startLocationScaleHold('Equal',true);await c.editorHeldScale.ready;
+ c.identity='another';c.finishLocationScaleHold(true);await c.editorScaleSave;
+ assert.equal(previews.length,0);assert.equal(saved.length,1);
 });

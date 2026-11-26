@@ -143,17 +143,57 @@ export function roofSolid(polygons, x,z,base, thickness=.13) {
     return positions;
 }
 
-export function roofSectionProperties(bodies, bounds, x,z,level, owner=0) {
-    const polygons=roofSurface(bodies,bounds);
+function lowerRoofFragment(polygons, x, z, fragment) {
+    if (!fragment) return polygons;
+    const {di,dj,dropPerMeter,hinge} = fragment;
+    return polygons.map(({points, ...polygon}) => ({...polygon, points:points.map(([px,y,pz]) =>
+        [px, y - Math.max(0, hinge - di*(px-x) - dj*(pz-z))*dropPerMeter, pz])}));
+}
+
+function roofPatchesAroundOpenings(bodies, bounds, openings) {
+    return roofSurface(bodies,bounds).flatMap(({points,plane,body}) => {
+        let parts = [points.map(([x,,z]) => [x,z])];
+        for (const opening of openings) {
+            if (opening.body === body) parts = parts.flatMap(part => subtract(part,opening.points));
+        }
+        return parts.map(poly => ({body,plane,points:poly.map(([x,z])=>[x,value(plane,x,z),z])}));
+    });
+}
+
+export function roofSectionProperties(bodies, bounds, x,z,level, owner=0, fragment=null, openings=[]) {
+    const polygons=lowerRoofFragment(roofPatchesAroundOpenings(bodies,bounds,openings),x,z,fragment);
     const heights=polygons.flatMap(p=>p.points.map(v=>v[1]));
     if(!heights.length)return null;
     const base=Math.min(...heights);
     const localBounds=bounds.map(p=>[p[0]-x,p[1]-z]);
     const dimensions={width:Math.max(...bounds.map(p=>p[0]))-Math.min(...bounds.map(p=>p[0])),
         depth:Math.max(...bounds.map(p=>p[1]))-Math.min(...bounds.map(p=>p[1])),height:Math.max(...heights)-base+.13};
-    return {roof_section:{version:1,bodies:JSON.parse(JSON.stringify(bodies)),bounds:localBounds,owner,origin:[x,z],level,base:base-level*2.4,nativeSize:{...dimensions}},
+    return {roof_section:{version:1,bodies:JSON.parse(JSON.stringify(bodies)),bounds:localBounds,owner,origin:[x,z],level,
+        base:base-level*2.4,nativeSize:{...dimensions},...(fragment ? {fragment} : {}),
+        ...(openings.length || fragment ? {footprint:polygons.map(p=>p.points.map(([px,,pz])=>[px-x,pz-z]))} : {}),
+        ...(openings.length ? {openings:openings.map(o=>({body:o.body,points:o.points.map(([px,pz])=>[px-x,pz-z])}))} : {})},
         roof_geometry:roofSolid(polygons,x,z,base),elevation:base-level*2.4,
         dimensions,passable:true};
+}
+
+export function roofSectionPanels(section, footprints) {
+    const [x, z] = section.origin;
+    const bounds = section.bounds.map(([px, pz]) => [x + px, z + pz]);
+    const openings = (section.openings || []).map(o=>({body:o.body,points:o.points.map(([px,pz])=>[px+x,pz+z])}));
+    const patches = roofPatchesAroundOpenings(section.bodies, bounds, openings);
+    if (!footprints) return lowerRoofFragment(patches, x, z, section.fragment);
+    const panels = patches.flatMap(({points, plane, body}) => {
+        const footprint = points.map(([px, , pz]) => [px, pz]);
+        return footprints.map(part => intersect(footprint, part.map(([px, pz])=>[x+px,z+pz])))
+            .filter(part=>part.length)
+            .map(part=>({plane, body, points:part.map(([px,pz])=>[px,value(plane,px,pz),pz])}));
+    });
+    return lowerRoofFragment(panels, x, z, section.fragment);
+}
+
+export function roofSectionWithBreach(section, footprints) {
+    const [x, z] = section.origin;
+    return roofSolid(roofSectionPanels(section, footprints), x, z, section.base + section.level * 2.4);
 }
 
 export function roofBodyDefaults(body,index=0) {
@@ -188,6 +228,16 @@ export function roofBodiesFromRects(rects, settings={}) {
 
 export function roofRect(x,z,width,depth) {return rectangle(x,z,x+width,z+depth);}
 
+export function isInteriorPartition(object) {
+    const p=object.properties;
+    return object.type==='wall' && !p?.exterior_wall && (p?.stairwell || p?.visual_asset==='inner_wall'
+        || p?.layout_generation || /перегородка/i.test(object.name || ''));
+}
+
+export function defaultRoofSurface(type) {
+    return type==='flat' ? 'megascans_concrete_floor' : 'megascans_corrugated_metal';
+}
+
 export function wallRoofProperties(object,bodies) {
     const original=object;
     object=roofWallBasisObject(object);
@@ -213,8 +263,45 @@ export function wallRoofProperties(object,bodies) {
     return {roof_wall:{version:1,bodies:JSON.parse(JSON.stringify(bodies)),frame},roof_wall_geometry:positions};
 }
 
-export function planEditableRoofs(objects,bodies,{condition='intact',seed='0',buildingId,group='roof',groundHeight=()=>0}={}) {
+function roofDamageRoll(seed) {
+    let hash=2166136261;
+    for (const ch of seed) hash=Math.imul(hash^ch.charCodeAt(0),16777619);
+    hash=Math.imul(hash^(hash>>>16),0x45d9f3b);
+    hash=Math.imul(hash^(hash>>>16),0x45d9f3b);
+    return ((hash^(hash>>>16))>>>0)/4294967296;
+}
+
+function generatedRoofOpenings(bodies, condition, seed) {
+    if (!['damaged','ruins'].includes(condition)) return [];
+    return bodies.flatMap((b,body) => {
+        const ruins = condition === 'ruins';
+        const roll = key => roofDamageRoll(`${seed}:breach:${body}:${key}`);
+        const cx = b.x + b.width * (.38 + .25 * roll('x'));
+        const cz = b.z + b.depth * (.36 + .28 * roll('z'));
+        const rx = b.width * (ruins ? .48 : .22) * (.9 + .23 * roll('w'));
+        const rz = b.depth * (ruins ? .49 : .23) * (.9 + .23 * roll('d'));
+        // Пересекающиеся изломы дают общий контур через несколько секций.
+        // Его положение не зависит от сетки размещения панелей.
+        const cuts = [[cx,cz,rx,rz], [cx+rx*.62,cz-rz*.27,rx*.54,rz*.54]];
+        if (b.width*b.depth>=80) {
+            const west = cx>b.x+b.width/2;
+            cuts.push([b.x+b.width*(west?.16:.83),b.z+b.depth*(.38+.34*roll('edge')),
+                b.width*(ruins?.27:.13),b.depth*(ruins?.32:.13)]);
+        }
+        return cuts.map(([x,z,width,depth],i) => ({
+            body,
+            points: Array.from({length:8},(_,j)=>{
+                const angle=(j+roll(`angle:${i}`))*Math.PI/4;
+                const radius=.92+roll(`corner:${i}:${j}`)*.12;
+                return [x+Math.cos(angle)*width*radius,z+Math.sin(angle)*depth*radius];
+            }),
+        }));
+    });
+}
+
+export function planEditableRoofs(objects,bodies,{condition='intact',seed='0',buildingId,group='roof',groundHeight=()=>0,material}={}) {
     const error=validateRoofBodies(bodies);if(error)return {error};
+    material ||= defaultRoofSurface(bodies[0].type);
     const floors=objects.filter(o=>o.type==='floor');
     const anchor=floors.reduce((best,o)=>groundHeight(o.tile_x,o.tile_y)>groundHeight(best.x,best.z)?{x:o.tile_x,z:o.tile_y}:best,
         {x:Math.floor(bodies[0].x),z:Math.floor(bodies[0].z)});
@@ -229,26 +316,66 @@ export function planEditableRoofs(objects,bodies,{condition='intact',seed='0',bu
     xs.add(Math.min(...xs)-margin);xs.add(Math.max(...xs)+margin);
     zs.add(Math.min(...zs)-margin);zs.add(Math.max(...zs)+margin);
     const x=[...xs].sort((a,b)=>a-b),z=[...zs].sort((a,b)=>a-b),roofs=[];
+    const fallen = [];
+    const cuts = generatedRoofOpenings(bodies,condition,seed);
+    const addPanel = (bounds,cx,cz,level,owner,surfaceState,fragment=null,openings=[]) => {
+        const properties = roofSectionProperties(bodies,bounds,cx,cz,level,owner,fragment,openings);
+        if (!properties) return false;
+        roofs.push({type:'roof',name:fragment ? 'Остаток кровли' : 'Кровля',tile_x:Math.floor(cx),tile_y:Math.floor(cz),properties:{
+            building_id:buildingId,level,offset_x:cx-Math.floor(cx)-.5,offset_z:cz-Math.floor(cz)-.5,
+            rotation:0,roof_group:group,roof_ground_anchor:anchor,color:'#575b52',...properties,
+            ...(surfaceState ? {surface_state:surfaceState} : {}), ...(material ? {surface_material:material} : {}) }});
+        return true;
+    };
     for(let j=0;j<z.length-1;j++)for(let i=0;i<x.length-1;i++) {
         const cx=(x[i]+x[i+1])/2,cz=(z[j]+z[j+1])/2,bounds=rectangle(x[i],z[j],x[i+1],z[j+1]);
         const surface=roofSurface(bodies,bounds);if(!surface.length)continue;
         const owner=surface.reduce((a,b)=>area(a.points.map(v=>[v[0],v[2]]))>=area(b.points.map(v=>[v[0],v[2]]))?a:b).body;
         const level=bodies[owner].level;
-        let hash=2166136261;for(const ch of `${seed}:${i}:${j}`){hash^=ch.charCodeAt(0);hash=Math.imul(hash,16777619);}
-        if((hash>>>0)/4294967296<(condition==='ruins'?.82:condition==='damaged'?.28:condition==='worn'?.03:0))continue;
-        const properties=roofSectionProperties(bodies,bounds,cx,cz,level,owner);
-        roofs.push({type:'roof',name:`Кровля · ${bodies[owner].id}`,tile_x:Math.floor(cx),tile_y:Math.floor(cz),properties:{
-            building_id:buildingId,level,offset_x:cx-Math.floor(cx)-.5,offset_z:cz-Math.floor(cz)-.5,
-            rotation:0,roof_group:group,roof_ground_anchor:anchor,color:condition==='worn'?'#68675a':'#575b52',...properties}});
+        const hash=Math.floor(roofDamageRoll(`${seed}:${i}:${j}`)*4294967296);
+        const openings = cuts.map(o=>({...o,points:intersect(o.points,bounds)})).filter(o=>o.points.length);
+        if (openings.length) {
+            const body=bodies[owner];
+            const removedCenter = openings.some(o=>o.body===owner && o.points.every(([px,pz],k)=>{
+                const [qx,qz]=o.points[(k+1)%o.points.length];
+                return (qx-px)*(cz-pz)-(qz-pz)*(cx-px)>=-EPS;
+            }));
+            if (removedCenter && cx>body.x && cx<body.x+body.width && cz>body.z && cz<body.z+body.depth) {
+                fallen.push({x:cx,z:cz,level});
+            }
+        }
+        const finish = condition==='worn' ? 'worn' : ['damaged','ruins'].includes(condition) && hash%3===0 ? 'chipped' : '';
+        if (!addPanel(bounds,cx,cz,level,owner,finish,null,openings) || hash%3!==0) continue;
+        const solid = roofPatchesAroundOpenings(bodies,bounds,openings);
+        const edges = openings.filter(o=>o.body===owner).flatMap(o=>o.points.map((a,k)=>[a,o.points[(k+1)%o.points.length]]));
+        for (const [[ax,az],[bx,bz]] of edges) {
+            const dx=bx-ax,dz=bz-az, span=Math.hypot(dx,dz), mx=(ax+bx)/2,mz=(az+bz)/2;
+            if (span < .45 || mx<=x[i]+.02 || mx>=x[i+1]-.02 || mz<=z[j]+.02 || mz>=z[j+1]-.02) continue;
+            const tx=dx/span,tz=dz/span,di=tz,dj=-tx;
+            const sx=mx+di*.035,sz=mz+dj*.035;
+            // С внешней стороны кромки должен оставаться целый участок своего ската.
+            if (!solid.some(p=>p.body===owner && p.points.every(([px,,pz],k)=>{
+                const [qx,,qz]=p.points[(k+1)%p.points.length];
+                return (qx-px)*(sz-pz)-(qz-pz)*(sx-px)>=-EPS;
+            }))) continue;
+            const tab=Math.min(.31,span*.34), length=.21+(hash%11)*.021;
+            const flap=[[-tab,0],[tab,0],[tab*.78,length*.58],[tab*.19,length],[-tab*.67,length*.79]]
+                .map(([u,v])=>[mx+tx*u-di*v,mz+tz*u-dj*v]);
+            const fx=mx-di*length/2,fz=mz-dj*length/2;
+            addPanel(flap,fx,fz,level,owner,'chipped',{di,dj,hinge:di*(mx-fx)+dj*(mz-fz),
+                dropPerMeter:material?.startsWith('megascans_concrete_') ? .22 : .68});
+            break;
+        }
     }
     const walls=objects.filter(o=>{
-        if(o.type!=='wall'||(o.properties?.dimensions?.height||0)<1.8)return false;
+        if(o.type!=='wall'||(o.properties?.dimensions?.height||0)<1.8||isInteriorPartition(o))return false;
         const p=o.properties,x=o.tile_x+.5+(p.offset_x||0),z=o.tile_y+.5+(p.offset_z||0);
+        if (p.exterior_wall && p.structural_damage?.version===1 && p.surface_state==='breached') return false;
         const peers=bodies.filter(b=>x>=b.x-EPS&&x<=b.x+b.width+EPS&&z>=b.z-EPS&&z<=b.z+b.depth+EPS);
         return peers.length&&Math.max(...peers.map(b=>b.level))===(p.level||0);
     });
     const joints=condition==='ruins'?[]:planRoofJoints(bodies,{buildingId,group,anchor,groundHeight});
-    return {objects:[...roofs,...joints],walls:walls.map(object=>{
+    return {objects:[...roofs,...joints],fallen,walls:walls.map(object=>{
         const delta=groundHeight(anchor.x,anchor.z)-groundHeight(object.tile_x,object.tile_y);
         return {object,properties:{roof_group:group,roof_ground_anchor:anchor,roof_ground_delta:delta,
             ...wallRoofProperties({...object,properties:{...object.properties,roof_ground_delta:delta}},bodies)}};
@@ -294,7 +421,8 @@ export function rebuildRoofSection(object,bodies) {
     const p=object.properties,s=p.roof_section;
     if(!s)return null;
     const [x,z]=s.origin;
-    const result=roofSectionProperties(bodies,s.bounds.map(v=>[v[0]+x,v[1]+z]),x,z,s.level??p.level??0,s.owner);
+    const openings = (s.openings || []).map(o=>({body:o.body,points:o.points.map(([px,pz])=>[px+x,pz+z])}));
+    const result=roofSectionProperties(bodies,s.bounds.map(v=>[v[0]+x,v[1]+z]),x,z,s.level??p.level??0,s.owner,s.fragment,openings);
     if(!result)return null;
     result.elevation+=(p.elevation||0)-s.base;
     result.dimensions.width=p.dimensions.width;result.dimensions.depth=p.dimensions.depth;
@@ -309,6 +437,116 @@ export function createSavedRoofGeometry(THREE,positions) {
     geometry.setAttribute('uv',new THREE.Float32BufferAttribute(uv,2));
     geometry.setAttribute('color',new THREE.Float32BufferAttribute(new Float32Array(positions.length).fill(1),3));
     geometry.computeVertexNormals();return geometry;
+}
+
+// Один повтор карты Megascans длиной 2 м содержит семь трапециевидных волн.
+const roofSheetTextureMeters = 2;
+const roofSheetPitch = roofSheetTextureMeters / 7;
+const roofSheetFolds = [.025, .442, .546, .921];
+
+export function createCorrugatedRoofGeometry(THREE, panels, {section, width, height, depth, profile, patternMeters}) {
+    const [originX, originZ] = section?.origin || [0, 0];
+    const native = section?.nativeSize;
+    const scaleX = native ? width / native.width : 1;
+    const scaleY = native ? height / native.height : 1;
+    const scaleZ = native ? depth / native.depth : 1;
+    const profileHeight = Math.min(profile?.height ?? .026, height * .65);
+    const thickness = Math.min(.004, height * .2);
+    const textureMeters = patternMeters || roofSheetTextureMeters;
+    const samples = profile?.samples;
+    const pitch = samples ? textureMeters : roofSheetPitch;
+    const steps = samples ? samples.map((_, index) => index / samples.length) : roofSheetFolds;
+    const base = section ? section.base + section.level * 2.4 : profileHeight + thickness - height;
+    const positions = [], uvs = [], colors = [];
+    const triangle = (a, b, c, shade) => {
+        for (const [x, y, z, u, v] of [a, b, c]) {
+            positions.push(x, y, z);
+            uvs.push(u, v);
+            colors.push(shade, shade, shade);
+        }
+    };
+
+    for (const {points, plane, body} of panels) {
+        const direction = section?.bodies[body]?.direction;
+        const alongX = direction === 'east' || direction === 'west';
+        const pitchScale = alongX ? scaleZ : scaleX;
+        const across = (x, z) => (alongX ? -z : x) * pitchScale;
+        const slopeScale = alongX ? Math.hypot(scaleX, plane[0] * scaleY) : Math.hypot(scaleZ, plane[1] * scaleY);
+        const along = (x, z) => (alongX ? x : z) * slopeScale;
+        const originU = across(originX, originZ);
+        const originV = along(originX, originZ);
+        const polygon = points.map(([x, , z]) => [x - originX, z - originZ]);
+        const uValues = polygon.map(([x, z]) => across(x, z) + originU);
+        const minU = Math.min(...uValues), maxU = Math.max(...uValues);
+        const folds = [minU];
+        for (let wave = Math.floor(minU / pitch); wave * pitch < maxU; wave++) {
+            for (const fold of steps) {
+                const u = (wave + fold) * pitch;
+                if (u > minU + EPS && u < maxU - EPS) folds.push(u);
+            }
+        }
+        folds.push(maxU);
+        const fragment = section?.fragment;
+        const [low, rise, crest, fall] = roofSheetFolds;
+        const vertex = ([x, z], underside = false) => {
+            const u = across(x, z) + originU;
+            const cycles = u / pitch;
+            let phase = cycles - Math.floor(cycles);
+            let waveHeight;
+            if (samples) {
+                const sample = phase * samples.length;
+                const index = Math.floor(sample);
+                const start = samples[index];
+                waveHeight = start + (samples[(index + 1) % samples.length] - start) * (sample - index);
+            } else {
+                if (phase < low) phase += 1;
+                waveHeight = Math.max(0, Math.min(1, (phase - rise) / (crest - rise),
+                    (1 + low - phase) / (1 + low - fall)));
+            }
+            const drop = fragment ? Math.max(0, fragment.hinge - fragment.di * x - fragment.dj * z) * fragment.dropPerMeter : 0;
+            const y = (value(plane, x + originX, z + originZ) - base - drop) * scaleY
+                + profileHeight * waveHeight + (underside ? 0 : thickness);
+            return [x * scaleX, y, z * scaleZ, u / textureMeters, (along(x, z) + originV) / textureMeters];
+        };
+        const duX = across(1, 0), duZ = across(0, 1);
+        // Полосы сходятся по общей фазе. Торцы добавляются только по контуру листа.
+        for (let i = 1; i < folds.length; i++) {
+            const strip = clip(clip(polygon, duX, duZ, originU - folds[i - 1]), -duX, -duZ, folds[i] - originU);
+            if (!strip.length) continue;
+            const top = strip.map(point => vertex(point));
+            const bottom = strip.map(point => vertex(point, true));
+            for (let j = 1; j < strip.length - 1; j++) {
+                triangle(top[0], top[j + 1], top[j], 1);
+                triangle(bottom[0], bottom[j], bottom[j + 1], .84);
+            }
+        }
+        for (let i = 0; i < polygon.length; i++) {
+            const a = polygon[i], b = polygon[(i + 1) % polygon.length];
+            const distance = Math.hypot((b[0] - a[0]) * scaleX, (b[1] - a[1]) * scaleZ);
+            const spanU = uValues[(i + 1) % polygon.length] - uValues[i];
+            const cuts = Math.abs(spanU) < EPS ? [0, 1] :
+                [0, ...folds.map(u => (u - uValues[i]) / spanU).filter(t => t > EPS && t < 1 - EPS), 1].sort((a, b) => a - b);
+            const rim = (t, underside) => {
+                const [x, y, z] = vertex([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t], underside);
+                // Для среза берём узкую полосу текстуры с плоской стороны ребра.
+                return [x, y, z, .12 + (underside ? 0 : thickness / textureMeters), distance * t / textureMeters];
+            };
+            for (let j = 1; j < cuts.length; j++) {
+                const a0 = rim(cuts[j - 1], false), a1 = rim(cuts[j], false);
+                const b0 = rim(cuts[j - 1], true), b1 = rim(cuts[j], true);
+                triangle(a0, a1, b1, .74);
+                triangle(a0, b1, b0, .74);
+            }
+        }
+    }
+    const geometry = new THREE.BufferGeometry();
+    const uv = new THREE.Float32BufferAttribute(uvs, 2);
+    geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+    geometry.setAttribute('uv', uv);
+    geometry.setAttribute('uv2', uv.clone());
+    geometry.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+    geometry.computeVertexNormals();
+    return geometry;
 }
 
 export function wallRoofMeshGeometry(object,spans,ceilingHeight=Infinity) {

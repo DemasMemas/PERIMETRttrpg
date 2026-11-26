@@ -9,9 +9,14 @@ const FLIGHT_ASSET = {
 };
 
 export function createCrowFlight(THREE, scene, { scale, speed, altitude, spacing, camera }) {
+    function updateVisibleWorld(force) {
+        if (this.visible) THREE.Group.prototype.updateMatrixWorld.call(this, force);
+    }
     const flock = new THREE.Group();
     flock.name = 'Летящие вороны';
     flock.visible = false;
+    flock.userData.skipSunShadowScan = true;
+    flock.updateMatrixWorld = updateVisibleWorld;
     scene.add(flock);
     const frustum = new THREE.Frustum();
     const viewProjection = new THREE.Matrix4();
@@ -20,6 +25,7 @@ export function createCrowFlight(THREE, scene, { scale, speed, altitude, spacing
         const root = new THREE.Group();
         root.name = 'Ворона в полёте '+(index+1);
         root.raycast = () => {};
+        root.updateMatrixWorld = updateVisibleWorld;
         flock.add(root);
         const bird = { root, model: null, mixer: null, lastAnimationAt: 0 };
         mountLocationModel(root, FLIGHT_ASSET, {height: scale}, model => {

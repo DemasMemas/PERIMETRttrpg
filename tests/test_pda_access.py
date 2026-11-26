@@ -315,3 +315,31 @@ def test_remote_reading_is_cancelled_on_connection_file_or_source_loss(access_ga
     assert 'current' not in actor.data['crafting'] and actor.data['crafting']['history'][-1]['cancelled']
     pair['lobby'].game_time_minutes+=240;db.session.commit()
     assert not complete_ready_book(actor) and not actor.data['crafting'].get('library')
+
+
+def test_hacked_files_include_account_notes_only_during_authorized_access(access_game):
+    from uuid import uuid4
+    from app.services.pda_access import target_action, target_snapshot
+    from app.services.pda_accounts import account_action
+
+    pair = access_game
+    target = pair['target_character']
+    target_user = pair['target_user']['id']
+    choose = selection(pair,'target')
+    account_action(target.id,target_user,'register',{**choose,'login':'target-notes','password':'test-password'})
+    account_action(target.id,target_user,'save_notes',{**choose,'notes':'Старая запись'})
+    note_id = str(uuid4())
+    account_action(target.id,target_user,'note_save',{**choose,'note_id':note_id,'title':'Файл','body':'Новый текст'})
+    source, user_id = pair['actor_character'].id, pair['actor_user']['id']
+    fields = selection(pair, session_id='access-one', note_files=True)
+    with pytest.raises(NotFoundError):
+        target_snapshot(source,user_id,fields)
+    connected(pair)
+    assert [file['body'] for file in target_snapshot(source,user_id,fields)['note_files']] == ['Старая запись','Новый текст']
+    target_action(source,user_id,{**fields,'operation':'note_save','operation_id':'remote-note-edit',
+        'note_id':note_id,'title':'Файл','body':'Изменённый текст','version':1})
+    assert target_snapshot(source,user_id,fields)['note_files'][1]['body'] == 'Изменённый текст'
+    pair['target_location'].pos_x = 500
+    db.session.commit()
+    with pytest.raises(ConflictError):
+        target_snapshot(source,user_id,fields)

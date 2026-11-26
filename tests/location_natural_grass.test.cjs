@@ -10,6 +10,26 @@ const detailUrl = `data:text/javascript;base64,${Buffer.from(detailSource).toStr
 const moduleUrl = `data:text/javascript;base64,${Buffer.from(source.replace(
     "'./locationGrassDetail.js'", `'${detailUrl}'`)).toString('base64')}`;
 const modelsUrl = `data:text/javascript;base64,${fs.readFileSync(path.join(root, 'locationGrassModels.js')).toString('base64')}`;
+
+test('дальность 3D-травы переключает только дальние участки с запасом от дрожания', async () => {
+    const { updateNaturalGrassDistance } = await import(moduleUrl);
+    const mesh = { userData: { naturalGrassKind: 'grass' }, visible: true, position: { x: 35, z: 0 },
+        boundingSphere: { center: { x: 0, z: 0 }, radius: 3 } };
+    const decoration = { userData: {}, visible: true };
+    const group = { children: [mesh, decoration], position: { x: 0, z: 0 } };
+    updateNaturalGrassDistance(group, { x: 0, z: 0 }, 25);
+    assert.equal(mesh.visible, false);
+    assert.equal(decoration.visible, true);
+    updateNaturalGrassDistance(group, { x: 8, z: 0 }, 25);
+    assert.equal(mesh.visible, true);
+    updateNaturalGrassDistance(group, { x: 5, z: 0 }, 25);
+    assert.equal(mesh.visible, true);
+    updateNaturalGrassDistance(group, { x: 0, z: 0 }, 25);
+    assert.equal(mesh.visible, false);
+    updateNaturalGrassDistance(group, { x: 0, z: 0 }, 0);
+    assert.equal(mesh.visible, true);
+});
+
 test('whole natural grass clumps clear hard paving, not only their centre roots',async()=>{
     const {naturalGrassPlacements}=await import(moduleUrl);
     for(const terrain of ['concrete','granite_tiles','metal','wood_floor']){

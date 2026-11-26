@@ -65,3 +65,25 @@ def test_dosimeter_migration_is_repeatable_and_preserves_id(dosimeter_game,monke
     row=ItemTemplate.query.filter_by(name='Дозиметр').one();identity=row.id
     monkeypatch.setattr(migration.op,'get_bind',lambda:db.session.connection());migration.upgrade();migration.upgrade()
     assert ItemTemplate.query.filter_by(name='Дозиметр').one().id==identity
+
+def test_custom_dosimeter_uses_authored_charge_duration_and_battery_swap(client,dosimeter_game,auth_headers):
+    from app.services.electronics import state
+    pair=dosimeter_game;actor=pair['actor_location'];data=deepcopy(actor.character.data)
+    dose=data['inventory']['pockets'][0];dose['attributes'].update(power=80,battery_duration_seconds=3600)
+    dose.pop('deviceState',None);actor.character.data=data;db.session.commit()
+    assert state(dose)['remaining_seconds']==2880
+    result=operate(client,pair,auth_headers,'dosimeter_toggle');assert result.status_code==200
+    data=deepcopy(actor.character.data);assert advance(data,360)
+    assert data['inventory']['pockets'][0]['deviceState']['remaining_seconds']==2520
+    actor.character.data=data;db.session.commit()
+    result=operate(client,pair,auth_headers,'dosimeter_battery',battery_path=['inventory','pockets',1])
+    assert result.status_code==200
+    assert state(actor.character.data['inventory']['pockets'][0])['remaining_seconds']==3600
+
+
+def test_custom_dosimeter_initial_state_is_preserved_without_reset_to_week():
+    from app.services.electronics import state
+    dose={'id':'custom','category':'device','attributes':{'device_kind':'dosimeter','power':80,'battery_duration_seconds':3600}}
+    incoming={'inventory':{'pockets':[deepcopy(dose)]}}
+    preserve({},incoming)
+    assert state(incoming['inventory']['pockets'][0])['remaining_seconds']==2880

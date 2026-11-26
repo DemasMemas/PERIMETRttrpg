@@ -14,7 +14,9 @@ test('new building composes existing shell, rooms and furniture for complex shap
         const options={minX:2,minZ:2,width:12,depth:12,storeys:2,basements:1,buildingId:'b',seed:'combined',shape,wealth:'rich',condition:'intact',groundHeight:()=>1};
         const shell=H.planBuildingShell(options),plan=await c.planNewBuilding({...options,contents:'furnished'});
         assert.equal(plan.error,undefined,shape);
-        assert.equal(JSON.stringify(plan.objects.slice(0,shell.objects.length)),JSON.stringify(shell.objects));
+        const survivingShell=plan.objects.filter(o=>o.properties.building_generation&&!o.properties.layout_generation);
+        const survivors=new Set(survivingShell.map(o=>JSON.stringify(o)));
+        assert.deepEqual(survivingShell, shell.objects.filter(o=>o.type!=='window'||survivors.has(JSON.stringify(o))));
         const furniture=plan.objects.filter(o=>o.properties.furniture_generation);
         assert.ok(furniture.length>0&&furniture.length<=256,shape);
         assert.deepEqual([...new Set(furniture.map(A.structureLevel))].sort((a,b)=>a-b),[-1,0,1]);

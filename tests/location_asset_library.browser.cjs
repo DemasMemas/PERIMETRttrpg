@@ -12,13 +12,14 @@ module.exports = async ({page, request, token, lobby}) => {
     await page.until("window.selectLocationEditorTool&&document.getElementById('scene-loading-screen').classList.contains('is-hidden')",'location ready');
     await page.evaluate("L.setLocationEditMode(true);selectLocationEditorTool('assets');UI.expandMapToolsPanel()");
     const search = async value => page.evaluate(`(()=>{const e=document.querySelector('.location-asset-search');e.value=${JSON.stringify(value)};e.dispatchEvent(new Event('input',{bubbles:true}));})()`);
-    const tab = async name => page.evaluate(`[...document.querySelectorAll('.location-asset-tabs button')].find(e=>e.textContent===${JSON.stringify(name)}).click()`);
+    const tab = async name => page.evaluate(`[...document.querySelectorAll('.location-asset-tabs [data-asset-group]')].find(e=>e.textContent===${JSON.stringify(name)}).click()`);
+    const toggle = async group => page.evaluate(`(()=>{const button=document.querySelector('[aria-label="Подкатегории «${group}»"]');button.click();return document.getElementById(button.getAttribute('aria-controls')).hidden})()`);
     const reports=[];
     for(const [width,height] of [[1366,768],[640,720]]) {
         await page.call('Emulation.setDeviceMetricsOverride',{width,height,deviceScaleFactor:1,mobile:false});
         await page.evaluate('cancelLocationAssetPlacement()');
         await search('');
-        const groups=await page.evaluate("[...document.querySelectorAll('.location-asset-tabs button')].map(e=>e.textContent)");
+        const groups=await page.evaluate("[...document.querySelectorAll('.location-asset-tabs [data-asset-group]')].map(e=>e.textContent)");
         const counts=[];
         for(const group of groups){await tab(group);counts.push([group,await page.evaluate("document.querySelectorAll('.location-asset-card').length")]);}
         const largest=counts.toSorted((a,b)=>b[1]-a[1])[0];await tab(largest[0]);
@@ -34,6 +35,13 @@ module.exports = async ({page, request, token, lobby}) => {
         assert.equal(await page.evaluate("document.querySelectorAll('.location-asset-card').length"),0);
         if(!audit)assert.equal(await page.evaluate("document.querySelector('.location-asset-empty').hidden"),false);
         await search('');
+        await tab('Постройки');
+        await tab('Разрушения');
+        const ruins=await page.evaluate("[...document.querySelectorAll('.location-asset-card')].map(e=>e.dataset.assetId)");
+        assert.ok(ruins.includes('ruin_wall_low') && !ruins.includes('wall'));
+        assert.equal(await toggle('Постройки'),true);
+        assert.equal(await page.evaluate("document.querySelector('.location-asset-card').dataset.assetId"),ruins[0]);
+        assert.equal(await toggle('Постройки'),false);
     }
     console.log('LIBRARY AUDIT',JSON.stringify(reports));
     if(audit)return;
@@ -45,12 +53,17 @@ module.exports = async ({page, request, token, lobby}) => {
     await page.until('!!window.libraryScene','real placement preview');
     const preview=()=>page.evaluate(`(()=>{const m=libraryScene.children.find(r=>r.userData.locationObject&&!r.userData.locationObjectId);return m?{rotation:m.rotation.y,dimensions:m.userData.locationObject?.properties?.dimensions}:null})()`);
     assert.ok(await preview(),'placement has a real mesh');
+    await page.evaluate(`UI.expandMapToolsPanel();const e=document.querySelector('[data-placement-rotation]');e.focus();e.value='37.5';e.dispatchEvent(new Event('input',{bubbles:true}));e.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));UI.collapseMapToolsPanel()`);
+    await mouse('mouseMoved');
+    assert.ok(Math.abs((await preview()).rotation - (360 - 37.5) * Math.PI / 180) < 1e-6);
     await page.evaluate(`UI.expandMapToolsPanel();const e=document.querySelector('[data-placement-dimension="width"]');e.focus();e.value='1.7';e.dispatchEvent(new Event('input',{bubbles:true}));e.dispatchEvent(new Event('change',{bubbles:true}));e.blur();UI.collapseMapToolsPanel()`);
     await mouse('mouseMoved');
     assert.equal((await preview()).dimensions.width,1.7);
     const before=(await preview()).rotation;
     for(const type of ['keyDown','keyUp'])await page.call('Input.dispatchKeyEvent',{type,code:'KeyQ',key:'q'});
     assert.notEqual((await preview()).rotation,before,'Q rotates placement preview');
+    const previewDegrees = (360 - Number(((await preview()).rotation * 180 / Math.PI).toFixed(3))) % 360;
+    assert.equal(await page.evaluate("Number(document.querySelector('[data-placement-rotation]').value)"),previewDegrees);
     await mouse('mousePressed','right');await mouse('mouseReleased','right');
     await page.until("document.querySelector('.location-asset-placement').hidden",'right click cancels placement');
     await page.evaluate("UI.expandMapToolsPanel();document.querySelector('.location-asset-card').click();document.activeElement.blur();UI.collapseMapToolsPanel()");

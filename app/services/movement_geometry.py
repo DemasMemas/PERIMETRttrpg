@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 
-from app.services.location_navigation import level_of, number, value
+from app.services.location_navigation import level_of, number, opening_has_infill, surface_has_breach, value, wall_breach_profile
 
 CHARACTER_RADIUS = .25  # Согласованный пробный диаметр 0,5 м.
 WALL_CLEARANCE = .01
@@ -30,6 +30,7 @@ class WallBox:
     bottom: float = -math.inf
     top: float = math.inf
     object_id: int | None = None
+    breach_edge: tuple[float, float, float] | None = None
 
     def local(self, point):
         dx, dy = point[0] - self.x, point[1] - self.y
@@ -94,6 +95,30 @@ def tree_trunk_box(obj, size):
                    (hi[0]-lo[0])*width,(hi[2]-lo[2])*depth,angle,level_of(obj))
 
 
+def open_door_leaf_box(door, size, height, bottom, host=None):
+    """Положение полотна совпадает с doorTrimLayout и поворотом петли на −90°."""
+    props = value(door, 'properties', {}) or {}
+    if value(door, 'type') != 'door' or not props.get('is_open') or not opening_has_infill(door):
+        return None
+    width, depth = size
+    angle = number(props.get('rotation'), 0)
+    x = value(door, 'tile_x') + .5 + number(props.get('offset_x'), 0)
+    z = value(door, 'tile_y') + .5 + number(props.get('offset_z'), 0)
+    hinge = -width / 2
+    if host is not None:
+        host_props = value(host, 'properties', {}) or {}
+        offset = number(host_props.get('elevation'), 0) - number(props.get('elevation'), 0)
+        base = max(0, offset)
+        height = max(.05, min(height, offset + number((host_props.get('dimensions') or {}).get('height'), 2.4)) - base - .13)
+        bottom += base
+        hinge += .10
+        width = max(.05, width - .20)
+    reach = width / 2
+    return WallBox(x + hinge * math.cos(angle) + reach * math.sin(angle),
+                   z - hinge * math.sin(angle) + reach * math.cos(angle), width, depth,
+                   angle - math.pi / 2, level_of(door), bottom, bottom + height, value(door, 'id'))
+
+
 def wall_boxes(wall, doors, size=None):
     """doors уже отобраны существующим контрактом принадлежности проёма стене."""
     p = value(wall, 'properties', {}) or {}
@@ -107,6 +132,9 @@ def wall_boxes(wall, doors, size=None):
     y = number(value(wall, 'tile_y'), 0) + .5 + number(p.get('offset_z'), 0)
     whole = WallBox(x, y, width, depth, angle, level_of(wall))
     openings = []
+    if value(wall, 'type') == 'wall' and surface_has_breach(wall):
+        profile = wall_breach_profile(wall)
+        openings.append((max(row[1] for row in profile) * width, min(row[2] for row in profile) * width))
     for door in doors:
         props = value(door, 'properties', {}) or {}
         center = (number(value(door, 'tile_x'), 0) + .5 + number(props.get('offset_x'), 0),

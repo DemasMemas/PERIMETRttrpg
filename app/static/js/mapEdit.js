@@ -365,12 +365,9 @@ export function getWorldObjectRotationContext() {
 window.getWorldObjectRotationContext = getWorldObjectRotationContext;
 
 export function rotateWorldObjectPlacement(direction, fraction = 1) {
-    if(window.isWorldRoadRouteTool?.())return false;
-    if(window.isWorldFenceLineTool?.())return false;
-    if (window.isLocationActive || !AppState.isGM || !AppState.editMode || window.worldEditorTool !== 'objects'
-        || !selectedWorldObject || roadLinkActive || choosingExistingObjectTarget
-        || document.getElementById('tile-edit-modal')?.style.display === 'flex') return false;
-    if (![-1, 1].includes(direction) || !Number.isFinite(fraction) || fraction <= 0) return false;
+    if (!getWorldObjectRotationContext() || ![-1, 1].includes(direction)
+        || !Number.isFinite(fraction) || fraction < 0) return false;
+    if (fraction === 0) return true;
     const rotation = ((Number(worldObjectSettings().rotation || 0) - direction * fraction * 15) % 360 + 360) % 360;
     syncWorldNumber('world-object-rotation', rotation);
     updateWorldObjectPreview(getHoveredTile());

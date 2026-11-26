@@ -49,7 +49,7 @@ test('двойной клик по точке не отправляет втор
     const context=vm.createContext({pendingCombatAction:{actorCharacterId:7,actorLocationCharacterId:8,actionKey:'jump',targetType:'point'},
         findCombatCharacterByCharacterId:()=>actor,characterModels:new Map([[7,{model:{position:{y:1}}}]]),
         getPointerWorldPoint:()=>({x:3.8,z:2.5}),currentLocationData:{grid_width:20,grid_height:20},
-        Server:{performLocationCombatAction:async()=>{calls++;await gate;return{state:{},jump:{outcome:'midpoint',check:{total:1,difficulty:10}}};}},
+        sendTargetedCombatAction:async()=>{calls++;await gate;return{state:{},jump:{outcome:'midpoint',check:{total:1,difficulty:10}}};},
         window:{currentLobbyId:1},getCurrentLocationId:()=>3,setCombatState(){},showNotification(){},
         notifyWillFailure:()=>false,
         clearPendingCombatAction(){cleared++;context.pendingCombatAction=null;}});

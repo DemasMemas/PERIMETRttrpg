@@ -19,6 +19,36 @@ test('world lighting follows time while manual lighting ignores it', async () =>
     assert.deepEqual(resolveLocationLighting(manual, 60), resolveLocationLighting(manual, 840));
 });
 
+test('Облачность обновляет яркость и только затронутые зоны затемнения', async () => {
+    const {resolveLocationLighting} = await import(moduleUrl);
+    const source = fs.readFileSync(path.join(__dirname, '../app/static/js/locationScene.js'), 'utf8');
+    const start = source.indexOf('export function applyLocationWeatherLighting(');
+    const end = source.indexOf('export function setLocationLightingPreset(', start);
+    const localLights = [{x: 4, z: 5}], darkTiles = [{x: 3, z: 3}];
+    const settings = {mode: 'world', local_lights: localLights, dark_tiles: darkTiles};
+    const daylight = resolveLocationLighting(settings, 720, 1);
+    let visual = 0, dark = 0;
+    const context = createSceneContext({
+        window: {lobbyGameTimeMinutes: 720, weatherSettings: {sun: {enabled: true, intensity: .2}}},
+        objectEdit: null, currentLocationData: {}, resolvedLightingProfile: daylight,
+        activeLightingProfile: daylight, resolveLocationLighting, isWorldDarkTime: () => false,
+        applyLocationLighting() { throw Error('Облачность не должна вызывать полную пересборку'); },
+        applyVisualLocationLights() { visual++; },
+        refreshLocationDarkness(profile, partial) { dark++; assert.equal(partial, true); },
+    });
+    vm.runInContext(source.slice(start, end).replace('export ', ''), context);
+    context.applyLocationWeatherLighting();
+    assert.equal(visual, 1);
+    assert.equal(dark, 0);
+    assert.equal(context.activeLightingProfile.local_lights, localLights);
+    assert.ok(context.resolvedLightingProfile.directional_intensity < daylight.directional_intensity);
+    context.window.lobbyGameTimeMinutes = 390;
+    context.resolvedLightingProfile = resolveLocationLighting(settings, 390, 1);
+    context.applyLocationWeatherLighting();
+    assert.equal(dark, 1);
+    assert.equal(visual, 2);
+});
+
 test('lamp REST and socket echoes apply once up to twenty lights in either order', async () => {
     const { createLocationLightingEchoTracker, sameLocationLightingSettings } = await import(moduleUrl);
     const lights = Array.from({ length: 20 }, (_, index) => ({
@@ -254,7 +284,7 @@ test('side inspector saves live lighting while location edits avoid resending un
     assert.match(source, /const settings = getEnvironmentDraft\(true\)/);
     assert.match(source, /saveLocationEnvironment\(settings, environmentBase\)/);
     assert.match(source, /applyLocationLighting\(settings, false\)/);
-    assert.match(source, /if \(tempTiles \|\| newWidth !== locationData\.grid_width \|\| newHeight !== locationData\.grid_height\) \{\s*updates\.tiles_data = finalTiles;/);
+    assert.match(source, /if \(updates\.grid_width !== locationData\.grid_width \|\| updates\.grid_height !== locationData\.grid_height\) \{\s*updates\.tiles_data = resizeTilesData\(tiles, updates\.grid_width, updates\.grid_height\);/);
 });
 
 test('location tools keep light, asset library and selection inspector in separate views', () => {
@@ -417,7 +447,7 @@ test('structure rotation and elevation save in Three.js coordinates', async () =
     const scene = fs.readFileSync(path.join(__dirname, '../app/static/js/locationScene.js'), 'utf8');
     const start = scene.indexOf('export async function updateSelectedLocationAssetDetails(');
     const end = scene.indexOf('export function previewSelectedLocationLamp(', start);
-    const source = { id: 7, properties: { rotation: 0, elevation: 0 } };
+    const source = { id: 7, type: 'wall', properties: { rotation: 0, elevation: 0 } };
     let saved;
     const context = createSceneContext({
         editorSelection: { kind: 'structure', id: 7 },

@@ -4,7 +4,8 @@ from copy import deepcopy
 from app.services.exceptions import ConflictError
 
 _MISSING = object()
-TRANSPORT_FIELDS = {'_revision', '_character_id', '_artifact_profile', '_artifact_specials'}
+TRANSPORT_FIELDS = {'_revision', '_character_id', '_artifact_profile', '_artifact_specials',
+                    '_radiation_sickness', '_radiation_protection', '_time_active', '_hand_layout', '_body_transport'}
 
 
 def clean_snapshot(data):

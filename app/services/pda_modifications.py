@@ -14,6 +14,32 @@ GROUPS = {
     'Очень высокая': (90, 4500, [('Плата', 2), ('Электронные материалы', 4)]),
 }
 
+HEARTBEAT = 'pda-heartbeat'
+GOVERNMENT_RULES = ('pda-b12', 'pda-b13', 'pda-b4', 'pda-b5', 'pda-b6', 'pda-b7')
+
+
+def initialize(item, template, choices, *, owner_id=None):
+    from app.models.templates import ItemTemplate
+    from app.services.equipment_modifications import installed
+
+    if definition(item) != 'pda':
+        return
+    variant = (template.attributes or {}).get('pda_variant') if isinstance(template, ItemTemplate) else None
+    rules = {entry['id']: entry for entry in catalog()['modifications'] if entry['kind'] == 'pda'}
+    allowed = GOVERNMENT_RULES if variant == 'government' else ()
+    if choices is not None:
+        if (variant != 'custom' or not isinstance(choices, list)
+                or any(not isinstance(value, str) or value not in rules for value in choices)):
+            raise ValidationError('Выберите модификации заказного КПК из каталога')
+        allowed = choices
+    if item.get('quantity', 1) != 1 and (variant or choices):
+        raise ValidationError('Добавляйте по одному физическому КПК')
+    existing = {entry['ruleId'] for entry in installed(item)}
+    additions = [record(rules[rule], None, owner_id=owner_id)
+                 for rule in dict.fromkeys([HEARTBEAT, *allowed]) if rule not in existing]
+    if additions:
+        item['modifications'] = [*(item.get('modifications') or []), *additions]
+
 
 def rule_by_id(rule_id):
     rule = next((entry for entry in catalog()['modifications']
@@ -50,7 +76,7 @@ def plan(character, data, payload):
         raise ValidationError('Для самостоятельной установки нужна черта «Программист»')
     rule = rule_by_id(payload.get('rule_id'))
     device = target(data, payload)
-    if any(entry.get('ruleId') == rule['id'] for entry in device.get('modifications') or []
+    if rule['id'] == HEARTBEAT or any(entry.get('ruleId') == rule['id'] for entry in device.get('modifications') or []
            if isinstance(entry, dict)):
         raise ValidationError('Модификация уже установлена на этот КПК')
     difficulty, equivalent, materials = GROUPS[rule['difficulty_group']]
@@ -72,7 +98,7 @@ def plan(character, data, payload):
     missing.extend(absent)
     level = CombatService._skill_value(data, 'skills.other.engineering')
     power_bonus = difficulty_bonus(station)
-    quote = creation_quote(level, difficulty, difficulty_modifier=craft_difficulty_modifier(data) - power_bonus)
+    quote = creation_quote(level, difficulty, difficulty_modifier=craft_difficulty_modifier(data, character.lobby_id) - power_bonus)
     return {**quote, 'rule': rule, 'target_id': device['id'], 'target_path': payload['target_path'],
             'tool_path': tool_path if solder else None, 'has_station': has_station,
             'station_id': station.id if station_key else None,

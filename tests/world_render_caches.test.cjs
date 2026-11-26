@@ -1,0 +1,116 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+
+test('мировые пакеты сохраняют буферы в покое и замечают замену атрибутов с той же версией', async () => {
+    const T = await import('../app/static/js/threeRuntime.js');
+    const {createWorldInstanceBatches} = await import('../app/static/js/worldInstanceBatches.js');
+    const scene = new T.Scene(), geometry = new T.BoxGeometry(), material = new T.MeshStandardMaterial();
+    const make = x => {
+        const mesh = new T.InstancedMesh(geometry, material, 2);
+        mesh.count = 1;
+        mesh.castShadow = true;
+        mesh.setMatrixAt(0, new T.Matrix4().makeTranslation(x,0,0));
+        mesh.setColorAt(0,new T.Color('#446633'));
+        scene.add(mesh);
+        return mesh;
+    };
+    const a = make(1), b = make(4);
+    const chunks = new Map([['a',{terrainVisible:true,houses:a}],['b',{terrainVisible:true,houses:b}]]);
+    const cache = createWorldInstanceBatches(T,scene,chunks);
+    const merged = () => scene.children.find(mesh=>mesh.userData.worldInstanceBatch);
+    scene.updateMatrixWorld(true);
+    cache.prepare();
+    const initial = merged(), initialVersion = initial.instanceMatrix.version;
+    cache.restore();
+    for(let i=0;i<50;i++) {
+        cache.prepare();
+        assert.equal(merged(),initial);
+        assert.equal(initial.instanceMatrix.version,initialVersion);
+        cache.restore();
+    }
+    const replacement = new T.InstancedBufferAttribute(b.instanceMatrix.array.slice(),16);
+    assert.equal(replacement.version,b.instanceMatrix.version);
+    replacement.array[12] = 8;
+    b.instanceMatrix = replacement;
+    const colors = new T.InstancedBufferAttribute(b.instanceColor.array.slice(),3);
+    assert.equal(colors.version,b.instanceColor.version);
+    new T.Color('#aa8844').toArray(colors.array,0);
+    b.instanceColor = colors;
+    cache.prepare();
+    const matrix = new T.Matrix4(), color = new T.Color();
+    merged().getMatrixAt(1,matrix);
+    merged().getColorAt(1,color);
+    assert.equal(matrix.elements[12],8);
+    assert.ok(Math.abs(color.r-new T.Color('#aa8844').r)<1e-6);
+    cache.restore();
+    b.visible = false;
+    cache.prepare();
+    assert.equal(merged(),undefined);
+    assert.equal(a.visible,true);
+    cache.restore();
+    b.visible = true;
+    cache.prepare();
+    assert.equal(merged().count,2);
+    cache.restore();
+    b.castShadow = false;
+    cache.prepare();
+    assert.equal(merged(),undefined,'разные параметры тени не объединяются');
+    cache.restore();
+    geometry.dispose(); material.dispose(); a.dispose(); b.dispose();
+});
+
+test('мировые деревья сохраняют пакет в покое и обновляют count, цвет и состав видимых групп', async () => {
+    const T = await import('../app/static/js/threeRuntime.js');
+    const source = fs.readFileSync(path.join(__dirname,'../app/static/js/worldTrees.js'),'utf8')
+        .replace(/^import .*;\r?\n/gm,'').replaceAll('export ','');
+    const factory = new Function('mergeGeometries','getTreeGeometry',source+';return createWorldTrees;')(
+        parts=>parts[0].clone(),THREE=>new THREE.BoxGeometry());
+    const scene = new T.Scene(), geometry = new T.BoxGeometry(), material = new T.MeshStandardMaterial();
+    const sourceMesh = new T.InstancedMesh(geometry,material,2);
+    sourceMesh.count = 1;
+    sourceMesh.setMatrixAt(0,new T.Matrix4().makeTranslation(2,0,0));
+    sourceMesh.setColorAt(0,new T.Color('#446633'));
+    scene.add(sourceMesh);
+    let reads = 0;
+    const readMatrix = sourceMesh.getMatrixAt;
+    sourceMesh.getMatrixAt = function(...args){ reads++; return readMatrix.apply(this,args); };
+    const chunks = new Map([['one',{terrainVisible:true,trees:sourceMesh}]]);
+    const trees = factory(T,scene,chunks,material,{tree:'#446633',forest:'#224422'});
+    const camera = new T.PerspectiveCamera(45,1,0.1,1000);
+    camera.position.set(0,10,100);
+    let visible = true;
+    const frustum = {intersectsBox:()=>visible};
+    const batches = () => scene.children.filter(mesh=>mesh.userData.worldTreeBatch && !mesh.userData.worldTreeBatch.shadows && mesh.visible);
+    trees.updateVisible(camera,frustum,720);
+    const initial = batches()[0], version = initial.instanceMatrix.version, previousReads = reads;
+    for(let i=0;i<50;i++)trees.updateVisible(camera,frustum,720);
+    assert.equal(batches()[0],initial);
+    assert.equal(initial.instanceMatrix.version,version);
+    assert.equal(reads,previousReads,'нет повторного чтения и копирования экземпляров в покое');
+    sourceMesh.setMatrixAt(1,new T.Matrix4().makeTranslation(5,0,0));
+    sourceMesh.setColorAt(1,new T.Color('#446633'));
+    sourceMesh.count = 2;
+    trees.updateVisible(camera,frustum,720);
+    assert.equal(batches().reduce((sum,mesh)=>sum+mesh.count,0),2,'смена count работает без обязательного увеличения версии');
+    const colors = new T.InstancedBufferAttribute(sourceMesh.instanceColor.array.slice(),3);
+    new T.Color('#aa8844').toArray(colors.array,0);
+    sourceMesh.instanceColor = colors;
+    trees.updateVisible(camera,frustum,720);
+    const color = new T.Color();
+    const firstBatch = batches().find(mesh=>{
+        const matrix = new T.Matrix4(); mesh.getMatrixAt(0,matrix); return matrix.elements[12]===2;
+    });
+    firstBatch.getColorAt(0,color);
+    assert.ok(Math.abs(color.r-new T.Color('#aa8844').lerp(new T.Color('#ffffff'),.36).r)<1e-6);
+    const current = batches().slice();
+    visible = false;
+    trees.updateVisible(camera,frustum,720);
+    assert.equal(batches().length,0);
+    visible = true;
+    trees.updateVisible(camera,frustum,720);
+    assert.deepEqual(batches(),current,'возврат в кадр переиспользует GPU-пакеты и восстанавливает их состав');
+    scene.traverse(mesh=>{if(mesh.userData.worldTreeBatch){mesh.geometry.dispose();mesh.dispose();}});
+    geometry.dispose(); material.dispose(); sourceMesh.dispose();
+});

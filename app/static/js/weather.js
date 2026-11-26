@@ -4,7 +4,10 @@ import { scene, directionalLight, ambientLight, fillLight, waterMat, setSkyCondi
 let rainParticles = null;
 let rainSound = null;
 let emissionSound = null;
-let rainSpeeds = [];
+const RAIN_CLOCK_PERIOD = 1024;
+const RAIN_EPOCH_PERIOD = 32768;
+const rainClock = { value: 0 };
+const rainEpoch = { value: 0 };
 let weatherAudioUnlocked = false;
 let desiredRainAudio = { enabled: false, volume: 0 };
 let desiredEmissionAudio = { enabled: false, volume: 0 };
@@ -178,15 +181,26 @@ function createRainParticles(intensity = 0.5) {
     const count = 75000;
     const geometry = new THREE.BufferGeometry();
     const positions = new Float32Array(count * 3);
-    rainSpeeds = new Float32Array(count);
+    const motion = new Float32Array(count * 2);
+    rainClock.value = rainEpoch.value = 0;
 
     for (let i = 0; i < count; i++) {
         positions[i*3] = (Math.random() - 0.5) * 2000;
         positions[i*3+1] = Math.random() * 500;
         positions[i*3+2] = (Math.random() - 0.5) * 2000;
-        rainSpeeds[i] = 50 + Math.random() * 100;
+        const speed = 50 + Math.random() * 100;
+        const span = 550 + Math.random() * 100;
+        // Целое число оборотов за период часов обеспечивает непрерывный wrap.
+        // Подбираем высоту оборота в прежних пределах, сохраняя скорость капли.
+        const cycles = Math.max(Math.ceil(RAIN_CLOCK_PERIOD * speed / 650),
+            Math.min(Math.floor(RAIN_CLOCK_PERIOD * speed / 550), Math.round(RAIN_CLOCK_PERIOD * speed / span)));
+        motion[i*2] = speed;
+        motion[i*2+1] = cycles;
     }
     geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    geometry.setAttribute('rainMotion', new THREE.BufferAttribute(motion, 2));
+    // Положение в шейдере достигает -50..600 по Y и всей области2000×2000.
+    geometry.boundingSphere = new THREE.Sphere(new THREE.Vector3(0,275,0), Math.hypot(1000,325,1000));
 
     // Маленькая текстура капли
     const canvas = document.createElement('canvas');
@@ -207,6 +221,32 @@ function createRainParticles(intensity = 0.5) {
         blending: THREE.AdditiveBlending,
         depthWrite: false
     });
+    material.customProgramCacheKey = () => 'world-rain-motion-v1';
+    material.onBeforeCompile = shader => {
+        shader.uniforms.worldRainClock = rainClock;
+        shader.uniforms.worldRainEpoch = rainEpoch;
+        shader.vertexShader = shader.vertexShader.replace('#include <common>', `#include <common>
+            uniform float worldRainClock;
+            uniform float worldRainEpoch;
+            attribute vec2 rainMotion;
+            float worldRainHash(vec2 key) {
+                vec3 p = fract(vec3(key.xyx) * 0.1031);
+                p += dot(p, p.yzx + 33.33);
+                return fract((p.x + p.y) * p.z);
+            }
+        `).replace('#include <begin_vertex>', `#include <begin_vertex>
+            float rainSpan = ${RAIN_CLOCK_PERIOD.toFixed(1)} * rainMotion.x / rainMotion.y;
+            float rainInitialPhase = (rainSpan - 50.0 - position.y) / rainSpan;
+            float rainPhase = worldRainClock * rainMotion.y / ${RAIN_CLOCK_PERIOD.toFixed(1)} + rainInitialPhase;
+            float rainCycle = mod(worldRainEpoch * rainMotion.y + floor(rainPhase), ${RAIN_EPOCH_PERIOD.toFixed(1)});
+            transformed.y = rainSpan - 50.0 - fract(rainPhase) * rainSpan;
+            if (rainCycle > 0.5) {
+                float rainSeed = dot(position.xz, vec2(0.2371, 0.5947));
+                transformed.x = (worldRainHash(vec2(rainSeed, rainCycle)) - 0.5) * 2000.0;
+                transformed.z = (worldRainHash(vec2(rainCycle, rainSeed + 17.13)) - 0.5) * 2000.0;
+            }
+        `);
+    };
 
     rainParticles = new THREE.Points(geometry, material);
     scene.add(rainParticles);
@@ -219,17 +259,8 @@ function updateRainIntensity(intensity) {
 
 export function updateRain(deltaTime) {
     if (!rainParticles || !rainParticles.visible) return;
-
-    const positions = rainParticles.geometry.attributes.position.array;
-    const count = positions.length / 3;
-
-    for (let i = 0; i < count; i++) {
-        positions[i*3+1] -= rainSpeeds[i] * deltaTime;
-        if (positions[i*3+1] < -50) {
-            positions[i*3+1] = 500 + Math.random() * 100;
-            positions[i*3] = (Math.random() - 0.5) * 2000;
-            positions[i*3+2] = (Math.random() - 0.5) * 2000;
-        }
-    }
-    rainParticles.geometry.attributes.position.needsUpdate = true;
+    if (!Number.isFinite(deltaTime) || deltaTime <= 0) return;
+    const elapsed = rainClock.value + deltaTime;
+    rainEpoch.value = (rainEpoch.value + Math.floor(elapsed / RAIN_CLOCK_PERIOD)) % RAIN_EPOCH_PERIOD;
+    rainClock.value = elapsed % RAIN_CLOCK_PERIOD;
 }

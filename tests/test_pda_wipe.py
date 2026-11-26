@@ -1,4 +1,4 @@
-"""Очистка физического КПК удаляет его аккаунты, но не соседние устройства и миры."""
+"""Одноразовая очистка контактов и личной переписки активного аккаунта."""
 from copy import deepcopy
 import pytest
 from app.extensions import db
@@ -27,19 +27,28 @@ def wipe(pair,revision=None):
         'character_revision':character.revision if revision is None else revision})
 
 
-def test_wipe_removes_both_accounts_books_and_bindings_but_preserves_other_data(account_game):
+def test_wipe_removes_only_active_contacts_private_messages_and_itself(account_game):
     pair=account_game;character=pair['actor_character'];install(character)
     main=register(pair)['account'];act(pair,'save_notes',notes='Секретные заметки')
     act(pair,'switch_profile',profile='decoy');decoy=register(pair,login='decoy-account')['account']
+    act(pair,'switch_profile',profile='main')
     act(pair,'login',1,login=main['login'],password='synthetic-password')
     other=PdaAccount(lobby_id=character.lobby_id,login='surviving-account',login_key='surviving-account',password_hash='synthetic',notes='Сохранить')
     db.session.add(other);db.session.flush()
     db.session.add_all([PdaContact(account_id=main['id'],target_account_id=other.id),PdaContact(account_id=other.id,target_account_id=decoy['id'])])
-    for identity,sender,recipients in [('erase-message',main['id'],[other.id]),('keep-message',other.id,[decoy['id']])]:
+    for identity,sender,recipients,target_login in [
+        ('erase-message',main['id'],[other.id],other.login),
+        ('erase-incoming',other.id,[main['id']],main['login']),
+        ('keep-message',other.id,[decoy['id']],decoy['login']),
+        ('public-message',main['id'],[other.id],None),
+    ]:
         db.session.add(PdaTransmission(id=identity,lobby_id=character.lobby_id,sender_account_id=sender,
-            source_signal_id='synthetic',recipient_account_ids=recipients,text='Сообщение',game_time=1,signature='synthetic'))
+            source_signal_id='synthetic',recipient_account_ids=recipients,text='Сообщение',target_login=target_login,
+            game_time=1,signature='synthetic'))
     db.session.flush()
-    db.session.add_all([PdaDelivery(account_id=other.id,transmission_id='erase-message'),PdaDelivery(account_id=decoy['id'],transmission_id='keep-message')])
+    db.session.add_all([PdaDelivery(account_id=other.id,transmission_id='erase-message'),
+                       PdaDelivery(account_id=main['id'],transmission_id='erase-incoming'),
+                       PdaDelivery(account_id=decoy['id'],transmission_id='keep-message')])
     obj=LocationObject(location_id=pair['location'].id,type='container',name='Ящик',tile_x=4,tile_y=4,
         properties={'contents':[{'id':'box-pda','name':'КПК','pdaNetwork':{'account_id':main['id']},'contents':[{'id':'keep-book','name':'Сохранённая книга'}]},
             {'id':'charge-box','name':'Заряд','controllerState':{'id':'controller-box','kind':'remote_detonator','paired_pda_id':'first-pda','armed':True}}]})
@@ -49,24 +58,26 @@ def test_wipe_removes_both_accounts_books_and_bindings_but_preserves_other_data(
     data['crafting']={'current':{'id':'reading-job','kind':'book','book_id':'erase-book','name':'Книга'},'library':[{'name':'Уже прочитанная книга'}]}
     character.data=data;db.session.commit();old_revision=character.revision
     _,_,result=wipe(pair)
-    assert result['deleted_accounts']==2 and result['deleted_files']==1 and result['unpaired_controllers']==2
-    assert db.session.get(PdaAccount,main['id']) is None and db.session.get(PdaAccount,decoy['id']) is None
+    assert result['deleted_contacts']==1 and result['deleted_private_messages']==2
+    assert db.session.get(PdaAccount,main['id']).notes=='Секретные заметки'
+    assert db.session.get(PdaAccount,decoy['id'])
     assert db.session.get(PdaAccount,other.id).notes=='Сохранить'
-    assert PdaContact.query.count()==PdaDelivery.query.count()==0
-    assert PdaTransmission.query.one().id=='keep-message' and PdaTransmission.query.one().recipient_account_ids==[]
+    assert PdaContact.query.count()==1 and PdaDelivery.query.count()==2
+    assert db.session.get(PdaTransmission,'erase-message').sender_hidden
+    assert not db.session.get(PdaTransmission,'public-message').sender_hidden
     item=character.data['inventory']['pockets'][0]
     assert item['id']=='first-pda' and item['name']=='КПК' and item['pdaState']['charge_percent']==37
-    assert {mod['ruleId'] for mod in item['modifications']}=={'pda-b14','pda-b15'} and item['contents']==[]
-    assert status(pair)['account'] is None and status(pair,1)['account'] is None
-    assert obj.properties['contents'][0]['pdaNetwork']['account_id'] is None
+    assert {mod['ruleId'] for mod in item['modifications']}=={'pda-b15'}
+    assert item['contents'][0]['id']=='erase-book'
+    assert status(pair)['account']['id']==status(pair,1)['account']['id']==main['id']
+    assert obj.properties['contents'][0]['pdaNetwork']['account_id']==main['id']
     assert obj.properties['contents'][0]['contents'][0]['id']=='keep-book'
-    assert all('paired_pda_id' not in entry['controllerState'] for entry in [character.data['inventory']['pockets'][2],obj.properties['contents'][1]])
+    assert all(entry['controllerState']['paired_pda_id']=='first-pda' for entry in
+               [character.data['inventory']['pockets'][2],obj.properties['contents'][1]])
     assert obj.properties['contents'][1]['controllerState']['armed'] is True
-    assert 'current' not in character.data['crafting'] and character.data['crafting']['library']
-    assert character.data['crafting']['history'][0]['cancelled']
-    register(pair,login='new-after-wipe')
+    assert character.data['crafting']['current']['book_id']=='erase-book' and character.data['crafting']['library']
     with pytest.raises(ConflictError):wipe(pair,old_revision)
-    assert status(pair)['account']['login']=='new-after-wipe'
+    assert status(pair)['account']['id']==main['id']
 
 
 @pytest.mark.parametrize('failure',['missing_mod','off','insufficient_ap'])
@@ -83,16 +94,16 @@ def test_wipe_validation_never_removes_account_or_book(account_game,failure):
     assert db.session.get(PdaAccount,account['id']) and character.data['inventory']['pockets'][0]['contents']
 
 
-def test_hacker_can_wipe_target_once_and_loses_connection(access_game):
+def test_hacker_can_wipe_target_once_without_logging_owner_out(access_game):
     pair=access_game;install(pair['target_character'])
     from app.services.pda_accounts import account_action
     account=account_action(pair['target_character'].id,pair['target_user']['id'],'register',{
         'item_path':['inventory','pockets',0],'item_id':'target-pda','login':'erased-account','password':'synthetic-password'})['account']
     connected(pair)
     _,result=write(pair,operation='wipe',operation_id='erase-once',session_id='access-one')
-    assert result['action_points']==3 and result['deleted_accounts']==1
-    assert db.session.get(PdaAccessSession,'access-one').status=='closed'
-    assert db.session.get(PdaAccount,account['id']) is None
+    assert result['action_points']==3 and result['deleted_contacts']==0
+    assert db.session.get(PdaAccessSession,'access-one').status=='active'
+    assert db.session.get(PdaAccount,account['id'])
     assert pair['actor_character'].data['inventory']['pockets'][0]['id']=='actor-pda'
     assert write(pair,operation='wipe',operation_id='erase-once',session_id='access-one')[1]==result
 
@@ -104,11 +115,12 @@ def test_corrupt_profile_reference_never_deletes_account_in_other_world(account_
     db.session.add(account);db.session.flush()
     data=deepcopy(character.data);data['inventory']['pockets'][0]['pdaNetwork']={'profile_accounts':{'decoy':account.id}}
     character.data=data;db.session.commit()
-    assert wipe(pair)[2]['deleted_accounts']==0
+    with pytest.raises(ValidationError):
+        wipe(pair)
     assert db.session.get(PdaAccount,account.id).notes=='Чужой мир'
 
 
-def test_http_wipe_publishes_updated_box_after_commit_without_private_service_ids(account_game,client,auth_headers,monkeypatch):
+def test_http_wipe_preserves_other_devices_and_hides_service_ids(account_game,client,auth_headers,monkeypatch):
     pair=account_game;character=pair['actor_character'];install(character);account=register(pair)['account']
     obj=LocationObject(location_id=pair['location'].id,type='container',name='Ящик',tile_x=4,tile_y=4,
         properties={'contents':[{'id':'box-pda','name':'КПК','pdaNetwork':{'account_id':account['id']}}]})
@@ -118,8 +130,7 @@ def test_http_wipe_publishes_updated_box_after_commit_without_private_service_id
         'operation':'pda_wipe','path':['inventory','pockets',0],'source_id':'first-pda','character_revision':character.revision})
     assert response.status_code==200
     assert not {'changed_character_ids','changed_object_ids','_pda_updates'}.intersection(response.get_json())
-    update=next(payload['object'] for name,payload in events if name=='location_object_updated')
-    assert update['id']==obj.id and update['properties']['contents'][0]['pdaNetwork']['account_id'] is None
-    assert update['revision']==obj.revision
+    assert all(name!='location_object_updated' for name,_ in events)
+    assert obj.properties['contents'][0]['pdaNetwork']['account_id']==account['id']
     from app.services.pda_wipe import publish
     count=len(events);publish(character.lobby_id);assert len(events)==count

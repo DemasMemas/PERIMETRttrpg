@@ -7,6 +7,7 @@ from sqlalchemy import event
 from sqlalchemy.orm import Session
 
 from app.extensions import db, socketio
+from app.services.location_visibility import emit_location_combat_state, emit_location_actor_event
 from app.models import Lobby, LobbyCharacter, LocationCharacter
 from app.services.character import CharacterService
 from app.services.exceptions import ServiceError
@@ -78,6 +79,17 @@ def emit_character_update(payload, *, skip_sid=None, snapshot_projector=None):
             forget_subscription(sid, character_id)
     socketio.emit('character_data_updated', payload, room=room, skip_sid=skip_sid)
     data = character.data if isinstance(character.data, dict) else {}
+    # Изменение снаряжения переносимого тела меняет штраф носильщика.
+    # Начало/окончание переноски уже отправляет оба листа в своём обработчике.
+    if 'data' in payload.get('updates', {}) and payload.get('source') not in {
+        'body_transport', 'body_transport_target_updated',
+    }:
+        carrier_id = ((data.get('health') or {}).get('combatMeta') or {}).get('transportedBy')
+        carrier = db.session.get(LobbyCharacter, carrier_id) if carrier_id else None
+        link = ((((carrier.data or {}).get('health') or {}).get('combatMeta') or {}).get('bodyTransport') or {}) if carrier else {}
+        if carrier and carrier.lobby_id == character.lobby_id and link.get('target_character_id') == character.id:
+            emit_character_update({'character_id': carrier.id, 'updates': {'data': None},
+                                   'source': 'body_transport_target_updated'})
     basic = data.get('basic') if isinstance(data.get('basic'), dict) else {}
     if 'data' not in payload.get('updates', {}) or not (
         data.get('is_mutant') or basic.get('is_mutant')
@@ -111,7 +123,7 @@ def publish_character_appearance(character, placements=None):
     appearance = public_character_appearance(character.data)
     for model in placements:
         if not model.gm_hidden:
-            socketio.emit('location_character_appearance_updated', {
+            emit_location_actor_event('location_character_appearance_updated', {
                 'location_id': model.location_id,
                 'character_id': character.id,
                 'appearance': appearance,
@@ -127,9 +139,11 @@ def publish_character_appearance(character, placements=None):
 def publish_character_save(result, updates, user_id, *, skip_sid=None):
     character = result.character
     saved_updates = {key: value for key, value in updates.items() if key not in {'_manual_fields', '_save_id', '_base_data'}}
-    for key in ('data', 'visible_to', 'editable_to'):
+    for key in ('data', 'visible_to', 'editable_to', 'time_active'):
         if key in saved_updates:
             saved_updates[key] = getattr(character, key)
+    if 'time_active' in saved_updates:
+        saved_updates['data'] = character.data
     if 'editable_to' in saved_updates:
         saved_updates['visible_to'] = character.visible_to
     emit_character_update({
@@ -138,6 +152,8 @@ def publish_character_save(result, updates, user_id, *, skip_sid=None):
         'updated_by': user_id,
         'save_id': updates.get('_save_id'),
     }, skip_sid=skip_sid)
+    if 'time_active' in saved_updates:
+        socketio.emit('world_group_character_eligibility_updated', {}, room=f'lobby_{character.lobby_id}')
     if 'data' not in updates:
         return
 
@@ -145,12 +161,11 @@ def publish_character_save(result, updates, user_id, *, skip_sid=None):
 
     lobby = db.session.get(Lobby, character.lobby_id)
     for posture_update in result.posture_updates:
-        socketio.emit('location_character_posture_updated', posture_update,
+        emit_location_actor_event('location_character_posture_updated', posture_update,
                       room=f"location_{posture_update['location_id']}")
     placements = LocationCharacter.query.filter_by(character_id=character.id).all()
     if result.appearance_changed:
         publish_character_appearance(character, placements)
     for model in placements:
-        socketio.emit('combat_state_updated',
-                      CombatService.get_state(model.location_id, lobby.gm_id),
+        emit_location_combat_state(CombatService.get_state(model.location_id, lobby.gm_id),
                       room=f'location_{model.location_id}')

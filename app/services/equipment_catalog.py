@@ -5,7 +5,8 @@ import re
 from functools import lru_cache
 from pathlib import Path
 
-from app.services.catalog_descriptions import describe_template, glove_name
+from app.services.catalog_descriptions import clean_description, describe_template, glove_name
+from app.services.magazine import MAGAZINE_FEEDER_ALIASES
 from app.services.equipment_importer import (
     LEGACY_HEADWEAR_NAME, _normalize_equipment_name, expand_headwear_templates, parse_equipment_templates,
 )
@@ -85,12 +86,15 @@ def retired_catalog_template(template):
     category = template.category if hasattr(template, 'category') else template.get('category')
     name = template.name if hasattr(template, 'name') else template.get('name')
     attributes = template.attributes if hasattr(template, 'attributes') else template.get('attributes')
+    from app.services.weapon_catalog import is_shooting_knife
     return (((attributes or {}).get('craft_workbench') is True)
-            or category == 'helmet_module'
+            or category in {'helmet_module', 'modification'}
+            or category == 'melee_weapon' and is_shooting_knife({'name': name})
             or (category == 'helmet' and _normalize_equipment_name(name) == LEGACY_HEADWEAR_NAME)
             or (category == 'gloves' and _normalize_equipment_name(name) in {
                 'спортивные', 'спортивные перчатки', 'перчатки спортивные'})
-            or (category == 'misc' and (name or '').casefold().startswith(('лента на ', 'спидлоадер для ', 'подавач')))
+            or (category == 'misc' and (name or '').casefold().startswith(
+                ('лента на ', 'спидлоадер для ', *MAGAZINE_FEEDER_ALIASES)))
             or (category == 'ammo' and _is_legacy_grenade_ammo(name))
             or ((attributes or {}).get('import_source') == 'equipment_workbook'
                 and (attributes or {}).get('book_kind') == 'skill'
@@ -112,6 +116,20 @@ def _canonical_identity():
     entries = load_catalog()
     by_key = {(item['category'], _normalize_equipment_name(item['name'])): item for item in entries}
     return by_key, {name for _, name in by_key}
+
+
+def public_catalog_description(item):
+    description = item.get('description') or ''
+    if clean_description(description):
+        return description
+    category = item.get('category')
+    if not category or not item.get('name'):
+        return description
+    if category in {'weapon', 'magazine'}:
+        return describe_template(item)
+    by_key, _ = _canonical_identity()
+    source = by_key.get((category, _normalize_equipment_name(item['name'])))
+    return source['description'] if source else description
 
 
 def canonical_catalog_templates(templates):

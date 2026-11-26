@@ -77,16 +77,16 @@ def test_ranged_hit_zone_boundaries_follow_rules():
     assert CombatService._random_hit_zone(20) == "head"
 
 
-def test_liquid_crystal_protects_simultaneous_fragments_once(monkeypatch):
+def test_liquid_crystal_protects_simultaneous_fragments_once(grenade_game):
     from app.services.equipment_modifications import make_record
     armor={'id':'crystal-blast','name':'Броня','category':'armor','quantity':1,
            'durability':100,'stageDurability':1000,'currentStageDurability':1000,
            'protection':{'physical':10},'modifications':[make_record('armor-a39')]}
-    data={'equipment':{'armor':armor},'health':{'zones':{}}}
-    target=SimpleNamespace(character=SimpleNamespace(data=data))
+    target=grenade_game['actor_location']
+    data=deepcopy(target.character.data)
+    data['equipment']={'armor':armor}
+    target.character.data=data
     context={'item':armor,'active':True}
-    monkeypatch.setattr(CombatService,'_apply_attack_damage',staticmethod(
-        lambda *args,**kwargs:{'_attackOutcome':{'applied_damage':20}}))
     cover={'zones':{},'protection':0}
     first=CombatService._explosion_fragment_hit(target,40,0,'chest',cover,1,liquid_crystal_context=context)
     assert first['armor']==30 and first['damage']==0
@@ -95,6 +95,7 @@ def test_liquid_crystal_protects_simultaneous_fragments_once(monkeypatch):
     assert second['armor']==30 and second['damage']==0
     later=CombatService._explosion_fragment_hit(target,40,0,'chest',cover,2)
     assert later['armor']==10 and later['damage']==20
+    assert sum(part['damage'] for part in later['zone_damage'])==pytest.approx(20)
 
 
 @pytest.mark.parametrize('height,difficulty',[(.99,4),(1,8),(3.99,8),(4,10),(6.99,10),(7,12),
@@ -2085,6 +2086,7 @@ def test_penetrated_cover_hits_nearest_target_without_another_accuracy_check(mon
         "_characters_behind_cover",
         lambda *args: [target],
     )
+    monkeypatch.setattr(CombatService, '_cover_analysis', lambda *args, **kwargs: {'zones': {}})
 
     def resolve_attack(*args, **kwargs):
         resolved["details"] = args[2]
@@ -2120,6 +2122,54 @@ def test_penetrated_cover_hits_nearest_target_without_another_accuracy_check(mon
     assert result["difficulty"] is None
     assert result["target_behind_cover_result"]["hit"] is True
     assert result["damage"] == 10
+
+
+@pytest.mark.parametrize('obstacle', ['hill', 'second_wall'])
+def test_shot_through_cover_still_meets_next_obstacle(grenade_game, monkeypatch, obstacle):
+    from app.extensions import db
+    from app.models import LocationObject
+
+    case = grenade_game
+    location = case['location']
+    attacker, target = case['actor_location'], case['target_location']
+    attacker.pos_x, attacker.pos_y = 2, 5
+    target.pos_x, target.pos_y = 7, 5
+    cover = LocationObject(location_id=location.id, name='Первое укрытие', type='wall', tile_x=4, tile_y=5,
+        properties={'dimensions': {'width': .2, 'depth': 2, 'height': 3}, 'cover_physical_protection': 10})
+    db.session.add(cover)
+    if obstacle == 'hill':
+        tiles = deepcopy(location.tiles_data)
+        for row in tiles:
+            row[6]['height'] = 7
+        location.tiles_data = tiles
+    else:
+        second_cover = LocationObject(location_id=location.id, name='Второе укрытие', type='wall', tile_x=6, tile_y=5,
+            properties={'dimensions': {'width': .2, 'depth': 2, 'height': 3}, 'cover_base_physical_protection': 90})
+        db.session.add(second_cover)
+    data = deepcopy(attacker.character.data)
+    data['weapons'] = [{'id':'test-rifle', 'category':'weapon', 'attributes':{'damage': 50, 'armor_piercing': 40}}]
+    attacker.character.data = data
+    db.session.flush()
+    before = target.character.data['health']['current']
+    monkeypatch.setattr(combat_module.random, 'randint', lambda low, high: high)
+    monkeypatch.setattr(CombatService, '_random_hit_zone', lambda *args: 'chest')
+
+    result = CombatService._resolve_cover_attack(location.id, cover, attacker, {
+        'weapon_index': 0, 'fire_mode': 'unaimed', 'hit_difficulty': 1, 'weapon_range': 20,
+    })
+
+    assert result['cover_penetrated'] is True
+    assert result['ground_object_id'] == cover.id
+    assert result['target_behind_cover_id'] == target.character_id
+    after_cover = result['target_behind_cover_result']
+    if obstacle == 'hill':
+        assert after_cover['blocked_by_terrain'] is True
+    else:
+        assert after_cover['blocked_by_cover'] is True
+        assert after_cover['cover_hit']['object_id'] == second_cover.id
+        assert after_cover['ground_object_event'] == 'updated'
+    assert result['damage'] == 0
+    assert target.character.data['health']['current'] == before
 
 
 def test_aimed_head_miss_hits_live_shield_head(monkeypatch):

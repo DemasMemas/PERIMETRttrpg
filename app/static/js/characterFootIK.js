@@ -134,7 +134,14 @@ export function fitCharacterFeet(model, ik, surface, moving) {
         for (const leg of ik.legs) leg.planted = false;
         return false;
     }
-    model.updateWorldMatrix(true, true);
+    // Для опоры нужны матрицы костей ног, а не тысячи скрытых вариантов
+    // одежды. Полный проход сцены перед рендером обновит остальные детали.
+    model.updateWorldMatrix(true, false);
+    for (const leg of ik.legs) {
+        leg.thigh.updateWorldMatrix(true, false);
+        leg.shin.updateWorldMatrix(true, false);
+        leg.boot.updateWorldMatrix(true, false);
+    }
     const height = model.matrixWorld.elements[13];
     let bodyOffset = 0, maxBodyOffset = Infinity, changed = false;
     for (const leg of ik.legs) {

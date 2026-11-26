@@ -27,6 +27,13 @@ def grenade_game(client,create_user,auth_headers):
     data['inventory']={'pockets':[{'name':'Граната РГД-5','category':'grenade','quantity':2,'attributes':{}}]}
     actor.character.data=data
     db.session.commit()
+    # Проверки геометрии и запалов идут без дополнительного решения о перебросе.
+    # Специальные проверки «Должен это сделать» отдельно восстанавливают лимит.
+    state=LocationCombatState.query.filter_by(location_id=location.id).one()
+    usage=CombatService._must_do_usage_profile(actor.character.data,state)
+    usage['usage']['used']=usage['limit']
+    from sqlalchemy.orm.attributes import flag_modified
+    flag_modified(actor.character,'data');db.session.commit()
     return case
 
 
@@ -308,6 +315,25 @@ def throw(case,**kwargs):
         'explosive_attack',target_x=5.35,target_y=5.2,item_path=['inventory','pockets',0],explosive_source='hand',**kwargs)
 
 
+@pytest.mark.parametrize('name', [
+    'Подствольная граната Вог-25', 'Подствольная граната N-101-2',
+    'Подствольный газовый', 'Подствольный дымовой', 'Подствольный светошумовой', 'Граната ОГ-12',
+])
+def test_launcher_grenade_cannot_be_thrown_by_hand(grenade_game, name):
+    actor = grenade_game['actor_location']
+    item = {'name': name, 'category': 'grenade', 'quantity': 1, 'attributes': {}}
+    data = deepcopy(actor.character.data)
+    data['inventory']['pockets'] = [item]
+    actor.character.data = data
+    db.session.commit()
+    before = actor.action_points_current
+    with pytest.raises(ValidationError, match='нельзя метнуть вручную'):
+        throw(grenade_game)
+    assert actor.character.data['inventory']['pockets'] == [item]
+    assert actor.action_points_current == before
+    assert not LocationCombatState.query.filter_by(location_id=actor.location_id).one().pending_explosives
+
+
 @pytest.mark.parametrize('name,roll,original,expected',[
     ('Граната РГД-5',12,'round','round'),('Граната РГД-5',13,'round','turn_end'),
     ('Граната РГН',12,'turn_end','turn_end'),('Граната РГН',13,'turn_end','instant'),
@@ -399,7 +425,7 @@ def test_projectile_range_does_not_round_fractional_impact():
 def test_fragments_use_bullet_damage_formula_through_cover_and_armor(grenade_game,monkeypatch,protection,armor,expected):
     target=grenade_game['actor_location'];hits=[]
     monkeypatch.setattr(CombatService,'_target_armor',lambda *a,**kw:(armor,[]))
-    monkeypatch.setattr(CombatService,'_apply_attack_damage',lambda target,damage,*a,**kw:hits.append(damage) or {})
+    monkeypatch.setattr(CombatService,'_apply_general_damage',lambda target,damage,*a,**kw:hits.append(damage) or {'damage':damage})
     monkeypatch.setattr('app.services.combat.random.randint',lambda a,b:a)
     cover={'protection':protection,'zones':{'chest':{'physical_protection':protection}}} if protection else {'protection':0}
     result=CombatService._explosion_fragment_hit(target,100,30,'chest',cover,1)
@@ -419,7 +445,44 @@ def test_additional_fragment_checks_armor_of_its_own_zone(grenade_game,monkeypat
 
 def quiet_explosion(monkeypatch):
     monkeypatch.setattr('app.services.combat.random.randint',lambda a,b:6 if (a,b)==(1,6) else 100 if b==100 else a)
-    monkeypatch.setattr(CombatService,'_grenade_fragment_zone',lambda:'chest')
+    monkeypatch.setattr(CombatService,'_grenade_fragment_zone',lambda **kwargs:'chest')
+
+
+@pytest.mark.parametrize('source',['blast_wave','explosion'])
+@pytest.mark.parametrize('damage',[350,650])
+def test_primary_explosion_damage_is_proportional_to_zone_maxima(grenade_game,monkeypatch,source,damage):
+    from app.services.health import heal_character_fully
+    actor=grenade_game['actor_location'];data=deepcopy(actor.character.data)
+    heal_character_fully(data);actor.character.data=data;db.session.commit()
+    monkeypatch.setattr(CombatService,'apply_stress_trigger',lambda *a,**kw:{})
+    before=deepcopy(actor.character.data['health'])
+    if source=='explosion':
+        result=CombatService._explosion_fragment_hit(actor,damage,1000,'right_leg',{},1)
+    else:
+        result=CombatService._apply_general_damage(actor,damage,source=source,distribute_zones=True)
+    health=actor.character.data['health']
+    assert result['damage']==damage and health['current']==before['current']-damage
+    assert sum(p['damage'] for p in result['zone_damage'])==pytest.approx(damage)
+    for key,part in health['zones'].items():
+        assert part['current']==pytest.approx(before['zones'][key]['max']*(1-damage/700))
+        assert part['destructionDamage']==pytest.approx(before['zones'][key]['max']*damage/700)
+    assert not any(e['type'] in {'amputation','mangled_limb'} for e in health['effects'])
+    db.session.commit();db.session.expire_all()
+    assert actor.character.data['health']['zones']['rightLeg']['current']==pytest.approx(100*(1-damage/700))
+
+
+def test_additional_fragment_keeps_local_damage_and_concrete_trauma(grenade_game,monkeypatch):
+    from app.services.health import heal_character_fully
+    actor=grenade_game['actor_location'];data=deepcopy(actor.character.data)
+    heal_character_fully(data);actor.character.data=data;db.session.commit()
+    monkeypatch.setattr(CombatService,'_target_armor',lambda *a,**kw:(0,[]))
+    monkeypatch.setattr('app.services.combat.random.randint',lambda low,high:100 if high==100 else 4)
+    monkeypatch.setattr(CombatService,'apply_stress_trigger',lambda *a,**kw:{})
+    result=CombatService._explosion_fragment_hit(actor,23,100,'right_arm',{},1,additional=True)
+    health=actor.character.data['health']
+    assert health['zones']['rightArm']['current']==67
+    assert health['zones']['leftArm']['current']==90
+    assert result['health']['lastTraumas'][0]['roll']==4
 
 
 def profile(**kwargs):
@@ -965,16 +1028,19 @@ def test_throw_formula_uses_three_skill_bonuses_and_only_highest_same_floor_obst
 
 @pytest.mark.parametrize('fuse',['instant','round','turn_end'])
 @pytest.mark.parametrize('choice',['include','exclude'])
-def test_gm_decides_outsiders_for_every_explosion_before_any_damage(grenade_game,monkeypatch,fuse,choice):
+@pytest.mark.parametrize('is_npc',[False,True])
+def test_gm_decides_outsiders_for_every_explosion_before_any_damage(grenade_game,monkeypatch,fuse,choice,is_npc):
     from app.services.explosion_choice import decide
     from app.services.grenade_reaction import prepare_event,begin,window
     from app.services.exceptions import ConflictError,PermissionDenied
     quiet_explosion(monkeypatch)
     actor,target=grenade_game['actor_location'],grenade_game['target_location']
-    data=deepcopy(target.character.data);data['health']={'current':700,'max':700,'effects':[]};target.character.data=data
+    data=deepcopy(target.character.data);data['is_npc']=is_npc
+    data['health']={'current':700,'max':700,'effects':[]};target.character.data=data
     target.pos_x,target.pos_y=7.1,5.2
     state=LocationCombatState.query.filter_by(location_id=actor.location_id).one();state.turn_order=[actor.id]
     event={'id':'outside-test','item_name':'Тест','x':5.1,'y':5.2,'floor_level':0,'profile':profile(blast_base=10),'actor_id':actor.id,'round':state.round_number}
+    event['profile']['source_character_id']=actor.character_id
     if fuse=='turn_end':
         prepare_event(state,event);state.pending_explosives=[event];begin(actor,state)
         assert not window(actor)
@@ -991,8 +1057,12 @@ def test_gm_decides_outsiders_for_every_explosion_before_any_damage(grenade_game
     with pytest.raises(PermissionDenied):
         decide(actor.location_id,grenade_game['target_user']['id'],pending['id'],target.id,choice)
     result=decide(actor.location_id,grenade_game['lobby'].gm_id,pending['id'],target.id,choice)
+    if fuse not in {'turn_end','round'}:
+        logged=actor.character.data['health']['combatMeta']['actionJournal'][-1]
+        assert logged['label']=='Взрыв: '+pending['item_name'] and logged['location_id']==actor.location_id
+        assert logged['hit_details']
     assert (target.id in state.turn_order)==(choice=='include')
-    if fuse=='turn_end':
+    if fuse in {'turn_end','round'}:
         assert window(actor)
         CombatService.end_turn(actor.location_id,grenade_game['lobby'].gm_id,actor.id)
         if choice=='include':
@@ -1021,3 +1091,217 @@ def test_gm_exclusion_also_covers_special_grenades_and_persistent_areas(grenade_
     assert target.character.data['health']['current']==before['health']['current']
     assert target.character.data['health']['effects']==before['health']['effects']
     assert target.character.data['inventory']==before['inventory']
+
+
+@pytest.mark.parametrize('delay_roll',[12,13])
+def test_rgd_delay_registers_all_outsiders_before_their_escape_turns(grenade_game,monkeypatch,delay_roll):
+    from app.models import LobbyCharacter,LocationCharacter
+    from app.services.explosion_choice import decide
+    from app.services.grenade_reaction import window
+    quiet_explosion(monkeypatch)
+    actor,target=grenade_game['actor_location'],grenade_game['target_location']
+    data=deepcopy(target.character.data);data['is_npc']=True
+    data['health']={'current':700,'max':700,'effects':[]};target.character.data=data
+    target.pos_x,target.pos_y=7.1,5.2
+    extra=LobbyCharacter(lobby_id=actor.character.lobby_id,owner_id=actor.character.owner_id,
+        name='Вторая цель РГД',data=deepcopy(data))
+    db.session.add(extra);db.session.flush()
+    other=LocationCharacter(location_id=actor.location_id,character_id=extra.id,pos_x=7.1,pos_y=6.2)
+    db.session.add(other)
+    state=LocationCombatState.query.filter_by(location_id=actor.location_id).one()
+    state.turn_order=[actor.id];db.session.commit()
+    dice(monkeypatch,[delay_roll]+[20]*80)
+    result=throw(grenade_game,explosive_fuse_mode='delay')['explosive']
+    pending=state.pending_explosives[0]
+    assert set(pending.get('gm_choices',[]))=={target.id,other.id}
+    for person in (target,other):
+        decide(actor.location_id,grenade_game['lobby'].gm_id,pending['id'],person.id,'include')
+        db.session.expire_all()
+        assert person.id in state.turn_order
+        assert target.character.data['health']['current']==other.character.data['health']['current']==700
+    # До очереди каждой новой цели ей доступно движение без получения урона.
+    if window(actor):
+        CombatService.end_turn(actor.location_id,grenade_game['lobby'].gm_id,actor.id)
+    CombatService.end_turn(actor.location_id,grenade_game['lobby'].gm_id,actor.id)
+    assert state.current_location_character_id==other.id
+    assert other.character.data['health']['current']==700
+    assert bool(window(other))==(result['profile']['fuse']=='turn_end')
+    CombatService.perform_action(actor.location_id,grenade_game['lobby'].gm_id,other.id,'convert_free_action_to_movement')
+    assert other.movement_points_current>0
+
+
+@pytest.mark.parametrize('source',['hand','weapon','underbarrel'])
+@pytest.mark.parametrize('decline',[False,True])
+def test_failed_explosive_waits_for_retry_choice_without_second_resource_cost(grenade_game,monkeypatch,source,decline):
+    from sqlalchemy.orm.attributes import flag_modified
+    actor=grenade_game['actor_location']
+    state=LocationCombatState.query.filter_by(location_id=actor.location_id).one()
+    data=deepcopy(actor.character.data)
+    CombatService._must_do_usage_profile(data,state)['usage']['used']=0
+    weapon={'id':'retry-launcher','category':'weapon','subcategory':'Гранатомёты','accuracy':0,
+        'ergonomics':100,'range':50,'ammo':2,'maxAmmo':2,'durability':100,
+        'attributes':{'range':50,'min_strength':0},
+        'fixedAmmo':[{'name':'Граната ОГ-12','quantity':2,'category':'grenade'}]}
+    if source=='underbarrel':
+        weapon['installedModules']=[{'attributes':{'type':'grenade_launcher','range':50},
+            'loaded':True,'loadedGrenade':{'name':'Подствольная граната Вог-25','quantity':1}}]
+    data['weapons']=[weapon]
+    data['inventory']['pockets'][0]['name']='Граната РГН'
+    actor.character.data=data;actor.drawn_weapon_index=0
+    flag_modified(actor.character,'data');db.session.commit()
+    values=iter(([13,2] if source=='hand' else [2])+[20]*30)
+    monkeypatch.setattr('app.services.combat.random.randint',lambda low,high:next(values) if high==20 else high)
+    explosions=[]
+    monkeypatch.setattr(CombatService,'resolve_explosion',lambda *a,**kw:explosions.append(kw) or {'targets':[],'objects':[]})
+    result=CombatService.perform_action(actor.location_id,grenade_game['lobby'].gm_id,actor.id,
+        'explosive_attack',explosive_source=source,explosive_fire_mode='unaimed',weapon_index=0,
+        explosive_fuse_mode='delay' if source=='hand' else 'normal',
+        item_path=['inventory','pockets',0],target_x=5.35,target_y=5.2)
+    assert result['explosive']['awaiting_retry'] and not explosions and not state.pending_explosives
+    after_ap=actor.action_points_current
+    after_inventory=deepcopy(actor.character.data['inventory'])
+    after_weapon=deepcopy(actor.character.data['weapons'])
+    db.session.expire_all()
+    retry=actor.character.data['health']['combatMeta']['mustDoRetry']
+    assert retry['kind']=='explosive' and retry['awaiting_decision']
+    with pytest.raises(ConflictError):
+        CombatService.end_turn(actor.location_id,grenade_game['lobby'].gm_id,actor.id)
+    resolved=CombatService.perform_action(actor.location_id,grenade_game['lobby'].gm_id,actor.id,
+        'must_do_it',attribute_choice={'decline':decline,'retry_id':retry['id']})
+    assert len(explosions)==1 and not actor.character.data['health']['combatMeta'].get('mustDoRetry')
+    assert actor.action_points_current==after_ap and actor.character.data['inventory']==after_inventory
+    assert actor.character.data['weapons']==after_weapon
+    assert resolved['must_do_it']['uses_used']==(0 if decline else 1)
+    with pytest.raises(ValidationError):
+        CombatService.perform_action(actor.location_id,grenade_game['lobby'].gm_id,actor.id,
+            'must_do_it',attribute_choice={'decline':decline,'retry_id':retry['id']})
+    assert len(explosions)==1
+
+
+@pytest.mark.parametrize('decision',['accept','decline','exhausted'])
+def test_stray_bullet_d6_waits_for_final_miss(grenade_game,monkeypatch,decision):
+    from app.models import LobbyCharacter,LocationCharacter
+    actor,target=grenade_game['actor_location'],grenade_game['target_location']
+    state=LocationCombatState.query.filter_by(location_id=actor.location_id).one()
+    target.pos_x,target.pos_y=7.1,5.2
+    target.facing_x,target.facing_y=-1,0
+    target.character.data={**deepcopy(target.character.data),'health':{'current':700,'max':700,'effects':[]}}
+    extra=LobbyCharacter(lobby_id=actor.character.lobby_id,owner_id=actor.character.owner_id,
+        name='За спиной цели',data=deepcopy(target.character.data))
+    db.session.add(extra);db.session.flush()
+    other=LocationCharacter(location_id=actor.location_id,character_id=extra.id,pos_x=8.1,pos_y=5.2)
+    db.session.add(other)
+    data=deepcopy(actor.character.data)
+    CombatService._must_do_usage_profile(data,state)['usage']['used']=1 if decision=='exhausted' else 0
+    data['weapons']=[{'id':'retry-rifle','category':'weapon','subcategory':'Винтовки',
+        'accuracy':0,'ergonomics':100,'range':20,'ammo':3,'durability':100,
+        'attributes':{'damage':10,'armor_piercing':100,'range':20,'min_strength':0}}]
+    actor.character.data=data;actor.drawn_weapon_index=0;db.session.commit()
+    d6=[];rolls=iter([2]+[20]*40)
+    def roll(low,high):
+        return next(rolls) if high==20 else high
+    monkeypatch.setattr('app.services.combat.random.randint',roll)
+    from types import SimpleNamespace
+    def stray_roll(low,high):
+        assert (low,high)==(1,6)
+        d6.append(1);return 1
+    monkeypatch.setattr('app.services.missed_shots.random',SimpleNamespace(randint=stray_roll))
+    CombatService.perform_action(actor.location_id,grenade_game['lobby'].gm_id,actor.id,'attack',
+        weapon_index=0,fire_mode='unaimed',shot_count=1,action_points=2,target_character_id=target.character_id)
+    if decision!='exhausted':
+        assert not d6 and other.character.data['health']['current']==700
+        after_ap=actor.action_points_current
+        after_ammo=actor.character.data['weapons'][0]['ammo']
+        retry=actor.character.data['health']['combatMeta']['mustDoRetry']
+        assert retry['awaiting_decision']
+        CombatService.perform_action(actor.location_id,grenade_game['lobby'].gm_id,actor.id,'must_do_it',
+            attribute_choice={'retry_id':retry['id'],'decline':decision=='decline'})
+        assert actor.action_points_current==after_ap and actor.character.data['weapons'][0]['ammo']==after_ammo
+    assert d6==([] if decision=='accept' else [1])
+    assert (target.character.data['health']['current']<700)==(decision=='accept')
+    assert (other.character.data['health']['current']<700)==(decision!='accept')
+
+
+def test_stray_bullet_directions_follow_firing_direction_and_strict_cluster_distance():
+    from types import SimpleNamespace as Person
+    from app.services.missed_shots import directions
+    actor=Person(id=1,pos_x=0,pos_y=0,floor_level=0)
+    target=Person(id=2,pos_x=5,pos_y=0,floor_level=0)
+    people=[Person(id=3,pos_x=6,pos_y=0,floor_level=0),Person(id=4,pos_x=5,pos_y=-1,floor_level=0),
+        Person(id=5,pos_x=4,pos_y=0,floor_level=0),Person(id=6,pos_x=5,pos_y=1,floor_level=0),
+        Person(id=7,pos_x=5,pos_y=-2,floor_level=0),Person(id=8,pos_x=5,pos_y=.5,floor_level=1)]
+    assert {side:person.id for side,person in directions(actor,target,people).items()}=={1:3,2:4,3:5,4:6}
+
+
+@pytest.mark.parametrize('value',[1,2,3,4,5,6])
+def test_stray_bullet_d6_table_chooses_one_direction_or_plain_miss(grenade_game,monkeypatch,value):
+    from types import SimpleNamespace
+    from app.models import LobbyCharacter,LocationCharacter
+    from app.services.missed_shots import resolve
+    actor,target=grenade_game['actor_location'],grenade_game['target_location']
+    target.pos_x,target.pos_y=7,5
+    target.character.data={**deepcopy(target.character.data),'health':{'current':700,'max':700,'effects':[]}}
+    targets={}
+    for direction,x,y in [(1,8,5),(2,7,4),(3,6,5),(4,7,6)]:
+        sheet=LobbyCharacter(lobby_id=actor.character.lobby_id,owner_id=actor.character.owner_id,
+            name='Направление '+str(direction),data=deepcopy(target.character.data))
+        db.session.add(sheet);db.session.flush()
+        person=LocationCharacter(location_id=actor.location_id,character_id=sheet.id,pos_x=x,pos_y=y)
+        db.session.add(person);db.session.flush();targets[direction]=person.character_id
+    db.session.commit()
+    chosen=[]
+    monkeypatch.setattr('app.services.missed_shots.random',SimpleNamespace(randint=lambda *a:value))
+    monkeypatch.setattr(CombatService,'_resolve_attack',lambda person,*a,**kw:chosen.append(person.character_id) or {'damage':7})
+    results=[{'hit':False,'target_character_id':target.character_id}]
+    resolve(actor,{'weapon_index':0},results)
+    assert chosen==([targets[value]] if value<=4 else [])
+    assert results[0]['accidental_shot']['roll']==value
+
+
+@pytest.mark.parametrize('decline',[False,True])
+def test_partial_burst_rerolls_only_misses_without_repeating_paid_hits(grenade_game,monkeypatch,decline):
+    from types import SimpleNamespace
+    actor,target=grenade_game['actor_location'],grenade_game['target_location']
+    state=LocationCombatState.query.filter_by(location_id=actor.location_id).one()
+    target.pos_x,target.pos_y=7.1,5.2
+    target.facing_x,target.facing_y=-1,0
+    target.character.data={**deepcopy(target.character.data),'health':{'current':700,'max':700,'effects':[]}}
+    data=deepcopy(actor.character.data)
+    CombatService._must_do_usage_profile(data,state)['usage']['used']=0
+    data['weapons']=[{'id':'retry-burst','category':'weapon','subcategory':'Штурмовые винтовки',
+        'accuracy':0,'ergonomics':100,'range':20,'ammo':6,'durability':100,
+        'fireModes':{'supports_burst':True,'burst_size':3,'single_shot_options':[1]},
+        'attributes':{'damage':10,'armor_piercing':100,'range':20,'min_strength':0}}]
+    actor.character.data=data;actor.drawn_weapon_index=0;db.session.commit()
+    values=iter([20,10,2,2]+[20]*60)
+    monkeypatch.setattr('app.services.combat.random.randint',lambda low,high:next(values) if high==20 else high)
+    monkeypatch.setattr('app.services.missed_shots.random',SimpleNamespace(randint=lambda *a:6))
+    first=CombatService.perform_action(actor.location_id,grenade_game['lobby'].gm_id,actor.id,'attack',
+        weapon_index=0,fire_mode='burst',shot_count=3,volley_count=1,action_points=3,
+        target_character_id=target.character_id)
+    assert 0<first['attack']['hits']<3
+    missed=[hit['shot_number'] for hit in first['attack']['results'] if not hit['hit']]
+    retry=actor.character.data['health']['combatMeta']['mustDoRetry']
+    assert len(retry['retry_shots'])==len(missed)
+    after_hp=target.character.data['health']['current'];after_ap=actor.action_points_current
+    result=CombatService.perform_action(actor.location_id,grenade_game['lobby'].gm_id,actor.id,'must_do_it',
+        attribute_choice={'retry_id':retry['id'],'decline':decline})
+    assert actor.action_points_current==after_ap and actor.character.data['weapons'][0]['ammo']==3
+    assert len(result['attack']['results'])==len(missed)
+    assert [hit['shot_number'] for hit in result['attack']['results']]==missed
+    assert (target.character.data['health']['current']<after_hp)==(not decline)
+
+
+def test_custom_grenades_keep_catalog_fuse_and_apply_authored_stats():
+    from app.services.improvised_explosives import fragile_item
+
+    regular = {'name': 'Учебная граната', 'category': 'grenade', 'attributes': {
+        'explosive_key': 'rgd5', 'explosive_profile': {'radius': 3, 'fragment': 100},
+    }}
+    profile = CombatService._explosive_profile(regular)
+    assert profile['fuse'] == 'round'
+    assert profile['projectile_range'] is None
+    assert profile['radius'] == 3
+    assert profile['fragment'] == 100
+    assert not fragile_item(regular)
+    assert fragile_item({**regular, 'attributes': {'explosive_key': 'improvised_bomb'}})

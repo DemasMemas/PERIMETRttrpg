@@ -46,11 +46,12 @@ test('leaving a model does not close the interaction menu, and selecting an acti
 test('hovering another valid target swaps the open interaction menu', () => {
     const start = source.indexOf('    const onMouseMove = (e) => {',
         source.indexOf('function setupCharacterDragging()'));
-    const end = source.indexOf('    const onMouseMoveProfiled = (event) => {', start);
+    const end = source.indexOf('    const runMouseMove = event => {', start);
     assert.ok(start >= 0 && end > start);
     const opened = [];
     const context = vm.createContext({
-        isDraggingCharacter: true,
+        isDraggingCharacter: false, locationCameraKeys: new Set(), window: {},
+        firstPersonView: null, recheckLocationHover() {}, characterHoverPointer: null,
         armedMoveCharacterId: null,
         pendingFacingSelection: null,
         pendingCharacterPlacement:null,
@@ -66,6 +67,7 @@ test('hovering another valid target swaps the open interaction menu', () => {
         showGrenadeInteractionAtPointer: () => false,
         getCharacterAtScreen: x => [10, 20].includes(x)
             ? { userData: { characterId: x === 10 ? 2 : 3 } } : null,
+        setHoveredCharacter() {},
         canInteractWithCharacter: () => true,
         clearTerrainClimbTarget() {}, showTerrainClimbMenu() {},
         showCharacterInteractionMenu: (_x, _y, id) => {
@@ -75,8 +77,7 @@ test('hovering another valid target swaps the open interaction menu', () => {
         },
         getLocationObjectAtScreen: x => x === 30
             ? { userData: { locationObject: { id: 4 } } } : null,
-        getStructureActions: () => ['open'],
-        isStructureActionAllowed: () => true,
+        getStructureMenuEntries: () => [{ actionKey: 'open', allowed: true }],
         showStructureActionMenu: () => {
             opened.push('structure:4');
             context.structureActionMenuState = { objectId: 4 };

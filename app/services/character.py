@@ -13,18 +13,18 @@ from app.services.inventory import normalize_inventory_ammo_stacks
 from app.services.effects import normalize_effect_list, sync_health_derived_statuses
 from app.services.character_merge import clean_snapshot, merge_sheet_data
 from app.services.character_appearance import public_character_appearance
-from app.services.character_roles import follows_world_time
+from app.services.character_roles import follows_world_time, is_mutant, is_npc
 
 logger = logging.getLogger(__name__)
 
 
-def _preserve_intoxication_status(current_data, incoming_data, *, is_gm=True):
+def _preserve_intoxication_status(current_data, incoming_data, *, is_gm=True, character=None):
     from app.services.item_controllers import preserve as preserve_controllers
     preserve_controllers(current_data,incoming_data)
     from app.services.flamethrower import preserve as preserve_flame_resources
     preserve_flame_resources(current_data,incoming_data)
     from app.services.equipment_modifications import preserve as preserve_modifications
-    preserve_modifications(current_data,incoming_data,is_gm=is_gm)
+    preserve_modifications(current_data,incoming_data,is_gm=is_gm,character=character)
     from app.services.belt_attachments import preserve as preserve_belt_attachments
     preserve_belt_attachments(current_data,incoming_data)
     from app.services.crafting import preserve as preserve_crafting
@@ -428,6 +428,8 @@ class CharacterService:
         CharacterService.require_membership(lobby_id, owner_id)
 
         character_data = clean_snapshot(data or {})
+        from app.services.lobby_template_versions import bind_item_versions
+        bind_item_versions({}, character_data, lobby_id)
         if 'creationRequest' in character_data:
             from app.services.character_creation import build_character
             character_data = build_character(name, character_data['creationRequest'])
@@ -456,6 +458,10 @@ class CharacterService:
         normalize_character_masks(character_data)
         from app.services.weapon_catalog import normalize_character_weapons
         normalize_character_weapons(character_data)
+        from app.services.vest_equipment import validate_vest
+        validate_vest({}, character_data, lobby_id)
+        from app.services.equipment_passives import validate_glasses
+        validate_glasses(character_data)
         from app.services.character_creation import validate_trait_selection
         validate_trait_selection({},character_data)
         from app.services.character_traits import sync_pocket_capacity
@@ -495,7 +501,7 @@ class CharacterService:
         return character
 
     @staticmethod
-    def update_character(character_id, user_id, updates, *, commit=True):
+    def update_character(character_id, user_id, updates, *, commit=True, template_import=False):
         """Validate and save a sheet identically for HTTP and Socket.IO."""
         character = LobbyCharacter.query.get(character_id)
         if not character:
@@ -504,9 +510,14 @@ class CharacterService:
         CharacterService.check_access(character, user_id, edit=True)
         lobby = Lobby.query.get(character.lobby_id)
         is_gm = lobby.gm_id == user_id
-        allowed = {'name', 'data', 'visible_to', 'editable_to', '_manual_fields', '_save_id', '_base_data'}
+        allowed = {'name', 'data', 'visible_to', 'editable_to', 'time_active', '_manual_fields', '_save_id', '_base_data'}
         if not isinstance(updates, dict) or set(updates) - allowed:
             raise ValidationError("Unsupported character fields")
+        if 'time_active' in updates:
+            if not is_gm:
+                raise PermissionDenied('Активность НПС во времени меняет ГМ')
+            if type(updates['time_active']) is not bool or not is_npc(character) or is_mutant(character):
+                raise ValidationError('Укажите активность во времени в листе НПС')
         if 'data' in updates and not isinstance(updates['data'], dict):
             raise ValidationError("Character data must be an object")
         if '_base_data' in updates and not isinstance(updates['_base_data'], dict):
@@ -546,7 +557,13 @@ class CharacterService:
                 base_data = clean_snapshot(updates['_base_data'])
                 preserve_action_payment(character.data, base_data)
                 character_data = merge_sheet_data(base_data, character_data, character.data)
+            appearance = character_data.get('appearance')
+            if isinstance(appearance, dict) and 'emblems' in appearance:
+                from app.services.character_appearance import clean_emblems
+                appearance['emblems'] = clean_emblems(appearance['emblems'])
             from app.services.world_factions import preserve_assignment
+            from app.services.lobby_template_versions import bind_item_versions
+            bind_item_versions({} if template_import else character.data, character_data, character.lobby_id)
             preserve_assignment(character.data,character_data)
             _preserve_server_medical_retry(character.data, character_data)
             _preserve_server_zombification(character.data,character_data)
@@ -602,13 +619,20 @@ class CharacterService:
             # Нормализация предметов не должна менять внутренний снимок процедуры.
             _preserve_server_medical_retry(character.data, character_data)
             _preserve_server_zombification(character.data,character_data)
-            _preserve_intoxication_status(character.data, character_data, is_gm=is_gm)
+            _preserve_intoxication_status(character.data, character_data, is_gm=is_gm, character=character)
             from app.services.liquid_containers import preserve_and_validate
             preserve_and_validate(character.data, character_data)
-            from app.services.equipment_modifications import validate_belt_pouches, validate_visor_mounts
+            from app.services.equipment_modifications import validate_belt_pouches, validate_helmet_light_mounts, validate_visor_mounts
+            from app.services.portable_lights import validate_worn_headlamp
+            from app.services.vest_equipment import validate_vest
             validate_belt_pouches(character.data,character_data,character.lobby_id)
+            validate_vest(character.data, character_data, character.lobby_id)
             validate_visor_mounts(character.data, character_data)
+            validate_helmet_light_mounts(character.data, character_data)
+            validate_worn_headlamp(character.data, character_data)
             incoming_health = character_data.get('health') or {}
+            from app.services.effects import preserve_critical_exhaustion
+            preserve_critical_exhaustion(character.data.get('health') or {}, incoming_health)
             try:
                 old_intoxication = float((character.data.get('health') or {}).get('intoxication') or 0)
                 new_intoxication = float(incoming_health.get('intoxication') or 0)
@@ -626,6 +650,12 @@ class CharacterService:
             character.data = character_data
         if 'name' in updates:
             character.name = updates['name']
+        if 'time_active' in updates:
+            character.time_active = updates['time_active']
+            basic = character.data.get('basic')
+            if not character.time_active and isinstance(basic, dict) and basic.get('can_join_group') is True:
+                character.data = deepcopy(character.data)
+                character.data['basic'].pop('can_join_group')
         if access is not None:
             character.visible_to, character.editable_to = access
         if commit:

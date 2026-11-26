@@ -6,24 +6,32 @@ import {createPdaAccessView} from './pdaAccessView.js';
 import {bookTitle,createBookCard} from './pdaBookFile.js';
 import {createPdaWipeControl} from './pdaWipeControl.js';
 import { animatePanelEntry } from './panelMotion.js';
+import { getSocket } from './socketHandlers.js';
+import { createPdaStorageView, pdaDateTime } from './pdaStorageView.js';
+import { pdaModificationGuide } from './pdaModificationGuide.js';
+import { createPdaNotesView } from './pdaNotesView.js';
 
 const sections = [
+    ['home', 'Аккаунт', ''],
     ['chat', 'Общий чат', 'Сообщения участников Зоны'],
     ['contacts', 'Контакты', 'Люди и каналы связи'],
     ['instruments', 'Показания приборов', 'Мини-осциллограф'],
-    ['charges', 'Заряды', 'Дистанционные взрыватели'],
-    ['access', 'Подключения', 'Кабельное и дистанционное управление'],
-    ['gallery', 'Галерея', 'Фото, видео и аудио'],
-    ['files', 'Файлы', 'Электронные книги'],
-    ['notes', 'Заметки', 'Личные записи'],
-    ['map', 'Метки на карте', 'Сохранённые координаты'],
-    ['sos', 'SOS', 'Экстренный сигнал'],
-    ['alarm', 'Будильник', 'Напоминания по времени'],
-    ['clock', 'Часы', 'Игровое время'],
-    ['quests', 'Активные задания', 'Текущие поручения'],
-    ['guide', 'Справочник', 'Сведения о Зоне'],
+    ['access', 'Подключения', ''],
+    ['gallery', 'Галерея', 'Снимки с камеры КПК'],
+    ['files', 'Файлы', ''],
+    ['map', 'Метки на карте', 'Координаты глобальной карты'],
+    ['guide', 'Справочник', 'Как пользоваться модификациями КПК'],
     ['mods', 'Модификации', 'Установленные возможности'],
 ];
+
+let pdaUsageRequest = Promise.resolve();
+function sendPdaUsage(socket, payload) {
+    const connection = socket.id;
+    pdaUsageRequest = pdaUsageRequest.then(() => new Promise(resolve => {
+        if (!socket.connected || socket.id !== connection) return resolve();
+        socket.timeout(2500).emit('pda_shell_open', payload, () => resolve());
+    }));
+}
 
 function powerState(item) {
     const saved = item?.pdaState || {};
@@ -42,7 +50,7 @@ export function openPdaShell({ item, findItem, getData, operate, canEdit, charac
             <div class="pda-shell-bezel">
                 <div class="pda-shell-brand"><span class="pda-shell-light"></span> PERIMETR / КПК <span class="pda-shell-model">ZOKIA HIKING PHONE</span></div>
                 <div class="pda-shell-screen">
-                    <header class="pda-shell-header"><div><strong data-pda-heading>Главная</strong></div><div class="pda-shell-power"><span data-pda-status></span><button type="button" data-pda-power aria-label="Переключить питание"></button></div></header>
+                    <header class="pda-shell-header"><div><strong data-pda-heading>Главная</strong></div><div class="pda-shell-power"><time data-pda-time></time><span data-pda-status></span><button type="button" data-pda-power aria-label="Переключить питание"></button></div></header>
                     <div class="pda-shell-content"><nav class="pda-shell-nav" aria-label="Разделы КПК"></nav><main class="pda-shell-main" data-pda-content></main></div>
                     <footer class="pda-shell-footer"><button type="button" class="pda-shell-account" data-pda-account></button><span data-pda-charge></span></footer>
                 </div>
@@ -58,6 +66,7 @@ export function openPdaShell({ item, findItem, getData, operate, canEdit, charac
     let selected = 'home';
     function selectSection(id) {
         const changed = selected !== id;
+        if (changed && id === 'access') chargeView = null;
         selected = id;
         render();
         if (changed) animatePanelEntry(content);
@@ -69,7 +78,26 @@ export function openPdaShell({ item, findItem, getData, operate, canEdit, charac
     let selectedTool = '';
     let networkView=null;
     let accessView=null;
+    let storageView=null;
+    let connectionCategory = 'devices';
+    let chargeView;
     let pdaQuote = null;
+    const socket = getSocket();
+    const locationId = Number(window.currentLocationId);
+    let announcedItem;
+    function announceUse() {
+        if (!socket?.connected || !canEdit || !locationId || Number(window.currentLocationId) !== locationId
+            || !item.id || announcedItem === item.id) return;
+        announcedItem = item.id;
+        sendPdaUsage(socket, {
+            open: true, location_id: locationId, character_id: Number(characterId), item_id: item.id,
+        });
+    }
+    const onJoinLocation = () => {
+        announcedItem = undefined;
+        announceUse();
+    };
+    socket?.on('joined_location', onJoinLocation);
     let accountSnapshot = null;
     let accountLoading = true;
     let accountError = '';
@@ -81,9 +109,17 @@ export function openPdaShell({ item, findItem, getData, operate, canEdit, charac
         const source=findItem(item.id);if(!source)throw Error('КПК перемещён. Откройте его заново.');
         return {item_path:source.path,item_id:source.item.id};
     };
+    const refreshClock = () => {
+        modal.querySelector('[data-pda-time]').textContent = pdaDateTime(window.lobbyGameDay, window.lobbyGameTimeMinutes);
+    };
+    const notesView = createPdaNotesView({change: async ({operation,...payload}) => {
+        const response = await Server.changePdaAccount(characterId, operation, {...accountSelection(),...payload});
+        accountSnapshot = response;
+        return response.note_files;
+    }});
 
     async function loadAccount() {
-        try { accountSnapshot = await Server.getPdaAccount(characterId,accountSelection()); }
+        try { accountSnapshot = await Server.getPdaAccount(characterId,{...accountSelection(),note_files:selected==='files'}); }
         catch (error) { showNotification(error.message, 'system'); }
         finally { accountLoading = false; if (modal.isConnected) render(); }
     }
@@ -102,7 +138,10 @@ export function openPdaShell({ item, findItem, getData, operate, canEdit, charac
                 accountSnapshot=await Server.getPdaAccount(characterId,accountSelection());
             }else accountSnapshot = await Server.changePdaAccount(characterId, operation, {...accountSelection(),...payload});
             if(accountSnapshot.data)await onSaved?.(accountSnapshot.data);
-            if(['login','register','logout','switch_profile'].includes(operation)){networkView?.close();networkView=null;accountDraft.password='';}
+            if(['login','register','logout','switch_profile','detach_heartbeat','recover_group'].includes(operation)){
+                networkView?.close();networkView=null;accountDraft.password='';
+            }
+            if (operation === 'recover_group') accountMessage = 'КПК разблокирован. Вход выполнен.';
             if(operation==='switch_profile')accountDraft.login='';
             if (operation === 'login' || operation === 'register') {
                 accountDraft.password = '';
@@ -150,15 +189,20 @@ export function openPdaShell({ item, findItem, getData, operate, canEdit, charac
     function render() {
         const current = findItem(item.id)?.item || item;
         if(!item.id&&current.id)item.id=current.id;
+        announceUse();
         const state = powerState(current);
+        refreshClock();
+        const heartbeat = accountSnapshot?.heartbeat;
+        const locked = heartbeat && heartbeat.status !== 'attached';
+        if (locked) selected = 'home';
         networkView?.setActive(state.on&&['chat','contacts','instruments'].includes(selected),selected);
-        accessView?.setActive(state.on&&selected==='access');
+        accessView?.setActive(state.on&&selected==='access'&&connectionCategory==='devices');
         const power = modal.querySelector('[data-pda-power]');
         const accountButton = modal.querySelector('[data-pda-account]');
         const guestName = getData()?.basic?.name || getData()?.name || 'Персонаж';
         accountButton.textContent = accountSnapshot?.account
             ? `АККАУНТ: ${accountSnapshot.account.login}`
-            : `АККАУНТ: ${guestName} (гость)${canEdit ? ' · Войти' : ''}`;
+            : locked ? 'КПК ЗАБЛОКИРОВАН' : `АККАУНТ: ${guestName} (гость)${canEdit ? ' · Войти' : ''}`;
         accountButton.disabled = !state.on;
         accountButton.onclick = () => selectSection('home');
         modal.querySelector('[data-pda-status]').textContent = state.broken?'НЕИСПРАВЕН':state.on ? 'ВКЛЮЧЁН' : 'ВЫКЛЮЧЕН';
@@ -167,6 +211,7 @@ export function openPdaShell({ item, findItem, getData, operate, canEdit, charac
         power.disabled = busy || !canEdit || state.broken || (!state.on && state.charge <= 0);
         nav.replaceChildren();
         for (const [id, label] of sections) {
+            if (locked) continue;
             if(id==='instruments'&&!(current.modifications||[]).some(mod=>mod.ruleId==='pda-b6'))continue;
             const button = document.createElement('button');
             button.type = 'button';
@@ -175,7 +220,8 @@ export function openPdaShell({ item, findItem, getData, operate, canEdit, charac
             button.disabled = !state.on;
             button.onclick = () => {
                 selectSection(id);
-                if (id === 'files' || id === 'mods') void loadFiles();
+                if (['files','mods','guide'].includes(id)) void loadFiles();
+                if (id === 'files') void loadAccount();
             };
             nav.append(button);
         }
@@ -206,7 +252,18 @@ export function openPdaShell({ item, findItem, getData, operate, canEdit, charac
         hold.textContent=holding?'Убрать КПК':'Взять КПК в руку';hold.disabled=busy||!canEdit;
         hold.onclick=async()=>{
             const source=findItem(item.id);if(!source||busy)return;busy=true;render();
-            try{await operate({operation:holding?'pda_stow':'pda_hold',path:source.path,source_id:source.item.id});}
+            try{
+                const { combat, lights } = await Server.getPortableLights(characterId);
+                if (!modal.isConnected) return;
+                if (combat) {
+                    if (!combat.is_current_turn) throw new Error('Управлять КПК можно только в свой ход');
+                    const price = holding ? 1 : lights.find(light => light.id === source.item.id)?.hand_action_points;
+                    if (!Number.isFinite(price)) throw new Error('КПК недоступен. Проверьте, где он лежит');
+                    if (!window.confirm(`${holding ? 'Убрать КПК' : 'Взять КПК в руку'} за ${price} ОД?`)) return;
+                }
+                await operate({operation:holding?'pda_stow':'pda_hold',path:source.path,source_id:source.item.id});
+                if (holding && !getData()?.health?.combatMeta?.heldPda) close();
+            } catch (error) { showNotification(error.message, 'system'); }
             finally{busy=false;if(modal.isConnected)render();}
         };
         modal.querySelector('.pda-shell-footer').append(hold);
@@ -233,11 +290,40 @@ export function openPdaShell({ item, findItem, getData, operate, canEdit, charac
             return;
         }
         if (selected === 'home') {
-            heading.textContent = 'Главная';
-            const lead = document.createElement('p');
-            lead.className = 'pda-shell-lead';
-            lead.textContent = 'Добро пожаловать!';
-            content.append(lead);
+            heading.textContent = locked ? 'КПК заблокирован' : 'Аккаунт';
+            if (locked) {
+                const status = document.createElement('p');
+                status.textContent = heartbeat.status === 'detached'
+                    ? 'Датчик отсоединён. Сеанс владельца завершён.'
+                    : heartbeat.group_recovery ? 'Для восстановления нужен код группировки владельца.'
+                        : 'Владелец признан мёртвым. Аккаунт защищён от взлома.';
+                content.append(status);
+                if (heartbeat.status === 'detached' && canEdit) {
+                    const button = document.createElement('button');
+                    button.className = 'btn btn-secondary';
+                    button.textContent = 'Признать владельца мёртвым';
+                    button.disabled = busy;
+                    button.onclick = () => accountAction('confirm_death');
+                    content.append(button);
+                }
+                if (heartbeat.group_recovery && canEdit) {
+                    const form = document.createElement('form');
+                    const field = document.createElement('input');
+                    field.type = 'password';
+                    field.className = 'form-control';
+                    field.setAttribute('aria-label', 'Код группировки');
+                    field.placeholder = 'Код группировки';
+                    field.autocomplete = 'off';
+                    const submit = document.createElement('button');
+                    submit.className = 'btn btn-primary';
+                    submit.textContent = 'Разблокировать КПК';
+                    submit.disabled = busy;
+                    form.append(field, submit);
+                    form.onsubmit = event => { event.preventDefault(); void accountAction('recover_group', { code: field.value }); };
+                    content.append(form);
+                    return;
+                }
+            }
             if (accountLoading) {
                 const loading = document.createElement('p');
                 loading.textContent = 'Загрузка аккаунта…';
@@ -253,6 +339,17 @@ export function openPdaShell({ item, findItem, getData, operate, canEdit, charac
                 const name = document.createElement('p');
                 name.textContent = `Аккаунт: ${accountSnapshot.account.login}`;
                 content.append(name);
+                const label = document.createElement('label');
+                label.className = 'pda-account-field';
+                const group = document.createElement('select');
+                group.className = 'form-control';
+                group.add(new Option('Одиночка', ''));
+                for (const option of accountSnapshot.groups || []) group.add(new Option(option.name, option.id));
+                group.value = accountSnapshot.account.group_id || '';
+                group.disabled = !canEdit || busy;
+                group.onchange = () => accountAction('set_group', { group_id: group.value || null });
+                label.append('Группировка аккаунта', group);
+                content.append(label);
                 if (canEdit) {
                     const logout = document.createElement('button');
                     logout.type = 'button';
@@ -261,8 +358,17 @@ export function openPdaShell({ item, findItem, getData, operate, canEdit, charac
                     logout.disabled = busy;
                     logout.onclick = () => accountAction('logout');
                     content.append(logout);
+                    if (heartbeat?.status === 'attached') {
+                        const detach = document.createElement('button');
+                        detach.className = 'btn btn-secondary';
+                        detach.textContent = 'Отсоединить датчик';
+                        detach.disabled = busy;
+                        detach.onclick = () => accountAction('detach_heartbeat');
+                        content.append(detach);
+                    }
                 }
             } else if (canEdit) {
+                if (locked) accountMode = 'login';
                 const title = document.createElement('h3');
                 title.className = 'pda-account-title';
                 title.textContent = accountMode === 'register' ? 'Регистрация' : 'Вход в аккаунт';
@@ -350,52 +456,51 @@ export function openPdaShell({ item, findItem, getData, operate, canEdit, charac
                 switchButton.disabled = busy;
                 switchButton.onclick = () => { accountMode = accountMode === 'register' ? 'login' : 'register'; accountError = ''; render(); };
                 switcher.append(switchButton);
-                content.append(switcher);
+                if (!locked) content.append(switcher);
             }
             return;
         }
         const section = sections.find(([id]) => id === selected);
         heading.textContent = section[1];
-        const lead = document.createElement('p');
-        lead.className = 'pda-shell-lead';
-        lead.textContent = section[2];
-        content.append(lead);
-        if (selected === 'notes') {
-            if (accountLoading) {
-                content.append(document.createTextNode('Загрузка аккаунта…'));
-            } else if (!accountSnapshot?.account) {
-                const hint = document.createElement('p');
-                hint.textContent = 'Войдите в аккаунт, чтобы сохранять заметки и читать их с другого КПК в этом мире.';
-                const login = document.createElement('button');
-                login.type = 'button';
-                login.className = 'btn btn-secondary';
-                login.textContent = 'Войти в аккаунт';
-                login.onclick = () => { selected = 'home'; render(); };
-                content.append(hint, login);
-            } else {
-                const account = document.createElement('p');
-                account.textContent = `Аккаунт: ${accountSnapshot.account.login}`;
-                const notes = document.createElement('textarea');
-                notes.className = 'form-control pda-account-notes';
-                notes.setAttribute('aria-label', 'Заметки аккаунта КПК');
-                notes.maxLength = 10000;
-                notes.value = accountSnapshot.account.notes || '';
-                notes.readOnly = !canEdit;
-                content.append(account, notes);
-                if (canEdit) {
-                    const save = document.createElement('button');
-                    save.type = 'button';
-                    save.className = 'btn btn-secondary';
-                    save.textContent = 'Сохранить заметки';
-                    save.disabled = busy;
-                    save.onclick = () => accountAction('save_notes', { notes: notes.value });
-                    content.append(save);
-                }
+        if (section[2]) {
+            const lead = document.createElement('p');
+            lead.className = 'pda-shell-lead';
+            lead.textContent = section[2];
+            content.append(lead);
+        }
+        if (selected === 'access') {
+            const categories = document.createElement('nav');
+            categories.className = 'pda-access-tabs';
+            categories.setAttribute('aria-label', 'Категории подключений');
+            for (const [value, label] of [['devices','Подключения к КПК'],['charges','Дистанционные заряды']]) {
+                const button = document.createElement('button');
+                button.type = 'button';
+                button.className = `btn btn-secondary${value === connectionCategory ? ' active' : ''}`;
+                button.textContent = label;
+                button.setAttribute('aria-current', String(value === connectionCategory));
+                button.onclick = () => {
+                    if (value !== connectionCategory) chargeView = null;
+                    connectionCategory = value;
+                    render();
+                };
+                categories.append(button);
             }
-        } else if (selected === 'access') {
-            if(!accessView)accessView=createPdaAccessView({characterId,selection:accountSelection,onSaved,canEdit,getData});
-            content.append(accessView.element);accessView.setActive(true);
+            content.append(categories);
+            if (connectionCategory === 'devices') {
+                accessView ||= createPdaAccessView({characterId,selection:accountSelection,onSaved,canEdit,getData});
+                content.append(accessView.element);
+                accessView.setActive(true);
+            } else {
+                if (!chargeView) {
+                    chargeView = document.createElement('section');
+                    content.append(chargeView);
+                    renderRemoteCharges(chargeView,{characterId,selection:()=>({...accountSelection(),
+                        ...(window.isLocationActive?{location_id:window.currentLocationId}:{})}),onSaved});
+                } else content.append(chargeView);
+            }
         } else if (selected === 'files') {
+            notesView.show(accountSnapshot?.account?.id, accountSnapshot?.note_files, canEdit);
+            content.append(notesView.element);
             if (!filesSnapshot || filesLoading) {
                 const message = document.createElement('p');
                 message.textContent = 'Загрузка файлов…';
@@ -507,24 +612,41 @@ export function openPdaShell({ item, findItem, getData, operate, canEdit, charac
                     content.append(row);
                 }
             }
-        } else if(selected==='chat'||selected==='contacts'||selected==='instruments'){
-            heading.textContent=selected==='chat'?'Радиосвязь':selected==='instruments'?'Показания приборов':'Контакты';
+        } else if (['chat','contacts','instruments'].includes(selected)) {
+            if (selected === 'chat') heading.textContent = 'Радиосвязь';
             networkView ||= createPdaNetworkView({characterId,findSource:()=>findItem(item.id),getData,operateHardware:operate,canEdit});
             content.append(networkView.element);networkView.setActive(true,selected);
-        } else if(selected==='charges'){
-            heading.textContent='Заряды';
-            renderRemoteCharges(content,{characterId,selection:()=>{const source=findItem(item.id);return {
-                item_path:source?.path,item_id:source?.item.id,...(window.isLocationActive?{location_id:window.currentLocationId}:{})};},onSaved});
+        } else if (selected === 'gallery' || selected === 'map') {
+            storageView ||= createPdaStorageView({characterId, selection:accountSelection, canEdit});
+            content.append(storageView.element);
+            storageView.show(selected);
+        } else if (selected === 'guide') {
+            if (!filesSnapshot) return;
+            for (const rule of filesSnapshot.catalog.modifications.filter(rule => rule.kind === 'pda')) {
+                const entry = document.createElement('details');
+                entry.className = 'pda-guide-entry';
+                const title = document.createElement('summary');
+                title.textContent = rule.name;
+                const instruction = document.createElement('p');
+                instruction.textContent = pdaModificationGuide[rule.id] || rule.description;
+                entry.append(title, instruction);
+                content.append(entry);
+            }
         } else if (selected === 'mods') {
-            const recorded = (current.modifications || []).filter(mod => mod?.ruleId);
-            if(canEdit&&recorded.some(mod=>mod.ruleId==='pda-b14'))content.append(createPdaWipeControl({disabled:busy,hasProfiles:recorded.some(mod=>mod.ruleId==='pda-b15'),onWipe:async()=>{
+            const recorded = (current.modifications || []).filter(mod => mod?.ruleId).map(mod => mod.ruleId === 'pda-b14'
+                ? { ...mod, description: 'Удаляет контакты и личные переписки текущего аккаунта, затем исчезает из КПК.' } : mod);
+            if (!recorded.some(mod => mod.ruleId === 'pda-heartbeat')) {
+                recorded.push({ ruleId: 'pda-heartbeat', name: 'Датчик сердцебиения',
+                    description: 'Блокирует КПК при смерти носителя или отсоединении датчика.' });
+            }
+            if(canEdit&&recorded.some(mod=>mod.ruleId==='pda-b14'))content.append(createPdaWipeControl({disabled:busy,onWipe:async()=>{
                 const source=findItem(item.id);if(busy||!source)return;busy=true;render();
                 try{
                     await operate({operation:'pda_wipe',path:source.path,source_id:source.item.id});
                     networkView?.close();networkView=null;accessView?.close();accessView=null;
                     accountSnapshot=await Server.getPdaAccount(characterId,accountSelection());
-                    filesSnapshot=await Server.getCrafting(characterId);accountMessage='Данные КПК удалены.';
-                    showNotification('Данные КПК удалены','system');
+                    filesSnapshot=await Server.getCrafting(characterId);accountMessage='Контакты и личные переписки удалены.';
+                    showNotification('Контакты и личные переписки удалены','system');
                 }catch(error){showNotification(error.message,'system');}
                 finally{busy=false;if(modal.isConnected)render();}
             }}));
@@ -540,19 +662,28 @@ export function openPdaShell({ item, findItem, getData, operate, canEdit, charac
                 const revisedDescription = ['pda-b21', 'pda-b22'].includes(mod.ruleId)
                     ? filesSnapshot?.catalog?.modifications?.find(rule => rule.id === mod.ruleId)?.description
                     : null;
-                effect.textContent = revisedDescription || mod.description || 'Описание не указано';
+                effect.textContent = pdaModificationGuide[mod.ruleId] || revisedDescription || mod.description || 'Описание не указано';
                 entry.append(name, effect);
                 content.append(entry);
             }
-            if (!filesSnapshot || filesLoading) {
+            if (!filesSnapshot) {
                 const loading = document.createElement('p');
                 loading.textContent = 'Загрузка каталога улучшений…';
                 content.append(loading);
                 return;
             }
+            if (!filesSnapshot.can_install_pda_modifications || !canEdit) return;
             const job = filesSnapshot.state?.current;
             if (job?.kind === 'pda_modification') {
                 const status = document.createElement('p');
+                if (job.target_id !== current.id) {
+                    const workingDevice = findItem(job.target_id)?.item;
+                    status.textContent = workingDevice
+                        ? `Идёт установка на другой КПК: ${workingDevice.name || 'КПК'}.`
+                        : 'Идёт установка на КПК, которого сейчас нет в инвентаре.';
+                    content.append(status);
+                    return;
+                }
                 status.textContent = `${job.name}: ${job.remaining_seconds > 0
                     ? `осталось ${Math.ceil(job.remaining_seconds / 60)} мин игрового времени`
                     : 'установка готова к завершению'}`;
@@ -674,16 +805,17 @@ export function openPdaShell({ item, findItem, getData, operate, canEdit, charac
             busy = false;
             if (modal.isConnected) {
                 render();
-                if (selected === 'files') void loadFiles();
+                if (selected === 'files' || selected === 'mods') void loadFiles();
             }
         }
     };
     const onTimeUpdated = async () => {
+        if (modal.isConnected) refreshClock();
         if(!modal.isConnected||busy)return;
         try{
             const fresh=await Server.getCharacter(characterId);if(!modal.isConnected||busy)return;
             await onSaved?.(fresh.data);render();
-            if(selected==='files')void loadFiles();
+            if (selected === 'files' || selected === 'mods') void loadFiles();
         }catch(error){if(modal.isConnected)showNotification(error.message,'system');}
     };
     window.addEventListener('pda-game-time-updated', onTimeUpdated);
@@ -693,9 +825,20 @@ export function openPdaShell({ item, findItem, getData, operate, canEdit, charac
         if(!busy&&modal.isConnected)void loadAccount();
     };
     window.addEventListener('pda-access-updated',onAccessUpdated);
+    const onEscape = event => {
+        if (event.key !== 'Escape') return;
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        close();
+    };
     const close = () => {
+        window.removeEventListener('keydown', onEscape, true);
+        socket?.off('joined_location', onJoinLocation);
+        if (announcedItem && socket?.connected) sendPdaUsage(socket, { open: false });
+        announcedItem = undefined;
         networkView?.close();
         accessView?.close();
+        storageView?.close();
         window.removeEventListener('pda-game-time-updated', onTimeUpdated);
         window.removeEventListener('pda-access-updated',onAccessUpdated);
         modal.remove();
@@ -703,6 +846,7 @@ export function openPdaShell({ item, findItem, getData, operate, canEdit, charac
     modal.pdaClose = close;
     modal.querySelector('[data-pda-close]').onclick = close;
     modal.onclick = event => { if (event.target === modal) close(); };
+    window.addEventListener('keydown', onEscape, true);
     render();
     void loadAccount();
     return modal;

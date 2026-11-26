@@ -14,8 +14,20 @@ export function notifyCombatAttack(attack, notify) {
         const dice = Array.isArray(item.rolls) && item.rolls.length > 1
             ? `[${item.rolls.join(', ')}] → ${item.roll}`
             : String(item.roll);
+        if (item.cover_hit === true) {
+            const cover = item.cover_damage;
+            const durability = cover ? ` · ОЗ ${cover.hp}/${cover.max_hp}` : '';
+            const extra = (item.cover_continuation || []).map(impact =>
+                `«${impact.object_name}» ${impact.penetrated ? 'пробито' : 'остановило пулю'}`);
+            if (item.continuation_blocked_by_terrain) extra.push('пулю остановил рельеф');
+            const first = `попадание в «${item.target_name}»${item.cover_penetrated ? ', пробита' : ', остановила пулю'}${durability}`;
+            const label = item.rolls?.length > 1 ? `к20 ${dice}` : 'без проверки попадания';
+            return `${index + 1}: ${label} — ${[first, ...extra].join(' · ')}`;
+        }
+        if (item.blocked_by_terrain && !item.hit) return `${index + 1}: к20 ${dice} — пулю остановил рельеф`;
         const outcome = item.hit ? 'попадание' : 'промах';
-        return `${index + 1}: d20 ${dice}, СЛ ${item.difficulty} — ${outcome}`;
+        const difficulty = Number.isFinite(item.difficulty) ? `, СЛ ${item.difficulty}` : '';
+        return `${index + 1}: d20 ${dice}${difficulty} — ${outcome}`;
     }).join(' · ');
     const strength = attack.results[0]?.strength_requirement;
     const strengthText = strength?.accuracy_penalty
@@ -25,7 +37,9 @@ export function notifyCombatAttack(attack, notify) {
     const traumaCount = attack.results.flatMap(item => item.additional_traumas || []).length;
     const bleedingText = bleedingCount ? ` Кровотечения: ${bleedingCount}.` : '';
     const traumaText = traumaCount ? ` Доп. травмы: ${traumaCount}.` : '';
-    notify(`${rolls}. Итоговый урон: ${attack.damage_total || 0}.${bleedingText}${traumaText}${strengthText}`,
+    const onlyCover = attack.results.every(item => item.cover_hit === true && !item.target_behind_cover_result);
+    const damageText = onlyCover ? '' : ` Итоговый урон: ${attack.damage_total || 0}.`;
+    notify(`${rolls}.${damageText}${bleedingText}${traumaText}${strengthText}`,
         attack.results.some(item => item.hit) ? 'success' : 'system');
     return true;
 }

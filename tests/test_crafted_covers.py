@@ -63,7 +63,7 @@ def test_damage_survives_move_recovery_replay_and_redeployment(cover_game):
     backpack=pair['actor_character'].data['inventory']['backpack'];assert len(backpack)==1
     assert backpack[0]['id']==identity and backpack[0]['customLabel']=='Мой экземпляр'
     _,obj,_,_=call(pair,request(pair,operation_id='second-placement',item_path=['inventory','backpack',0],item_id=identity))
-    assert obj.properties['cover_hp']==600 and obj.properties['cover_physical_protection']==3
+    assert obj.properties['cover_hp']==600 and obj.properties['cover_physical_protection']==5
 
 
 def test_any_adjacent_controlled_character_can_recover_but_brick_cannot_move(cover_game):

@@ -193,10 +193,16 @@ export function mountLocationModel(group, asset, dimensions, onReady, onError) {
     };
     if (entry.scene) {
         try { attach(entry.scene); } catch (error) { fail(error); }
+        mount.ready = Promise.resolve();
     } else {
-        entry.promise.then(attach).catch(fail);
+        mount.ready = entry.promise.then(attach).catch(fail);
     }
     return true;
+}
+
+// Ожидание включает установку экземпляра и onReady, а не только загрузку общего GLB.
+export function whenLocationModelReady(group) {
+    return mounts.get(group)?.ready || Promise.resolve();
 }
 
 export function releaseLocationModel(group) {

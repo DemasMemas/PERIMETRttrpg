@@ -44,8 +44,17 @@ class LobbyCharacter(db.Model):
         if needs_clocks(data):
             data.setdefault('health',{})['effects']=sync_clocks(data)
         data['_artifact_profile'] = artifact_passive_profile(data)
+        data['_radiation_protection'] = CombatService.radiation_protection_profile(
+            data, artifact_profile=data['_artifact_profile'],
+        )
         from app.services.artifact_special import snapshot as artifact_special_snapshot
         data['_artifact_specials'] = artifact_special_snapshot(data)
+        data['_radiation_sickness'] = CombatService.radiation_sickness_profile(data)
+        from app.services.held_items import layout_snapshot
+        data['_hand_layout'] = layout_snapshot(data)
+        from app.services.body_transport import sheet_snapshot as body_transport_snapshot
+        data['_body_transport'] = body_transport_snapshot(self)
         data['_revision'] = self.revision
         data['_character_id'] = self.id
+        data['_time_active'] = self.time_active
         return data

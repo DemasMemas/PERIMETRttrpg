@@ -1,5 +1,51 @@
 // №228: формы ГМа, выбор текста и горячие клавиши после уровня воды.
 const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path');
+
+async function checkScaledLocationEditor(page) {
+    const accessible = selector => page.evaluate(`(() => {
+        const control = document.querySelector(${JSON.stringify(selector)});
+        if (!control?.checkVisibility()) return false;
+        const rect = control.getBoundingClientRect();
+        return control.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
+    })()`);
+    for (const scale of [1.25, 1.5]) {
+        const width = Math.floor(1280 / scale);
+        const height = Math.floor(720 / scale);
+        await page.call('Emulation.setDeviceMetricsOverride',{width,height,deviceScaleFactor:scale,mobile:false});
+        await page.evaluate(`(() => {
+            document.querySelector('#combat-status-panel').hidden = false;
+            window.selectLocationEditorTool('settings');
+            const panel = document.querySelector('#panel-tools > .panel-content');
+            panel.scrollTop = 0;
+            return true;
+        })()`);
+        const toolbar = '#panel-tools [data-location-tool="select"]';
+        // Put the battle panel over the first editor button to verify pointer priority.
+        const style = await page.evaluate(`(() => {
+            const battle = document.querySelector('#combat-status-panel');
+            const rect = document.querySelector(${JSON.stringify(toolbar)}).getBoundingClientRect();
+            const old = [battle.style.left,battle.style.top];
+            battle.style.left = rect.left + 'px';
+            battle.style.top = rect.top + 'px';
+            return old;
+        })()`);
+        try {
+            assert.ok(await accessible(toolbar), `Редактор доступен поверх панели боя при масштабе ${scale}`);
+            const save = '#panel-tools .location-scene-settings [data-save-environment]';
+            await page.evaluate(`document.querySelector(${JSON.stringify(save)}).scrollIntoView({block:'center'});true`);
+            assert.ok(await accessible(save), `Кнопка сохранения доступна после прокрутки при масштабе ${scale}`);
+        } finally {
+            await page.evaluate(`(() => {
+                const battle = document.querySelector('#combat-status-panel');
+                [battle.style.left,battle.style.top] = ${JSON.stringify(style)};
+                document.querySelector('#panel-tools > .panel-content').scrollTop = 0;
+                return true;
+            })()`);
+        }
+    }
+    await page.call('Emulation.setDeviceMetricsOverride',{width:1280,height:720,deviceScaleFactor:1,mobile:false});
+}
+
 module.exports=async({page,request,token,actor,lobby,safeSession})=>{
     assert.equal(process.env.VTT_SAFE_SCENARIO,'catalog');assert.ok(safeSession.verified);
     await page.evaluate("window.closeCharacterSheet();true");
@@ -64,7 +110,9 @@ module.exports=async({page,request,token,actor,lobby,safeSession})=>{
     const released=await page.evaluate("(()=>{const field=document.activeElement;return{tag:field.tagName,start:field.selectionStart,end:field.selectionEnd,dragging:Boolean(document.querySelector('[data-widget-identity].dragging'))}})()");
     fs.writeFileSync(path.join(safeSession.artifacts,'text-selection.json'),JSON.stringify({selected,released},null,2));
     assert.ok(released.tag==='INPUT'&&released.end>released.start&&!released.dragging,'Текст выделен, предмет не перетаскивается: '+JSON.stringify({selected,released}));
-    await page.evaluate("window.closeCharacterSheet();if(!window.locationEditMode)window.toggleEditMode();window.selectLocationEditorTool('height');true");
+    await page.evaluate("window.closeCharacterSheet();if(!window.locationEditMode)window.toggleEditMode();true");
+    await checkScaledLocationEditor(page);
+    await page.evaluate("window.selectLocationEditorTool('height');true");
     await page.until("document.getElementById('loc-water-level-mode')",'Уровень воды в редакторе');
     await page.evaluate("(async()=>{window.auditMap=(await import('/static/js/mapSceneContext.js')).getMapSceneContext();return true})()");
     for(const code of ['KeyW','KeyA','KeyS','KeyD']){
@@ -84,3 +132,4 @@ module.exports=async({page,request,token,actor,lobby,safeSession})=>{
     assert.equal(await page.evaluate('window.locationEditMode'),false,'E переключает редактор после списка уровня воды');
     console.log('Настольные формы: крафт, торговля/станки НПС, пулы добычи, группировки на четырёх размерах; мышь выделяет текст в инвентаре; WASD/Q/E работают после уровня воды.');
 };
+module.exports.checkScaledLocationEditor = checkScaledLocationEditor;

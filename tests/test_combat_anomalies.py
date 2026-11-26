@@ -144,6 +144,70 @@ def test_rain_only_amplifies_external_radiation(app):
     assert profile({'sun':{'enabled':False,'intensity':0}})['visual_awareness']==0
 
 
+@pytest.mark.parametrize('rain,indoors,multiplier,dose', [
+    (None, False, 1, 2.4),
+    (.5, False, 1.5, 3.6),
+    (.6, False, 2, 4.8),
+    (.6, True, 1, 2.4),
+])
+def test_location_tile_radiation_multiplies_weather_then_applies_percent(app, rain, indoors, multiplier, dose):
+    _, location, character, placed, _ = _combat_with_anomaly()
+    tiles = deepcopy(location.tiles_data)
+    tiles[2][1]['radiation'] = 4
+    location.tiles_data = tiles
+    location.lobby.weather_settings = {'rain': {'enabled': rain is not None, 'intensity': rain}}
+    character.data = {**character.data, 'equipment': {'armor': {'protection': {'radiation': 40}}}}
+    if indoors:
+        db.session.add(LocationObject(location_id=location.id, type='floor',
+            tile_x=1, tile_y=2, properties={'building_id': 'test-room'}))
+    db.session.flush()
+
+    result = CombatService._apply_location_end_turn_radiation(location, placed)
+
+    assert result['original_incoming'] == 4
+    assert result['weather_multiplier'] == multiplier
+    assert result['received'] == pytest.approx(dose)
+    assert character.data['health']['radiation'] == pytest.approx(dose)
+
+
+@pytest.mark.parametrize('protection,expected', [(0, 20), (50, 10), (100, 0)])
+def test_asset_radiation_combines_with_tile_and_respects_protection(app, protection, expected):
+    _, location, character, placed, _ = _combat_with_anomaly()
+    tiles = deepcopy(location.tiles_data)
+    tiles[2][1]['radiation'] = 2
+    tiles[2][1]['objects'].append({
+        'type': 'barrel', 'radiation_source': {'power': 3, 'radius': 0, 'width': .6, 'depth': .6},
+    })
+    location.tiles_data = tiles
+    for level, power in [(0, 5), (1, 10)]:
+        db.session.add(LocationObject(location_id=location.id, type='cover', tile_x=2, tile_y=2,
+            properties={'level': level, 'radiation_source': {'power': power, 'radius': 1, 'width': 1, 'depth': 3}}))
+    db.session.flush()
+    location.lobby.weather_settings = {'rain': {'enabled': True, 'intensity': .8}}
+    character.data = {**character.data, 'health': {**character.data['health'], 'radiation': 0},
+        'equipment': {'armor': {'protection': {'radiation': protection}}}}
+
+    assert CombatService._location_tile_radiation(location, 1, 2, level=1) == 12
+    assert CombatService._location_tile_radiation(location, 0, 2) == 0
+    result = CombatService._apply_location_end_turn_radiation(location, placed)
+    assert result['original_incoming'] == 10
+    assert result['received'] == expected
+    assert character.data['health']['radiation'] == expected
+
+
+@pytest.mark.parametrize('rain', [None, .5, .6])
+def test_radiation_anomaly_keeps_own_dose_in_all_weather(app, rain):
+    _, location, character, placed, _ = _combat_with_anomaly('zarosli')
+    location.lobby.weather_settings = {'rain': {'enabled': rain is not None, 'intensity': rain}}
+    character.data = {**character.data, 'equipment': {'armor': {'protection': {'radiation': 40}}}}
+
+    result = CombatService._apply_anomaly_exposure(placed, {'key': 'zarosli'})['radiation']
+
+    assert result['weather_multiplier'] == 1
+    assert result['incoming'] == 10
+    assert result['received'] == 6
+
+
 @pytest.mark.parametrize('indoors',[False,True])
 def test_character_sheet_skill_check_applies_weather_and_explains_it(app,client,indoors):
     user,location,actor,placed,_=_combat_with_anomaly()

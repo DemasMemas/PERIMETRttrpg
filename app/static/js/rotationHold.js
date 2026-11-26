@@ -1,4 +1,6 @@
-// Удержание не зависит от автоповтора ОС; короткое нажатие остаётся у вызывающего кода.
+// Одиночный шаг применяется при отпускании короткого нажатия.
+const HOLD_DELAY = 180;
+
 export function createRotationHold({ now, requestFrame, cancelFrame, allowed = () => true }) {
     let held = null, frame = null;
     const stop = (commit = false) => {
@@ -12,7 +14,7 @@ export function createRotationHold({ now, requestFrame, cancelFrame, allowed = (
         frame = null;
         const state = held;
         if (!state || !allowed() || state.context() !== state.identity) { stop(); return; }
-        const elapsed = Math.max(0, Math.min(50, time - Math.max(state.last, state.begin + 180)));
+        const elapsed = Math.max(0, Math.min(50, time - Math.max(state.last, state.begin + HOLD_DELAY)));
         state.last = time;
         if (elapsed && state.rotate(state.direction, elapsed * 90 / 1000 / 15) === false) { stop(); return; }
         if (held === state) frame = requestFrame(tick);
@@ -28,7 +30,13 @@ export function createRotationHold({ now, requestFrame, cancelFrame, allowed = (
                 rotate, context, identity, begin, last: begin, finish };
             frame = requestFrame(tick);
         },
-        release(code) { if (held?.code === code) stop(true); },
+        release(code) {
+            const state = held;
+            if (state?.code !== code) return;
+            if (!allowed() || state.context() !== state.identity) { stop(); return; }
+            if (now() - state.begin < HOLD_DELAY) state.rotate(state.direction, 1);
+            stop(true);
+        },
         stop,
     };
 }

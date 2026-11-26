@@ -19,10 +19,14 @@ module.exports=async({page,peer,request,token,lobby,location,url,safeSession,cli
     await page.until('document.querySelector(".scout-territory-btn")?.getClientRects().length','ГМ открыл лист неразмещённого наблюдателя');
     await click('.scout-territory-btn');
     await page.until('document.querySelector(".scout-configure")?.getClientRects().length','ГМ может задать точку осмотра');
+    assert.equal(await page.evaluate('document.querySelector("[name=scout_source][value=current]").disabled'),true,'видна причина недоступности осмотра с миниатюры');
     await page.evaluate('(()=>{const g=L.sceneGraphicsForTest();g.controls.target.set(41.5,1,48.5);g.camera.position.set(46.5,20,58.5);g.controls.update()})()');
     await click('.scout-configure');
+    await page.until('document.querySelector(".scout-picker-panel")?.checkVisibility({visibilityProperty:true})','подсказка видна поверх карты при открытом листе');
     for(const [x,z] of [[41.5,48.5],[41.5,50.5]]){
         const position=await page.evaluate('(()=>{const g=L.sceneGraphicsForTest(),p=g.camera.position.clone().set('+x+',1,'+z+').project(g.camera),r=g.renderer.domElement.getBoundingClientRect();return {x:r.left+(p.x+1)*r.width/2,y:r.top+(1-p.y)*r.height/2}})()');
+        await page.call('Input.dispatchMouseEvent',{type:'mouseMoved',...position});
+        if(z===50.5)await page.until('document.querySelector(".scout-picker-arrow")?.checkVisibility({visibilityProperty:true})','второй шаг показывает стрелку');
         for(const type of ['mousePressed','mouseReleased'])await page.call('Input.dispatchMouseEvent',{type,...position,button:'left',buttons:type==='mousePressed'?1:0,clickCount:1});
     }
     await page.until('document.querySelector(".scout-point")?.textContent.includes("Точка ГМа")','точка и направление сохранены настоящими щелчками');

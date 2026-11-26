@@ -1,5 +1,6 @@
 // Электроника в Припяти: отдельная БД, настоящий интерфейс и игровой ход времени.
 const assert=require('node:assert/strict');
+const fs=require('node:fs'),path=require('node:path');
 const {loadFixture,waitForDocument}=require('./durable_reload.browser.cjs');
 module.exports=async({page,request,token,lobby,base,connect,debugPort,safeSession})=>{
     assert.equal(process.env.VTT_SAFE_SCENARIO,'electronics');assert.ok(safeSession.verified);
@@ -37,6 +38,66 @@ module.exports=async({page,request,token,lobby,base,connect,debugPort,safeSessio
     const fresh=await request('/lobbies/characters/'+actor.id,null,token,'GET');assert.ok(!fresh.data.health.combatMeta?.pdaDynamo);
     await request(loc+'/combat/end',{},token);
     console.log('Динамо-машина: кнопка при выключенном экране, начало зарядки, +1% за минуту и остановка при начале боя проверены в Припяти.');
+    await page.evaluate("document.querySelector('[data-pda-close]')?.click();window.closeCharacterSheet();true");
+    await request(api+'/weather',{rain:{enabled:false,intensity:0},fog:{enabled:false,intensity:0}},token,'PATCH');
+    const pdaUrl='/lobbies/characters/'+actor.id;
+    const operatePda=async operation=>{
+        const {data}=await request(pdaUrl,null,token,'GET');
+        return request(pdaUrl+'/portable-lights',{operation,path:['inventory','pockets',0],
+            source_id:'dynamo-device',character_revision:data._revision},token);
+    };
+    const bindPdaGraphics=client=>client.evaluate(`(async()=>{
+        window.pdaGraphics=(await import('/static/js/locationScene.js')).sceneGraphicsForTest();
+        window.pdaActor=()=>pdaGraphics.scene.children.find(node=>node.userData.characterId===${actor.id});
+        window.pdaModel=()=>pdaActor()?.getObjectByName('gear_device_pda_hand');
+        window.pdaScreen=()=>pdaModel()?.children.find(mesh=>mesh.material.name==='device_pda_hand_emitter');
+        return true;
+    })()`);
+    await bindPdaGraphics(page);
+    await operatePda('pda_hold');
+    await page.until("pdaScreen()?.visible && pdaScreen().material.emissive.getHex()===0",'КПК в руке с выключенным экраном');
+    await page.evaluate(`(()=>{
+        const {camera,controls}=pdaGraphics,actor=pdaActor();
+        controls.enableDamping=false;
+        controls.target.copy(actor.position).add({x:0,y:1.05,z:0});
+        camera.position.copy(controls.target).add({x:-2.4,y:1.2,z:2.2});
+        controls.update();
+        return true;
+    })()`);
+    const pdaShot=async name=>fs.writeFileSync(path.join(safeSession.artifacts,name),
+        Buffer.from((await page.call('Page.captureScreenshot',{format:'png'})).data,'base64'));
+    await pdaShot('pda-screen-off.png');
+    await operatePda('pda_toggle');
+    await page.until("pdaScreen()?.visible && pdaScreen().material.emissive.getHex()===0xb6ded0",'Экран включён по сетевому событию');
+    const pdaVisual=(await request(loc+'/combat',null,token,'GET')).characters.find(character=>character.character_id===actor.id);
+    assert.equal(pdaVisual.equipped_devices.pda_hand,'#b6ded0');
+    assert.deepEqual(pdaVisual.portable_lights,[]);
+    await pdaShot('pda-screen-on.png');
+    await page.evaluate(`(()=>{
+        const {camera,controls}=pdaGraphics,actor=pdaActor();
+        camera.position.copy(actor.position).add({x:1.2,y:2.3,z:2.2});
+        controls.update();
+        return true;
+    })()`);
+    await pdaShot('pda-screen-other-angle.png');
+    await operatePda('pda_stow');
+    await page.until("pdaModel()?.children.every(mesh=>!mesh.visible)",'Убранный КПК скрыт');
+    await operatePda('pda_toggle');
+    const groundScreen=(id,on)=>`(()=>{
+        const root=pdaGraphics.roots.find(node=>node.userData.locationObjectId===${id});
+        let screen;
+        root?.traverse(node=>{if(node.material?.name==='device_pda_hand_emitter')screen=node;});
+        return screen?.material.emissive.getHex()===${on?0xb6ded0:0}
+            && root.userData.groundLightEmitters.size===0;
+    })()`;
+    for(const on of [false,true]){
+        const ground=await request(loc+'/objects',{name:'КПК',type:'ground_item',tile_x:42,tile_y:49+Number(on),
+            properties:{is_ground_item:true,passable:true,contents:[
+                {id:'ground-pda-'+on,name:'КПК',quantity:1,pdaState:{on,charge_percent:50}},
+            ]}},token);
+        await page.until(groundScreen(ground.id,on),'КПК на земле сохраняет состояние экрана');
+    }
+    console.log('КПК: модель в руке и на земле, выключенный и включённый экран, без отдельного источника света.');
     await request('/auth/register',{username:'dosimeter-player',email:'dosimeter@example.test',password:'synthetic-device-test'},null);
     const playerLogin=await request('/auth/login',{username:'dosimeter-player',password:'synthetic-device-test'},null),playerToken=playerLogin.access_token;
     await request(api+'/join',{},playerToken);
@@ -95,6 +156,119 @@ module.exports=async({page,request,token,lobby,base,connect,debugPort,safeSessio
             await client.evaluate("[...document.querySelectorAll('#pda-shell-modal nav button')].find(b=>b.textContent==='Общий чат').click();true");
             await client.until("document.querySelector('[data-radio-status]')?.textContent.includes('Дальность передачи: 300')",'Сеть КПК готова');
         };
+        await open(peer,actor.id,'dynamo-device');
+        await page.call('Page.bringToFront');
+        await page.evaluate('window.closeCharacterSheet();true');
+        await bindPdaGraphics(page);
+        await request(loc+'/characters/'+player.id+'/facing',{facing_x:-1,facing_y:0},playerToken,'PATCH');
+        await page.until("pdaActor()?.visible && pdaActor()?.userData.pdaUsing === true && pdaScreen()?.visible",
+            'Другой игрок видит открытый КПК');
+        const deviceState=await request(pdaUrl,null,token,'GET');
+        assert.equal(deviceState.data.health?.combatMeta?.heldPda,undefined,'Открытие окна не занимает слот руки в сохранении');
+        for(const posture of ['standing','sitting','prone']){
+            if(posture!=='standing')await request(loc+'/characters/'+actor.id+'/posture',{posture},token,'PATCH');
+            await page.until(`pdaActor()?.userData.humanPose === '${posture}'`,'Поза КПК обновилась у наблюдателя');
+            await page.evaluate(`(()=>{
+                const {camera,controls}=pdaGraphics,actor=pdaActor();
+                controls.enableDamping=false;
+                controls.target.copy(actor.position).add({x:0,y:${posture==='prone'?.28:.9},z:0});
+                camera.position.copy(controls.target).add({x:-2,y:${posture==='prone'?1.45:1.6},z:1.9});
+                controls.update();
+                return true;
+            })()`);
+            const sample=await page.evaluate(`(async()=>{
+                const {Box3,Matrix4,Quaternion,Vector3}=await import('three');
+                const screen=pdaScreen(),skeleton=screen.skeleton;
+                const bone=name=>skeleton.bones.find(b=>b.name.replace('.','')===name);
+                const wrist=bone('WristR'),leftWrist=bone('WristL'),head=bone('Head');
+                const forearm=wrist.parent;
+                const inverse=skeleton.boneInverses[skeleton.bones.indexOf(wrist)];
+                const wristRestInverse=new Quaternion().setFromRotationMatrix(
+                    inverse.clone().invert().premultiply(skeleton.boneInverses[skeleton.bones.indexOf(forearm)])).invert();
+                const forearmRest=new Quaternion().setFromRotationMatrix(skeleton.boneInverses[skeleton.bones.indexOf(forearm)]
+                    .clone().invert().premultiply(skeleton.boneInverses[skeleton.bones.indexOf(forearm.parent)]));
+                const forearmAxis=wrist.position.clone().normalize();
+                const elbowAxis=forearmAxis.clone().applyQuaternion(forearmRest);
+                const headInverse=skeleton.boneInverses[skeleton.bones.indexOf(head)];
+                const headBind=headInverse.clone().invert();
+                const eyes=new Vector3(0,1.72,.135).applyMatrix4(headInverse);
+                const forward=new Vector3(0,0,1).transformDirection(headInverse);
+                const face=new Box3(new Vector3(-.095,1.55,-.064),new Vector3(.095,1.826,.175));
+                const skin=pdaActor().getObjectByName('base_hands');
+                const indices=skin.geometry.attributes.skinIndex;
+                const armVertices=Array.from({length:indices.count},(_,i)=>i).filter(i=>
+                    /^(Wrist|LowerArm|Thumb|Index|Middle|Ring|Pinky).*L$/.test(skeleton.bones[indices.getX(i)].name));
+                const padIndex=skeleton.bones.indexOf(bone('Index4L'));
+                const free=['Middle4L','Ring4L','Pinky4L'].map(bone);
+                screen.geometry.computeBoundingBox();
+                const bounds=screen.geometry.boundingBox;
+                const center=bounds.getCenter(new Vector3()).setY(bounds.min.y).applyMatrix4(screen.bindMatrix).applyMatrix4(inverse);
+                const contact=new Vector3(),finger=new Vector3(),start=performance.now();
+                const point=new Vector3(),headRotation=new Quaternion(),toBind=new Matrix4(),toScreen=new Matrix4();
+                const twist=rotation=>2*Math.atan2(Math.abs(point.set(rotation.x,rotation.y,rotation.z).dot(forearmAxis)),Math.abs(rotation.w));
+                let nearest=Infinity,farthest=0,otherDepth=.2,screenHeight=Infinity,clearance=Infinity,gazeError=0,freeDrift=0,wristTwist=0,elbowTwist=0;
+                let startFree;
+                do {
+                    await new Promise(requestAnimationFrame);
+                    if(performance.now()-start>2300){
+                        wrist.localToWorld(contact.copy(center));
+                        screenHeight=Math.min(screenHeight,contact.y-pdaActor().position.y);
+                        head.localToWorld(finger.copy(eyes));
+                        point.copy(forward).applyQuaternion(head.getWorldQuaternion(headRotation));
+                        gazeError=Math.max(gazeError,point.angleTo(finger.subVectors(contact,finger)));
+                        wristTwist=Math.max(wristTwist,twist(headRotation.copy(wrist.quaternion).multiply(wristRestInverse)));
+                        point.copy(forearmAxis).applyQuaternion(forearm.quaternion);
+                        headRotation.setFromUnitVectors(elbowAxis,point).multiply(forearmRest).invert().multiply(forearm.quaternion);
+                        elbowTwist=Math.max(elbowTwist,twist(headRotation));
+                        toBind.copy(head.matrixWorld).invert().premultiply(headBind);
+                        toScreen.copy(wrist.matrixWorld).multiply(inverse).multiply(screen.bindMatrix).invert();
+                        let padDepth=Infinity;
+                        for(const i of armVertices){
+                            skin.getVertexPosition(i,point).applyMatrix4(skin.matrixWorld);
+                            clearance=Math.min(clearance,face.distanceToPoint(finger.copy(point).applyMatrix4(toBind)));
+                            point.applyMatrix4(toScreen);
+                            if(point.x<bounds.min.x || point.x>bounds.max.x || point.z<bounds.min.z || point.z>bounds.max.z)continue;
+                            const depth=bounds.min.y-point.y;
+                            if(indices.getX(i)===padIndex)padDepth=Math.min(padDepth,depth);
+                            else otherDepth=Math.min(otherDepth,depth);
+                        }
+                        if(Number.isFinite(padDepth)){
+                            nearest=Math.min(nearest,padDepth);farthest=Math.max(farthest,padDepth);
+                        }
+                        const marks=[leftWrist,...free].map(joint=>joint.getWorldPosition(new Vector3()).applyMatrix4(toScreen));
+                        startFree??=marks;
+                        freeDrift=Math.max(freeDrift,...marks.map((mark,i)=>mark.distanceTo(startFree[i])));
+                    }
+                } while(performance.now()-start<3550);
+                return {nearest,farthest,otherDepth,freeDrift,screenHeight,clearance,gazeError,wristTwist,elbowTwist,armVertices:armVertices.length};
+            })()`);
+            await pdaShot('pda-using-'+posture+'.png');
+            assert.ok(sample.nearest>=0&&sample.nearest<.005&&sample.farthest-sample.nearest>.010&&sample.screenHeight>.055,
+                `${posture}: подушечка касается поверхности экрана и отходит ${JSON.stringify(sample)}`);
+            assert.ok(sample.freeDrift<.007 && sample.otherDepth>.002,
+                `${posture}: кисть и свободные пальцы при нажатии остаются над экраном ${JSON.stringify(sample)}`);
+            assert.ok(sample.wristTwist<.05 && sample.elbowTwist<1.75,
+                `${posture}: разворот руки с КПК распределён между плечом и предплечьем ${JSON.stringify(sample)}`);
+            assert.ok(sample.armVertices>0&&sample.clearance>.012&&sample.gazeError<.07,
+                `${posture}: кисть проходит перед лицом, оптическая ось направлена в экран ${JSON.stringify(sample)}`);
+            if(posture==='prone'){
+                for(const [angle,x,z]of [['front',.4,2.35],['side',-2.35,.2]]){
+                    await page.evaluate(`(()=>{
+                        const {camera,controls}=pdaGraphics,actor=pdaActor();
+                        controls.target.copy(actor.position).add({x:0,y:.28,z:.45});
+                        camera.position.copy(controls.target).add({x:${x},y:.78,z:${z}});
+                        controls.update();
+                        return true;
+                    })()`);
+                    await pdaShot('pda-using-prone-'+angle+'.png');
+                }
+            }
+        }
+        await peer.evaluate("document.querySelector('[data-pda-close]').click();true");
+        await page.until("pdaActor()?.userData.pdaUsing === false && pdaModel()?.children.every(mesh=>!mesh.visible)",
+            'Закрытие окна убрало жест и временный КПК у наблюдателя');
+        await request(loc+'/characters/'+actor.id+'/posture',{posture:'standing'},token,'PATCH');
+        console.log('Работа с КПК: второй клиент видит касания экрана стоя, в приседе и лёжа, закрытие окна убирает жест.');
         await open(page,player.id,'radio-player');await open(peer,actor.id,'dynamo-device');
         await page.evaluate("(()=>{const field=document.querySelector('[aria-label=\"Сообщение КПК\"]');field.value='Сигнал игрока';field.dispatchEvent(new Event('input'));const form=document.querySelector('[data-radio-send]');form.requestSubmit();form.requestSubmit()})()");
         await peer.until("document.querySelector('[data-radio-messages]')?.textContent.includes('Сигнал игрока')",'Второй КПК получил сообщение по сети');

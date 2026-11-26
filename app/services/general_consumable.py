@@ -63,6 +63,10 @@ def _adjust(health, field, delta, minimum=0, maximum=None):
     amount = _number(delta)
     if not amount:
         return False
+    if field == 'exhaustion':
+        from app.services.effects import _adjust_field
+        _adjust_field(health, field, amount, minimum, maximum)
+        return True
     if field == 'stress' and amount > 0:
         from app.services.effects import health_blocks_new_stress
         if health_blocks_new_stress(health):
@@ -367,7 +371,7 @@ def _apply_profile(health, profile, direct, item, *, in_combat,character_data=No
             effect["capacity"] = capacity
             effect["remaining_capacity"] = capacity
         elif effect.get("tick") == "time_elapsed" and effect.get("remaining") is not None:
-            unit_seconds = {"second": 1, "minute": 60, "hour": 3600}
+            unit_seconds = {"second": 1, "minute": 60, "hour": 3600, "day":86400}
             seconds = unit_seconds.get(str(effect.get("time_unit") or "minute"), 60)
             effect["remaining_seconds"] = _number(effect["remaining"]) * seconds
         apply_effect_to_health(health, effect, character_data=character_data)
@@ -511,6 +515,7 @@ def _apply_profile(health, profile, direct, item, *, in_combat,character_data=No
             if max_duration!=duration:
                 apply_effect_to_health(health,{'type':'temporary_hp_max','name':f'{item_name}: окончание бонуса ОЗ',
                     'source':max_return_source,'remaining':max_duration,'tick':tick,
+                    'temporary_health_return':_number(direct.get('temporary_hp_return')),
                     'remaining_seconds':_modifier_seconds(max_duration,tick),'onExpire':maximum_expiry})
             else:on_expire.extend(maximum_expiry)
         apply_effect_to_health(health, {
@@ -518,6 +523,7 @@ def _apply_profile(health, profile, direct, item, *, in_combat,character_data=No
             "remaining": _number(duration, 1), "tick": tick, "source": crash_source,
             "remaining_seconds": _modifier_seconds(_number(duration, 1), tick),
             "onExpire": on_expire,
+            "temporary_health_return": _number(direct.get('temporary_hp_return')),
             "activate_modifiers": deepcopy(direct.get('post_duration_modifiers') or []),
         })
         changed = True
@@ -836,8 +842,12 @@ class GeneralConsumableService:
         }
         if state is not None and _number(direct.get("action_points_delta")):
             envelope["side_effects"]["action_points_delta"] = _number(direct["action_points_delta"])
+        sound_kind = 'food' if direct.get('nutrition') is not None or direct.get('satisfy_food') else (
+            'drink' if direct.get('satisfy_water') or direct.get('is_alcohol') else 'medicine'
+        )
         use_result = apply_consumable_use(
             character, character, envelope, location_id=payload.get("combat_location_id"),
+            sound_kind=sound_kind,
             addiction_profile=resolve_addiction_profile(
                 profile, (template.attributes or {}).get("catalog_name") or template.name, template.price,
             ),

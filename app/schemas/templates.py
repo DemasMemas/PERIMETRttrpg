@@ -1,9 +1,11 @@
 from marshmallow import Schema, fields, post_dump
 
 class ItemTemplateSchema(Schema):
+    uses_catalog_descriptions = True
+
     @post_dump
     def weapon_compatibility(self, data, **kwargs):
-        from app.services.catalog_descriptions import glove_description, glove_name
+        from app.services.catalog_descriptions import describe_template, glove_description, glove_name
         from app.services.weapon_catalog import normalize_template
         if data.get('category') == 'gloves':
             data['name'] = glove_name(data['name'])
@@ -24,10 +26,18 @@ class ItemTemplateSchema(Schema):
                         profile, attributes.get('catalog_name') or data.get('name'), data.get('price'),
                     )}
                 data['attributes'] = {**attributes, 'consumable': profile}
+            if data.get('name', '').casefold() == 'активированный уголь (таблетка)' and not (profile or {}).get('editor_version'):
+                data['description'] = describe_template(data)
         if data.get('name','').casefold() in {'фонарик','улучшенный фонарик','налобный фонарик','налобный фонарь'} and data.get('category')!='weapon_module':
             from app.services.catalog_descriptions import describe_template
             data['description']=describe_template(data)
-        return normalize_template(data)
+        data = normalize_template(data)
+        from app.services.magazine_compatibility import serialize_magazine_compatibility
+        data = serialize_magazine_compatibility(data)
+        if self.uses_catalog_descriptions:
+            from app.services.equipment_catalog import public_catalog_description
+            data['description'] = public_catalog_description(data)
+        return data
 
     id = fields.Int(dump_only=True)
     name = fields.Str(required=True)

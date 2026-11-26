@@ -13,6 +13,8 @@ export async function openWorldFactionSettings(lobbyId) {
     ]);
     if (document.querySelector('.world-faction-modal')) return;
     characters = characters.filter(character => characterCategory(character) !== 'mutants');
+    let recoveryCodes = config.pda_recovery_codes || {};
+    delete config.pda_recovery_codes;
     let savedGroups = structuredClone(config.groups);
     let activeTab = 'groups';
     let relationGroupId = config.groups[0]?.id || '';
@@ -80,6 +82,7 @@ export async function openWorldFactionSettings(lobbyId) {
                 update(config);
                 showStatus('Сохраняю…');
                 const saved = await Server.saveWorldFactions(lobbyId, config);
+                recoveryCodes = saved.pda_recovery_codes || {};
                 config = { revision: saved.revision, source: saved.source,
                     groups: saved.groups, relations: saved.relations };
                 savedGroups = structuredClone(config.groups);
@@ -113,6 +116,15 @@ export async function openWorldFactionSettings(lobbyId) {
                 <div class="faction-add-row"><input class="form-control faction-new-member" maxlength="100" placeholder="Новая фракция внутри этой группировки" aria-label="Название новой фракции" ${ready ? 'disabled' : ''}>
                     <button type="button" class="btn btn-sm btn-secondary faction-add-member" ${ready ? 'disabled' : ''}>Добавить фракцию</button></div>`;
             const nameInput = card.querySelector('.faction-group-name');
+            if (recoveryCodes[group.id]) {
+                const recovery = document.createElement('details');
+                const label = document.createElement('summary');
+                const code = document.createElement('code');
+                label.textContent = 'Код восстановления КПК';
+                code.textContent = recoveryCodes[group.id];
+                recovery.append(label, code);
+                card.querySelector('.faction-group-heading').after(recovery);
+            }
             nameInput.onchange = () => {
                 const name = nameInput.value.trim();
                 if (name !== group.name) editConfig(state => {

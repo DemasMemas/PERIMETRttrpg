@@ -182,7 +182,7 @@ def battery_replacement_recipient(actor, target_character_id):
     target = LocationCharacter.query.filter_by(
         location_id=actor.location_id, character_id=target_character_id,
     ).first()
-    if not target or not CombatService._is_adjacent(actor, target):
+    if not target or not CombatService._can_reach_interaction(actor, target):
         raise ValidationError('Для замены батареи нужно находиться рядом с персонажем')
     if not CombatService._exoskeleton_power_profile(target.character.data)['is_exoskeleton']:
         raise ValidationError('Персонаж должен быть в экзоскелете')

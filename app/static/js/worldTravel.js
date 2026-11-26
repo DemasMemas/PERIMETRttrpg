@@ -40,6 +40,7 @@ let contextMenu = null;
 let groupContextAnchor = null;
 let editingMembersGroupId = null;
 let activeAnomalyFieldGroup = null;
+let worldTravelPanel = 'groups';
 
 function bloodLossOutcome(stage) {
     return stage === 'fatal' ? 'гибель персонажа' : `${BLOOD_LOSS_LABELS[stage]} кровопотеря`;
@@ -260,6 +261,7 @@ function syncWorldMemberModels(model, group) {
                         return;
                     }
                     appearanceModel.userData.worldTravelAppearance = true;
+                    appearanceModel.userData.outputColorSpace = renderer.outputColorSpace;
                     appearanceModel.traverse(object => {
                         if (!object.isMesh) return;
                         object.userData.worldTravelAppearance = true;
@@ -436,7 +438,7 @@ function showGroupContextMenu(group, clientX, clientY) {
         ${group.anomaly_field ? `<button type="button" data-context-anomaly-field>Исследовать поле · ${escapeHtml(group.anomaly_field.name)}</button>` : ''}
         ${group.members?.length ? '<button type="button" data-context-stashes>Тайники на клетке</button>' : ''}
         ${window.isGM && group.has_pending_event ? '<button type="button" data-context-event>Ожидающее событие</button>' : ''}
-        ${window.isGM ? '<button type="button" data-context-delete>Удалить с карты</button>' : ''}
+        ${window.isGM ? '<button type="button" data-context-rename>Переименовать</button><button type="button" data-context-delete>Удалить с карты</button>' : ''}
     `;
     contextMenu.style.display = 'grid';
     const rect = contextMenu.getBoundingClientRect();
@@ -476,6 +478,10 @@ function showGroupContextMenu(group, clientX, clientY) {
             card?.classList.add('world-event-focus');
             setTimeout(() => card?.classList.remove('world-event-focus'), 1400);
         });
+    });
+    contextMenu.querySelector('[data-context-rename]')?.addEventListener('click', () => {
+        hideContextMenu();
+        void renameWorldGroup(group.id);
     });
     contextMenu.querySelector('[data-context-anomaly-field]')?.addEventListener('click', () => {
         hideContextMenu();
@@ -639,7 +645,25 @@ async function recoverAnomalyFieldArtifact(index) {
     }
 }
 
+function selectWorldTravelPanel(panel = worldTravelPanel) {
+    worldTravelPanel = ['groups', 'events', 'decisions'].includes(panel) ? panel : 'groups';
+    const modal = document.getElementById('world-travel-modal');
+    if (!modal) return;
+    const counts = {groups: groups.length, events: mapEvents.length, decisions: pendingEvents.length};
+    const labels = {groups: 'Группы', events: 'События на карте', decisions: 'Ожидают решения'};
+    modal.querySelectorAll('[data-world-travel-panel]').forEach(button => {
+        const key = button.dataset.worldTravelPanel;
+        button.setAttribute('aria-pressed', String(key === worldTravelPanel));
+        button.textContent = `${labels[key]} · ${counts[key]}`;
+    });
+    modal.querySelectorAll('[data-world-travel-section]').forEach(section => {
+        section.hidden = section.dataset.worldTravelSection !== worldTravelPanel;
+    });
+    modal.querySelectorAll('[data-world-travel-create]').forEach(details => { details.hidden = !window.isGM; });
+}
+
 function renderModal() {
+    selectWorldTravelPanel();
     const list = document.getElementById('world-group-list');
     const events = document.getElementById('world-event-list');
     const create = document.getElementById('world-group-create');
@@ -662,6 +686,7 @@ function renderModal() {
                 ${window.isGM ? `<label class="world-group-member-option"><input type="checkbox" data-world-turn-active="${group.id}" ${group.turn_active ? 'checked' : ''}><span>Активная</span></label>` : ''}
                 ${group.turn_active && !group.turn_submitted ? `<button class="btn btn-sm btn-secondary" data-world-wait="${group.id}" ${group.has_pending_event ? 'disabled' : ''}>Ждать</button>` : ''}
                 ${window.isGM ? `<button class="btn btn-sm btn-secondary" data-world-members="${group.id}">Состав</button>` : ''}
+                ${window.isGM ? `<button class="btn btn-sm btn-secondary" data-world-rename="${group.id}">Переименовать</button>` : ''}
                 ${window.isGM ? `<button class="btn btn-sm btn-danger" data-world-delete="${group.id}">Удалить</button>` : ''}
             </div>
         </div>
@@ -884,7 +909,71 @@ function showWorldRadiationNotifications(result) {
     if (messages.length) showNotification(messages.join('\n'), 'error');
 }
 
+let editingNameGroupId = null;
+
+async function renameWorldGroup(groupId) {
+    if (!window.isGM) return;
+    const group = groups.find(item => Number(item.id) === Number(groupId));
+    if (!group) return;
+    let editor = document.getElementById('world-group-name-editor');
+    if (!editor) {
+        editor = document.createElement('div');
+        editor.id = 'world-group-name-editor';
+        editor.style.marginTop = '12px';
+        editor.innerHTML = `<label>Название группы<input id="world-group-edit-name" class="form-control" maxlength="100"></label>
+            <div class="world-group-actions">
+                <button type="button" class="btn btn-sm btn-primary" data-world-rename-save>Сохранить название</button>
+                <button type="button" class="btn btn-sm btn-secondary" data-world-rename-cancel>Отмена</button>
+            </div>`;
+        document.getElementById('world-group-list').after(editor);
+    }
+    editingNameGroupId = group.id;
+    document.getElementById('world-travel-modal').style.display = 'flex';
+    selectWorldTravelPanel('groups');
+    editor.style.display = 'block';
+    const input = document.getElementById('world-group-edit-name');
+    input.value = group.name;
+    input.onkeydown = event => {
+        if (event.key === 'Enter') { event.preventDefault(); void saveWorldGroupName(); }
+    };
+    input.focus();
+}
+
+async function saveWorldGroupName() {
+    if (!window.isGM || editingNameGroupId === null) return;
+    const groupId = editingNameGroupId;
+    const group = groups.find(item => Number(item.id) === Number(groupId));
+    if (!group) return;
+    const name = document.getElementById('world-group-edit-name').value.trim();
+    if (!name || name.length > 100) {
+        showNotification('Название группы должно содержать от 1 до 100 символов', 'error');
+        return;
+    }
+    if (name === group.name) { closeWorldGroupNameEditor(); return; }
+    const button = document.querySelector('[data-world-rename-save]');
+    if (button.disabled) return;
+    button.disabled = true;
+    try {
+        await Server.renameWorldGroup(lobbyId, group.id, name);
+        if (editingNameGroupId === groupId) closeWorldGroupNameEditor();
+        await refreshWorldTravel();
+        showNotification('Группа переименована', 'success');
+    } catch (error) {
+        showNotification(error.message || 'Не удалось переименовать группу', 'error');
+    } finally {
+        button.disabled = false;
+    }
+}
+
+function closeWorldGroupNameEditor() {
+    editingNameGroupId = null;
+    const editor = document.getElementById('world-group-name-editor');
+    if (editor) editor.style.display = 'none';
+}
+
 async function handleModalClick(event) {
+    const panel = event.target.closest('[data-world-travel-panel]');
+    if (panel) { selectWorldTravelPanel(panel.dataset.worldTravelPanel); return; }
     const activity = event.target.closest('[data-world-turn-active]');
     if (activity) {
         try {
@@ -938,6 +1027,10 @@ async function handleModalClick(event) {
     }
     const members = event.target.closest('[data-world-members]');
     if (members) return openMembersEditor(members.dataset.worldMembers);
+    const rename = event.target.closest('[data-world-rename]');
+    if (rename) return renameWorldGroup(rename.dataset.worldRename);
+    if (event.target.closest('[data-world-rename-save]')) return saveWorldGroupName();
+    if (event.target.closest('[data-world-rename-cancel]')) return closeWorldGroupNameEditor();
     if (event.target.closest('[data-world-members-save]')) return saveMembersEditor();
     if (event.target.closest('[data-world-members-cancel]')) {
         editingMembersGroupId = null;
@@ -1021,6 +1114,7 @@ export function initWorldTravel(currentLobbyId, socket) {
         showNotification('Выбор клетки отменён', 'system');
     }, true);
     ['world_group_created', 'world_group_updated', 'world_group_moved', 'world_group_deleted',
+        'world_group_character_eligibility_updated',
         'world_map_event_created', 'world_map_event_deleted', 'world_map_event_triggered',
         'world_travel_event_pending', 'world_travel_event_resolved', 'lobby_time_updated'].forEach(eventName => {
         socket.on(eventName, refreshWorldTravel);

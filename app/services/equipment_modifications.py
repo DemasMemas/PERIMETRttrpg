@@ -135,6 +135,9 @@ def install(item,record,replacing=None):
             raise ValidationError('Сначала снимите дополнительные подсумки с креплений')
     if previous and (previous.get('rules') or {}).get('nvg_mount') and not any(
             (mod.get('rules') or {}).get('nvg_mount') for mod in proposed if isinstance(mod,dict)):
+        if any(isinstance(module, dict) and module.get('slotType') == 'light'
+               for module in item.get('installedModules') or []):
+            raise ValidationError('Сначала снимите фонарь со шрауда')
         from app.services.combat import CombatService
         native_slots=CombatService._template_attributes(item).get('slots') or []
         if not any(isinstance(slot,dict) and slot.get('type')=='nvg' for slot in native_slots) and any(
@@ -176,29 +179,55 @@ def worn_items(data):
 def worn_rule(data,key):return sum(rule(item,key) for item in worn_items(data))
 
 
-def stop_layer_candidate(data,head_impact):
-    if not isinstance(head_impact,dict) or head_impact.get('armor_zone')!='face':return None
-    helmet=((data or {}).get('equipment') or {}).get('helmet') or {}
-    if not isinstance(helmet,dict) or helmet.get('protectionDisabled'):return None
-    for visor in helmet.get('installedModules') or []:
-        if not isinstance(visor,dict) or visor.get('slotType')!='visor' or visor.get('protectionDisabled') or visor.get('stopLayerBroken'):continue
-        if visor.get('stage',1)==5 or type(visor.get('durability')) in {int,float} and visor['durability']<=0:continue
-        if rule(visor,'stop_layer'):return visor
+def visor_modules(helmet):
+    return [module for module in helmet.get('installedModules') or []
+            if isinstance(module, dict) and module.get('slotType') == 'visor']
+
+
+def face_protection_lost(helmet):
+    return bool(helmet.get('faceProtectionLost') or any(visor.get('stopLayerBroken') for visor in visor_modules(helmet)))
+
+
+def restore_face_protection(helmet):
+    helmet.pop('faceProtectionLost', None)
+    for visor in visor_modules(helmet):
+        if visor.pop('stopLayerBroken', False):
+            for key in ('protectionDisabled', 'stage', 'durability', 'currentStageDurability'):
+                visor.pop(key, None)
+
+
+def stop_layer_candidate(data, head_impact):
+    if not isinstance(head_impact, dict) or head_impact.get('armor_zone') != 'face':
+        return None
+    from app.services.combat import CombatService
+    helmet = ((data or {}).get('equipment') or {}).get('helmet')
+    if not isinstance(helmet, dict) or helmet.get('protectionDisabled') or face_protection_lost(helmet):
+        return None
+    stage = max(1, CombatService._coerce_int(helmet.get('stage'), 1))
+    if stage >= 5:
+        return None
+    if rule(helmet, 'stop_layer') or rule({'modifications': helmet.get('visorModifications')}, 'stop_layer') or any(
+        rule(visor, 'stop_layer') for visor in visor_modules(helmet) if not visor.get('protectionDisabled')
+    ):
+        return helmet, stage
     return None
 
 
-def consume_stop_layer(visor,data):
-    # Сохраняем экземпляр и вложенные приборы для снятия; разрушенное забрало
-    # больше не защищает, не служит креплением и не восстанавливается листом.
-    visor.update(stopLayerBroken=True,protectionDisabled=True,durability=0,currentStageDurability=0,stage=5)
-    child_ids=set()
-    for module in visor.get('installedModules') or []:
-        if not isinstance(module,dict):continue
-        if module.get('slotType')=='nvg':module['active']=False
-        if module.get('id'):child_ids.add(module['id'])
-    for binding in (((data.get('health') or {}).get('combatMeta') or {}).get('portableLights') or []):
-        if binding.get('id') in child_ids:binding['on']=False
-    return {'item_id':visor.get('id'),'name':visor.get('name') or 'Забрало','destroyed':True}
+def consume_stop_layer(context, damage_type):
+    from app.services.combat import ARMOR_STAGE_LABELS, CombatService
+
+    helmet, before = context
+    after = min(5, before + 2)
+    if CombatService._coerce_int(helmet.get('stage'), 1) < after:
+        attrs = CombatService._template_attributes(helmet)
+        capacity = helmet.get('stageDurability') or CombatService._armor_stage_capacity(helmet, attrs)
+        helmet.update(stage=after, stageDurability=capacity, currentStageDurability=capacity if after < 5 else 0,
+                      condition=ARMOR_STAGE_LABELS[after - 1])
+        if before < 3 <= after and not helmet.get('stage3DamageType'):
+            helmet['stage3DamageType'] = damage_type
+    helmet['faceProtectionLost'] = True
+    return {'item_id': helmet.get('id'), 'name': helmet.get('name') or 'Шлем', 'stage_before': before,
+            'stage_after': helmet['stage'], 'face_protection_lost': True}
 
 
 def validate_visor_mounts(current, updated):
@@ -241,9 +270,48 @@ def visor_light_mount(data,path):
     visor=modules[path[3]]
     if not isinstance(visor,dict):return False
     lights=visor.get('installedModules') or []
-    return bool(visor.get('slotType')=='visor' and not visor.get('protectionDisabled') and rule(visor,'visor_light_mount')
+    return bool(visor.get('slotType')=='visor' and not visor.get('protectionDisabled') and not visor.get('stopLayerBroken')
+        and rule(visor,'visor_light_mount')
         and isinstance(lights,list) and type(path[5]) is int and 0<=path[5]<len(lights)
         and isinstance(lights[path[5]],dict) and lights[path[5]].get('slotType')=='light')
+
+
+def has_helmet_light_shroud(helmet):
+    from app.services.helmet_compatibility import has_rigid_shell
+    return bool(has_rigid_shell(helmet) and not helmet.get('protectionDisabled')
+                and any(record.get('ruleId') == 'armor-g25' for record in installed(helmet)))
+
+
+def helmet_light_mount(data, path, item):
+    from app.services.portable_lights import definition
+    return bool(item.get('slotType') == 'light' and definition(item) == 'head'
+                and isinstance(path, list) and len(path) == 4 and helmet_module_available(data, path)
+                and has_helmet_light_shroud((data.get('equipment') or {}).get('helmet')))
+
+
+def validate_helmet_light_mounts(current, updated):
+    from app.services.portable_lights import definition, walk
+
+    def mounts(data):
+        for path, item in walk(data or {}, all_items=True):
+            if item.get('category') == 'helmet' or path == ['equipment', 'helmet']:
+                modules = [mod for mod in item.get('installedModules') or [] if isinstance(mod, dict)]
+                yield item.get('id') or tuple(path), item, modules
+
+    def devices(modules):
+        return Counter((mod.get('slotType'), mod.get('id') or mod.get('name'))
+                       for mod in modules if mod.get('slotType') in {'light', 'nvg'})
+
+    previous = {identity: devices(modules) for identity, _, modules in mounts(current)}
+    for identity, helmet, modules in mounts(updated):
+        lights = [module for module in modules if module.get('slotType') == 'light']
+        selected = devices(modules)
+        if not lights or not selected - previous.get(identity, Counter()):
+            continue
+        if not has_helmet_light_shroud(helmet) or any(definition(light) != 'head' for light in lights):
+            raise ValidationError('Для налобного фонаря на шлеме нужно «Крепление для ПНВ»')
+        if sum(selected.values()) != 1:
+            raise ValidationError('На шрауд можно установить только один прибор: налобный фонарь или ПНВ')
 
 
 def helmet_module_available(data,path):
@@ -365,9 +433,10 @@ def normalize_legacy_gear(data):
     for _,item in walk(data,True):
         corrected=effective_item(item)
         if corrected is not item:item.update(corrected)
-        for record in installed(item):
-            if record['ruleId'] == 'armor-g18':
-                record['description'] = definition('armor-g18')['description']
+        records = installed(item) + [record for record in item.get('visorModifications') or [] if isinstance(record, dict)]
+        for record in records:
+            if record.get('ruleId') in {'armor-g18', 'armor-g21'}:
+                record['description'] = definition(record['ruleId'])['description']
 
 
 def stat(item,key,base):
@@ -444,8 +513,8 @@ def validate_belt_pouches(current,incoming,lobby_id):
         raise ValidationError('Дополнительные магазинные крепления подходят только для магазинных подсумков')
 
 
-def preserve(current,incoming,*,is_gm=True):
-    from app.services.portable_lights import walk
+def preserve(current,incoming,*,is_gm=True,character=None):
+    from app.services.portable_lights import definition, walk
     if not is_gm:
         previous_pda=(((current or {}).get('modifications') or {}).get('pda') or {}).get('items') or []
         next_pda=(((incoming or {}).get('modifications') or {}).get('pda') or {}).get('items') or []
@@ -462,11 +531,19 @@ def preserve(current,incoming,*,is_gm=True):
     previous={item.get('id'):item for item in items(current) if item.get('id')}
     for item in items(incoming):
         old=previous.get(item.get('id'))
+        if old and 'integratedHelmetState' in old:
+            item['integratedHelmetState'] = deepcopy(old['integratedHelmetState'])
+        else:
+            item.pop('integratedHelmetState', None)
         corrected=effective_item(old) if old else old
         if corrected is not old:
             for key in ('durability','maxDurability','stageDurability','currentStageDurability'):
                 if key in item and item[key]==old.get(key):item[key]=corrected.get(key)
         canonical=deepcopy(installed(corrected)) if corrected else []
+        if old and old.get('faceProtectionLost'):
+            item['faceProtectionLost'] = True
+        else:
+            item.pop('faceProtectionLost', None)
         if old and old.get('stopLayerBroken'):
             item.update(stopLayerBroken=True,protectionDisabled=True,durability=0,currentStageDurability=0,stage=5)
         else:item.pop('stopLayerBroken',None)
@@ -475,15 +552,33 @@ def preserve(current,incoming,*,is_gm=True):
             old_manual=[m for m in old.get('modifications') or [] if not isinstance(m,dict) or not m.get('ruleId')] if old else []
             if manual!=old_manual:raise ValidationError('Модификации снаряжения устанавливаются через игровой процесс')
         if canonical or item.get('modifications') is not None:item['modifications']=manual+canonical
+        if character is not None:
+            choices = item.pop('pdaConfiguredRules', None)
+            if old is None and definition(item) == 'pda':
+                from app.services.item_template_lookup import resolve_item_template
+                from app.services.pda_modifications import initialize
+                initialize(item, resolve_item_template(item, character.lobby_id), choices, owner_id=character.id)
         if old and 'unlockedModificationSlots' in old:item['unlockedModificationSlots']=old['unlockedModificationSlots']
         else:item.pop('unlockedModificationSlots',None)
 
 
 def family(item):
+    if item.get('slotType') == 'visor' or (item.get('attributes') or {}).get('slot_type') == 'visor':
+        return 'Забрала'
     from app.services.combat import CombatService
     template=CombatService._equipment_template(item)
     category=item.get('category') or (template.category if template else None)
     attrs=CombatService._template_attributes(item)
+    if category == 'helmet':
+        helmet_kind = attrs.get('helmet_kind')
+        if helmet_kind == 'headwear':
+            return 'Ушанка' if attrs.get('modification_category') == 'Ушанка' else None
+        if helmet_kind == 'open':
+            return 'Шлема без забрала'
+        if helmet_kind == 'visor':
+            return 'Шлема с забралом'
+        if helmet_kind == 'gas_mask':
+            return 'Шлема-противогазы'
     names=(attrs.get('catalog_name'), item.get('name'), item.get('model'), template.name if template else None)
     if category in {None, 'helmet'} and (attrs.get('modification_category') == 'Ушанка' or any(
             re.fullmatch(r'(?:прочее\s+)?ушанка', name.strip(), re.IGNORECASE) for name in names if isinstance(name, str))):
@@ -497,7 +592,6 @@ def family(item):
     if attrs.get('modification_category'):return attrs['modification_category']
     if category=='gas_mask':return 'Противогазы'
     if category=='belt':return 'Пояс'
-    if item.get('slotType')=='visor':return 'Забрала'
     if category=='helmet':
         if attrs.get('is_helmet_gas_mask') or 'противогаз' in str(item.get('name','')).casefold():return 'Шлема-противогазы'
         return 'Шлема с забралом' if CombatService._helmet_blocks_gas_mask(item,CombatService._equipment_template(item)) else 'Шлема без забрала'

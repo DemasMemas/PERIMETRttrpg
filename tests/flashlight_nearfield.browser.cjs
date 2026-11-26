@@ -56,13 +56,51 @@ module.exports=async({page,request,token,lobby,offered,loc,safeSession})=>{
         }
         return out})()`);
     const shot=async name=>fs.writeFileSync(path.join(safeSession.artifacts,name+'.png'),Buffer.from((await page.call('Page.captureScreenshot',{format:'png'})).data,'base64'));
+    const save=(name,value)=>fs.writeFileSync(path.join(safeSession.artifacts,name+'.json'),JSON.stringify(value,null,2));
+    const dragStart=await page.evaluate(`(()=>{
+        const {renderer,camera,controls,characters}=FG;
+        const root=characters.get(${owner.id}).model;
+        controls.target.copy(root.position).add(new T.Vector3(0,.8,0));
+        camera.position.copy(root.position).add(new T.Vector3(-6,5,-5));controls.update();camera.updateMatrixWorld();
+        const p=root.position.clone().add(new T.Vector3(0,.94,0)).project(camera);
+        const r=renderer.domElement.getBoundingClientRect();
+        return { x:Math.round(r.left+(p.x+1)*r.width/2),y:Math.round(r.top+(1-p.y)*r.height/2) };
+    })()`);
+    await page.call('Input.dispatchMouseEvent',{type:'mousePressed',...dragStart,button:'left',buttons:1,clickCount:1});
+    await page.until('!FG.controls.enabled','Перетаскивание персонажа началось');
+    const dragBurst=await page.evaluate(`(async()=>{
+        const canvas=FG.renderer.domElement, original=T.Raycaster.prototype.intersectObjects;
+        let terrainPicks=0;
+        T.Raycaster.prototype.intersectObjects=function(roots,...args){
+            if(roots.some(root=>root.userData?.tileByFace))terrainPicks++;
+            return original.call(this,roots,...args);
+        };
+        try {
+            const started=performance.now();
+            for(let i=1;i<=25;i++)canvas.dispatchEvent(new PointerEvent('pointermove',{
+                clientX:${dragStart.x}+3*i,clientY:${dragStart.y}+2*i,bubbles:true,buttons:1,
+            }));
+            const eventMs=performance.now()-started;
+            await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+            const preview=FG.scene.children.find(node=>node!==FG.characters.get(${owner.id}).model
+                &&node.userData.characterId===${owner.id});
+            return {terrainPicks,eventMs,preview:preview?.visible&&preview.position.toArray()};
+        } finally {
+            T.Raycaster.prototype.intersectObjects=original;
+            canvas.dispatchEvent(new PointerEvent('pointercancel',{pointerId:1,bubbles:true}));
+        }
+    })()`);
+    await page.call('Input.dispatchMouseEvent',{type:'mouseReleased',...dragStart,button:'left',buttons:0,clickCount:1});
+    save('drag-preview-burst',dragBurst);
+    assert.ok(dragBurst.preview,'Предпросмотр отображается после серии движений курсора');
+    await restoreView();
     const performanceRows=[];
-    const measure=async (state,overviewOnly=false)=>{
+    const measure=async (state,onlyView=null)=>{
         const results=await page.evaluate(`(async()=>{
             const {renderer,camera,controls}=FG,stats=a=>{a.sort((x,y)=>x-y);return{median:a[Math.floor(a.length*.5)],p95:a[Math.floor(a.length*.95)]}};
             const gl=renderer.getContext(),ext=renderer.capabilities.isWebGL2&&gl.getExtension('EXT_disjoint_timer_query_webgl2');
             const out=[];for(const view of [{name:'near',position:[-7,12,31],target:[2.5,1,39]},{name:'tactical',position:[26,32,67],target:[18,1,37]},{name:'overview',position:[86,49,86],target:[36,1,36]},{name:'away',position:[-7,12,31],target:[-25,1,16]}]){
-                if(${overviewOnly}&&view.name!=='overview')continue;
+                if(${JSON.stringify(onlyView)}&&view.name!==${JSON.stringify(onlyView)})continue;
                 controls.target.set(...view.target);camera.position.set(...view.position);controls.update();
                 for(let i=0;i<25;i++)await new Promise(requestAnimationFrame);
                 const cpu=[],frames=[],gpu=[],queries=[],original=renderer.render;let last;
@@ -85,13 +123,14 @@ module.exports=async({page,request,token,lobby,offered,loc,safeSession})=>{
                 character_revision:fresh.data._revision,...extra},token);};
         if(index===0){
             await measure('off');
-            const reservedSlots="FG.scene.children.filter(light=>light.isSpotLight&&light.decay<0&&light.intensity===0)";
-            reservedSpots = await page.evaluate(`${reservedSlots}.filter(light=>light.visible).length===4`);
+            const reservedSlots="window.warmedFlashlights";
+            reservedSpots = await page.evaluate(`(${reservedSlots}=FG.scene.children.filter(light=>
+                light.isSpotLight&&light.decay<0&&light.intensity===0&&light.visible)).length===4`);
             if(reservedSpots){
                 await page.evaluate(`${reservedSlots}.forEach(light=>{light.visible=false});true`);
-                try{await measure('off-without-reserved',true);}
+                try{await measure('off-without-reserved','overview');}
                 finally{await page.evaluate(`${reservedSlots}.forEach(light=>{light.visible=true});true`);}
-                await measure('off-reserved-repeat',true);
+                await measure('off-reserved-repeat','overview');
             }
         }
         await page.evaluate('(()=>{window.lampFrameGaps=[];window.lampFrameLast=performance.now();window.lampFrameGeneration=(window.lampFrameGeneration||0)+1;const generation=lampFrameGeneration;function lampFrame(t){if(generation!==lampFrameGeneration)return;lampFrameGaps.push(t-lampFrameLast);lampFrameLast=t;if(lampFrameGaps.length<5000)requestAnimationFrame(lampFrame)};requestAnimationFrame(lampFrame);return true})()');
@@ -109,6 +148,26 @@ module.exports=async({page,request,token,lobby,offered,loc,safeSession})=>{
         if(index<2){
             await page.evaluate('locationControls.target.set(2.5,2.2,31);locationControls.object.position.set(-.5,4.5,30);locationControls.update();true');
             await shot(index===0?'emitter-close-head':'emitter-close-hand');
+            await restoreView();
+        }
+        if(index===2){
+            await request(loc+'/characters/'+owner.id+'/posture',{posture:'prone'},token,'PATCH');
+            await page.until(`FG.characters.get(${owner.id}).posture==='prone'&&
+                ${lamp}.position.y<FG.characters.get(${owner.id}).model.position.y+.45`,'Фонарь из положения лёжа');
+            await page.evaluate(`(()=>{
+                const light=${lamp},ground=FG.characters.get(${owner.id}).model.position.y;
+                const axis=light.target.position.clone().sub(light.position).setY(0).normalize();
+                const center=light.position.clone().addScaledVector(axis,12);
+                FG.controls.target.copy(center).setY(ground+.4);
+                FG.camera.position.copy(center).add(new T.Vector3(-16,1.4,-.2)).setY(ground+1.9);
+                FG.controls.update();FG.camera.updateMatrixWorld();
+                window.proneAirProbes=Array.from({length:25},(_,i)=>center.clone().setY(ground+.06+i*.045));
+            })()`);
+            const volumetric=await sample('proneAirProbes',true), background=await sample('proneAirProbes');
+            save('lamp-prone-air',volumetric.map((value,i)=>value-background[i]));
+            await shot('lamp-prone-side');
+            await request(loc+'/characters/'+owner.id+'/posture',{posture:'standing'},token,'PATCH');
+            await page.until(`${lamp}.position.y>FG.characters.get(${owner.id}).model.position.y+.65`,'Фонарь вернулся на высоту стойки');
             await restoreView();
         }
         if(index===0){
@@ -287,12 +346,20 @@ module.exports=async({page,request,token,lobby,offered,loc,safeSession})=>{
     };
     await page.evaluate(`(()=>{
         const gl=FG.renderer.getContext();
-        const samples={programQueries:[],renders:[]};window.multipleLampSamples=samples;
+        const samples={programQueries:[],renders:[],failedSamplers:[]};window.multipleLampSamples=samples;
         for(const method of ['getProgramParameter','getProgramInfoLog','getActiveUniform','linkProgram']){
             const original=gl[method].bind(gl);
             gl[method]=(...args)=>{
                 const start=performance.now();
-                try{return original(...args)}finally{
+                try{
+                    const result=original(...args);
+                    if(method==='getProgramInfoLog'&&result?.includes('MAX_TEXTURE_IMAGE_UNITS')){
+                        const declarations=gl.getAttachedShaders(args[0]).flatMap(shader=>
+                            gl.getShaderSource(shader).match(/uniform\\s+(?:highp\\s+)?sampler\\w*\\s+\\w+(?:\\[[^\\]]+\\])?;/g)||[]);
+                        samples.failedSamplers.push(declarations);
+                    }
+                    return result;
+                }finally{
                     const ms=performance.now()-start;if(ms>25)samples.programQueries.push({method,ms});
                 }
             };
@@ -345,28 +412,96 @@ module.exports=async({page,request,token,lobby,offered,loc,safeSession})=>{
     if(reservedSpots)assert.ok(multipleLights.samples.renders.every(({ms})=>ms<1000),
         'Переключение нескольких фонарей не должно останавливать отрисовку');
     saveMultipleLights('Готово');
-    const activeOwner=await request('/lobbies/characters/'+owner.id,null,token,'GET');
-    await request('/lobbies/characters/'+owner.id+'/portable-lights',{operation:'stow',path:['inventory','pockets',2],
-        source_id:items[2].id,character_revision:activeOwner.data._revision},token);
+    const createCarrier=async (item,x,z)=>{
+        const actor=await request(`/lobbies/${lobby.id}/characters`,{name:item.name,data:{
+            inventory:{pockets:[item]}}},token);
+        await request(loc+'/spawn_character',{character_id:actor.id,tile_x:x,tile_y:z},token);
+        return async(operation,extra={})=>{
+            const placed=await request('/lobbies/characters/'+actor.id,null,token,'GET');
+            await request('/lobbies/characters/'+actor.id+'/portable-lights',{operation,path:['inventory','pockets',0],
+                source_id:item.id,character_revision:placed.data._revision,...extra},token);
+        };
+    };
+    const lamps=[],glows=[];
+    for(const [x,z] of [[4,35],[6,40],[2,24],[3,27],[5,30],[6,35],[7,39],[3,44]]) {
+        lamps.push(await createCarrier({...items[0],id:`group-lamp-${x}-${z}`},x,z));
+    }
+    for(const [name,z] of [['ХИС',38],['Светящаяся палочка',54],['ХИС',46]]){
+        glows.push(await createCarrier({id:'pan-glow-'+z,name,category:'misc',quantity:1,weight:0,volume:1},2,z));
+    }
+    await request(loc,{lighting:{...detail.lighting,mode:'manual',ambient_intensity:.03,directional_intensity:0,background_color:'#0b1018'}},token,'PUT');
+    await measure('group-four','tactical');
+    for(const operate of lamps.slice(0,2)){
+        await operate('prepare',{mount:'head'});
+        await operate('toggle');
+    }
+    for(const operate of glows.slice(0,2)) await operate('ignite');
+    const readyShadows="FG.scene.children.filter(l=>l.castShadow&&l.intensity>0&&(l.isSpotLight&&l.decay<0||l.isPointLight&&l.decay===.4)&&l.shadow.map&&!l.shadow.needsUpdate)";
+    await page.until(`L.getLocationPortableLightDiagnostics().shadows===8&&(${readyShadows}).length===8`,
+        'Шесть фонарей, ХИС и палочка одновременно отрисовали карты теней');
+    await measure('group-eight','tactical');
+    const mixed=await page.evaluate(`(()=>({diagnostics:L.getLocationPortableLightDiagnostics(),
+        shaderErrors:FG.renderer.info.programs.filter(p=>p.diagnostics?.runnable===false).map(p=>p.diagnostics.programLog.slice(0,240)),
+        failedSamplers:multipleLampSamples.failedSamplers,glError:FG.renderer.getContext().getError()}))()`);
+    fs.writeFileSync(path.join(safeSession.artifacts,'group-lights.json'),JSON.stringify({mixed,performance:performanceRows.slice(-2)},null,2));
+    assert.deepEqual(mixed.shaderErrors,[],'Смешанный свет сохраняет материалы');
+    assert.equal(mixed.glError,0);
+    await shot('group-eight-night');
+    for(const operate of lamps.slice(2)){
+        await operate('prepare',{mount:'head'});
+        await operate('toggle');
+    }
+    const packedBudget=14;
+    await page.until(`L.getLocationPortableLightDiagnostics().shadows===${packedBudget}&&
+        (${readyShadows}).length===${packedBudget}`,'Двенадцать фонарей, ХИС и палочка получили тени');
+    await measure('group-fourteen','tactical');
+    const packed=await page.evaluate(`(()=>({
+        diagnostics:L.getLocationPortableLightDiagnostics(),
+        shaderErrors:FG.renderer.info.programs.filter(p=>p.diagnostics?.runnable===false).map(p=>p.diagnostics.programLog.slice(0,240)),
+        arrayPrograms:FG.renderer.info.programs.filter(p=>p.getUniforms().map.portableSpotDepth).length,
+        glError:FG.renderer.getContext().getError()
+    }))()`);
+    fs.writeFileSync(path.join(safeSession.artifacts,'group-packed-lights.json'),JSON.stringify({packed,performance:performanceRows.slice(-3)},null,2));
+    assert.ok(packed.arrayPrograms>0,'Материалы читают карты теней из общего массива');
+    assert.deepEqual(packed.shaderErrors,[],'Четырнадцать источников сохраняют материалы');
+    assert.equal(packed.glError,0);
+    await shot('group-fourteen-night');
+    const shadowOrbit=await page.evaluate(`(async()=>{
+        const {renderer,controls,camera,scene}=FG;
+        const lights=scene.children.filter(l=>l.isPointLight&&l.decay===.4&&l.intensity>0);
+        const result=[];
+        for(const light of lights){
+            const center=light.position.clone();
+            controls.target.copy(center);
+            const frames=[];
+            for(const [x,z] of [[-19,0],[0,-19],[21,0],[0,21],[-19,0]]){
+                camera.position.copy(center).add(new T.Vector3(x,4,z));controls.update();
+                await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+                const map=light.shadow.map,pixels=new Uint8Array(map.width*map.height*4);
+                renderer.readRenderTargetPixels(map,0,0,map.width,map.height,pixels);
+                let hash=2166136261;
+                for(const byte of pixels)hash=Math.imul(hash^byte,16777619);
+                frames.push({distance:light.position.distanceTo(center),hash,casts:light.castShadow});
+            }
+            result.push(frames);
+        }
+        return result;
+    })()`);
+    save('glow-shadow-orbit',shadowOrbit);
+    assert.ok(dragBurst.terrainPicks<=1,'Перетаскивание проверяет рельеф один раз за кадр');
+    assert.ok(shadowOrbit.every(frames=>frames.every(frame=>frame.casts&&frame.distance<1e-5&&frame.hash===frames[0].hash)),
+        'Поворот камеры не меняет положение неподвижного источника и его карту теней');
     const setGlowView=z=>page.evaluate(`(async()=>{
         FG.controls.target.set(2.5,1,${z});FG.camera.position.set(-5,5,${z});FG.controls.update();
         await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));return true;
     })()`);
     await setGlowView(38);
-    for(const [name,z] of [['ХИС',38],['Светящаяся палочка',54]]){
-        const id='pan-glow-'+z;
-        const actor=await request(`/lobbies/${lobby.id}/characters`,{name,data:{
-            inventory:{pockets:[{id,name,category:'misc',quantity:1,weight:0,volume:1}]}}},token);
-        await request(loc+'/spawn_character',{character_id:actor.id,tile_x:2,tile_y:z},token);
-        const placed=await request('/lobbies/characters/'+actor.id,null,token,'GET');
-        await request('/lobbies/characters/'+actor.id+'/portable-lights',{operation:'ignite',path:['inventory','pockets',0],
-            source_id:id,character_revision:placed.data._revision},token);
-    }
-    const shadowState="FG.scene.children.filter(l=>l.isPointLight&&l.decay===.4&&l.intensity>0).map(l=>({range:l.distance,casts:l.castShadow,ready:!!l.shadow.map&&!l.shadow.needsUpdate})).sort((a,b)=>b.range-a.range)";
-    await page.until(`(${shadowState}).length===2&&(${shadowState})[0].ready`,'ХИС получил карту тени');
+    await glows[2]('ignite');
+    const shadowState="FG.scene.children.filter(l=>l.isPointLight&&l.decay===.4&&l.intensity>0).map(l=>({z:l.position.z,casts:l.castShadow,ready:!!l.shadow.map&&!l.shadow.needsUpdate})).sort((a,b)=>a.z-b.z)";
+    await page.until(`(${shadowState}).length===3&&(${shadowState})[0].ready&&(${shadowState})[1].ready`,'ХИСы получили карты теней');
     const views=await page.evaluate(`(()=>{
-        const [his,stick]=FG.scene.children.filter(l=>l.isPointLight&&l.decay===.4&&l.intensity>0)
-            .sort((a,b)=>b.distance-a.distance);
+        const [his,,stick]=FG.scene.children.filter(l=>l.isPointLight&&l.decay===.4&&l.intensity>0)
+            .sort((a,b)=>a.position.z-b.position.z);
         const camera=FG.camera.clone(),projection=new T.Matrix4(),frustum=new T.Frustum();
         const sphere=new T.Sphere();
         let partial,clear;
@@ -388,8 +523,22 @@ module.exports=async({page,request,token,lobby,offered,loc,safeSession})=>{
     await setGlowView(38);
     const firstShadow=await page.evaluate(shadowState);
     assert.equal(partialShadow[0].casts,true,'У ХИСа есть тень, пока в кадре видна часть радиуса');
-    assert.ok(returnedShadow[1].casts&&returnedShadow[1].ready,'Палочка получила тень к следующему кадру');
+    assert.ok(returnedShadow[2].casts&&returnedShadow[2].ready,'Палочка получила тень к следующему кадру');
     assert.ok(firstShadow[0].casts&&firstShadow[0].ready,'ХИС сразу восстанавливает тень при возвращении камеры');
     fs.writeFileSync(path.join(safeSession.artifacts,'glow-shadow-pan.json'),JSON.stringify({views,partialShadow,returnedShadow,firstShadow}));
+    await page.evaluate(`(async()=>{
+        L.setLocationEditMode(true);
+        await L.applyLocationBrush(3,39,{terrain:'snow'},0);
+        await L.applyLocationBrush(4,39,{terrain:'ice'},0);
+        L.setLocationEditMode(false);
+        return true;
+    })()`);
+    const winterBudget=packedBudget;
+    await page.until(`L.getLocationPortableLightDiagnostics().shadows===${winterBudget}&&
+        (${readyShadows}).length===${winterBudget}`,'Тени работают на зимней поверхности');
+    const winter=await page.evaluate("({diagnostics:L.getLocationPortableLightDiagnostics(),terrain:L.getLocationTerrainMaterialDiagnostics(),error:FG.renderer.getContext().getError()})");
+    assert.equal(winter.terrain.shaderErrors,0,'Снег и лёд сохраняют свои материалы');
+    assert.equal(winter.error,0);
+    fs.writeFileSync(path.join(safeSession.artifacts,'group-winter-lights.json'),JSON.stringify(winter,null,2));
     console.log('Ближний свет: три фонаря, настоящая ночная Припять, одинаковые камера и пробы земли; результат сохранён.');
 };

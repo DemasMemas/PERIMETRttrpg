@@ -345,6 +345,7 @@ test('near roof cuts away while distant roof remains complete on any viewed floo
         eaveY: 5, rise: 1 }, floorLevel: 1, visualMeshes: [face, gable], cutawayFloorMesh: upperFloor },
     children: [face, gable, shadow] };
     const view = { minLevel: 0, maxLevel: 1, distant: false, plan: roof.userData.roofPlan };
+    const views = new Map([['house-a', view]]);
     let visibilityUpdates = 0;
     const context = vm.createContext({
         firstPersonView: null,
@@ -352,11 +353,11 @@ test('near roof cuts away while distant roof remains complete on any viewed floo
         camera: { position: { x: 5, y: 8, z: 5,
             distanceTo(target) { return Math.hypot(this.x - target.x, this.y - target.y, this.z - target.z); } } },
         controls: { target: { x: 5, y: 0, z: 5 } }, roofMeshes: [roof], locationObjectMeshes: [],
-        roofOpacityForCamera, roofVisibleForCamera, locationRoofsVisible: true,
+        roofOpacityForCamera, roofVisibleForCamera, locationRoofMode: 'auto',
         updateStoreyTerrainVisibility() {}, editMode: false, locationViewLevel: 0,
         THREE: { FrontSide: 0, DoubleSide: 2 },
-        locationBuildingViewsDirty: false, getLocationBuildingViews: () => new Map([['house-a', view]]),
-        applyFogOfWar: () => visibilityUpdates++, updateLocationLampFixtureFloors() {},
+        locationBuildingViewsDirty: false, getLocationBuildingViews: () => views,
+        applyFogOfWar() {}, applyLocationFloorVisibility: () => visibilityUpdates++, updateLocationLampFixtureFloors() {},
         lampRenderSources: [],
     });
     vm.runInContext(sceneSource.slice(start, end), context);
@@ -378,22 +379,16 @@ test('near roof cuts away while distant roof remains complete on any viewed floo
     context.updateRoofVisibility();
     assert.equal(upperFloor.visible, true);
     assert.equal(lowerFloor.visible, true);
-    assert.ok(face.material.opacity > 0 && face.material.opacity < 1);
-    assert.equal(face.material.transparent, true);
-    assert.equal(face.material.depthWrite, true);
-    assert.equal(face.material.side, 0);
-    assert.equal(gable.material.side, 2);
-    assert.equal(gable.material.opacity, face.material.opacity);
+    const fade = () => context.updateRoofVisibility.lastState.fadingRoofs[0]?.[1];
+    assert.ok(fade() > 0 && fade() < 1);
+    assert.equal(face.material.opacity, 1);
+    assert.equal(gable.material.opacity, 1);
     assert.equal(shadow.visible, false);
-    assert.equal(face.material.version, 1);
-    assert.equal(gable.material.version, 1);
 
-    const previousOpacity = face.material.opacity;
+    const previousOpacity = fade();
     context.camera.position.y += 0.1;
     context.updateRoofVisibility();
-    assert.ok(face.material.opacity > previousOpacity);
-    assert.equal(face.material.version, 1);
-    assert.equal(gable.material.version, 1);
+    assert.ok(fade() > previousOpacity);
 
     context.camera.position.x = 40;
     context.updateRoofVisibility();
@@ -402,8 +397,7 @@ test('near roof cuts away while distant roof remains complete on any viewed floo
     assert.equal(face.material.transparent, false);
     assert.equal(face.material.depthWrite, true);
     assert.equal(face.material.side, 2);
-    assert.equal(face.material.version, 2);
-    assert.equal(gable.material.version, 2);
+    assert.equal(fade(), undefined);
     assert.equal(view.distant, true);
     assert.equal(visibilityUpdates, 1);
     assert.equal(shadow.visible, true);
@@ -420,7 +414,7 @@ test('near roof cuts away while distant roof remains complete on any viewed floo
     assert.equal(face.visible, true);
     assert.equal(shadow.visible, true);
     context.editMode = false;
-    context.locationRoofsVisible = false;
+    context.locationRoofMode = 'hidden';
     context.updateRoofVisibility();
     assert.equal(face.visible, false);
     assert.equal(upperFloor.visible, true);
@@ -431,8 +425,74 @@ test('near roof cuts away while distant roof remains complete on any viewed floo
         cutawayFloorMesh: null }, children: [face, gable, shadow] };
     shadow.visible = true;
     context.roofMeshes = [oldRoof];
+    context.locationBuildingViewsDirty = true;
     context.updateRoofVisibility();
     assert.equal(lowerFloor.visible, true);
     assert.equal(shadow.visible, false);
     assert.match(sceneSource, /structureBuildingId\(lower\) === structureBuildingId\(floor\)/);
+});
+
+test('крыша видимого этажа остаётся, верхняя крыша следует разрезу этажей', async () => {
+    const architecture = await import(dataUrl(read('locationArchitecture.js')));
+    const { roofOpacityForCamera } = await load();
+    const plan = { x: 5, z: 5, angle: 0, width: 6, depth: 5, eaveY: 6, rise: 0 };
+    const base = { type: 'floor', properties: { level: 0, building_id: 'single' } };
+    const upper = { type: 'floor', properties: { level: 1, building_id: 'double' } };
+    const makeRoof = (object, type) => {
+        const level = architecture.structureLevel(object);
+        const face = { isMesh: true, visible: true, material: {} };
+        const mesh = { position: { x: 5, y: 6, z: 5 }, userData: {}, traverse: fn => fn(face) };
+        if (type === 'automatic') {
+            Object.assign(mesh.userData, { floorLevel: level, roofFloor: object, roofPlan: plan, visualMeshes: [face] });
+            mesh.children = [face];
+        } else {
+            mesh.userData.locationObject = { type, tile_x: 5, tile_y: 5, properties: object.properties };
+        }
+        return { mesh, face };
+    };
+    const types = ['automatic', 'roof', 'ceiling'];
+    const groundRoofs = types.map(type => makeRoof(base, type));
+    const upperRoofs = types.map(type => makeRoof(upper, type));
+    const allRoofs = [...groundRoofs, ...upperRoofs];
+    const views = new Map([
+        ['single', { minLevel: 0, maxLevel: 0, plan }],
+        ['double', { minLevel: 0, maxLevel: 1, plan }],
+    ]);
+    const context = vm.createContext({
+        ...architecture, roofOpacityForCamera, locationRoofMode: 'storey', locationViewLevel: 0,
+        camera: { position: { x: 5, y: 8, z: 5, distanceTo: () => 8 } }, controls: { target: plan },
+        roofMeshes: allRoofs.filter(({mesh}) => mesh.children).map(({mesh}) => mesh),
+        locationObjectMeshes: allRoofs.filter(({mesh}) => !mesh.children).map(({mesh}) => mesh),
+        firstPersonView: null, editMode: false, currentLocationData: { objects: [], tiles_data: [] },
+        locationBuildingViewsDirty: false, getLocationBuildingViews: () => views, locationObjectPickCache: {},
+        updateStoreyTerrainVisibility() {}, applyFogOfWar() {}, applyLocationFloorVisibility() {},
+        updateLocationLampFixtureFloors() {}, lampRenderSources: [],
+    });
+    for (const [from, to] of [['function locationBuildingAt(', 'function locationBatchStorey('],
+        ['function roofStoreyOpacity(', 'function rebuildLocationRoofs(']]) {
+        vm.runInContext(sceneSource.slice(sceneSource.indexOf(from), sceneSource.indexOf(to)), context);
+    }
+    const visible = (roofs, expected) => {
+        for (const { face } of roofs) assert.equal(face.visible, expected);
+    };
+    context.updateRoofVisibility();
+    visible(groundRoofs, true);
+    visible(upperRoofs, false);
+    context.camera.position.y = 16;
+    context.updateRoofVisibility();
+    visible(allRoofs, true);
+    const fades = context.updateRoofVisibility.lastState.fadingRoofs;
+    assert.equal(fades.length, upperRoofs.length);
+    assert.ok(fades.every(([mesh, opacity]) => upperRoofs.some(roof => roof.mesh === mesh)
+        && opacity === views.get('double').opacity && opacity > 0 && opacity < 1));
+    context.camera.position.y = 40;
+    context.updateRoofVisibility();
+    visible(allRoofs, true);
+    context.camera.position.y = 8;
+    context.locationViewLevel = 1;
+    context.updateRoofVisibility();
+    visible(allRoofs, true);
+    context.locationViewLevel = -1;
+    context.updateRoofVisibility();
+    visible(allRoofs, false);
 });

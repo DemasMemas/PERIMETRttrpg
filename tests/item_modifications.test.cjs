@@ -5,25 +5,39 @@ async function rules(){
     await module.link(()=>{throw Error('Неожиданная зависимость');});await module.evaluate();return module.namespace;
 }
 
-test('окно забрала показывает установленные улучшения без бесплатного добавления и удаления',()=>{
-    const source=fs.readFileSync(path.join(__dirname,'../app/static/js/characterSheet.js'),'utf8');
-    const begin=source.indexOf('window.openVisorModificationsModal ='),end=source.indexOf('function resetEquipmentPreset(',begin);
-    const visor={slotType:'visor',modifications:[{name:'Старая модификация',description:'Сохранена'},
-        {ruleId:'armor-g25',name:'Крепление ПНВ',level:1,description:'Крепление ПНВ'}]};
-    const helmet={installedModules:[visor]};
-    let modal;
-    const document={getElementById:()=>null,createElement:()=>({style:{},querySelector:()=>({})}),
-        body:{appendChild:element=>{modal=element;}}};
-    const context=vm.createContext({window:{},document,JSON,getItemByPath:()=>helmet,
-        showNotification:()=>{throw Error('Забрало не найдено');},
-        renderRuleModification:mod=>`<strong>${mod.name}</strong>`,
-        renderLegacyModification:mod=>`<strong>${mod.name}</strong>`});
-    vm.runInContext(source.slice(begin,end),context);
-    context.window.openVisorModificationsModal('["equipment","helmet"]','visor');
-    assert.match(modal.innerHTML,/Старая модификация/);
-    assert.match(modal.innerHTML,/Крепление ПНВ/);
-    assert.doesNotMatch(modal.innerHTML,/Добавить модификацию|visor-mod-select|data-mod-index|add-mod-btn/);
-    assert.equal(visor.modifications.length,2);
+test('ветка забрала хранит свой выбор, слоты и ранее установленные улучшения',async()=>{
+    const node = tag => ({
+        tag, children:[], dataset:{}, attributes:{}, classList:{add(){}}, style:{setProperty(){}},
+        append(...children){ this.children.push(...children); },
+        replaceChildren(){ this.children.length=0; },
+        setAttribute(key,value){ this.attributes[key]=value; },
+    });
+    const context=vm.createContext({document:{createElement:node}});
+    const source=fs.readFileSync(path.join(__dirname,'../app/static/js/modificationOptions.js'),'utf8');
+    const module=new vm.SourceTextModule(source,{context});
+    await module.link(()=>{throw Error('Неожиданная зависимость');});await module.evaluate();
+    const helmet={path:['equipment','helmet'],item:{name:'Шлем'}};
+    const visor={path:[...helmet.path,'installedModules',0],parent_path:helmet.path,
+        item:{name:'Забрало',modifications:[{name:'Старое улучшение'},
+            {ruleId:'armor-g18',branch:'Удобство',level:1}]},
+        slots:{family:'Забрала',available:2,maximum:4,used:1}};
+    const parts=node('div');let selected;
+    module.namespace.renderModificationParts(parts,[helmet,visor],helmet,entry=>{selected=entry;});
+    assert.equal(parts.children[0].attributes['aria-pressed'],'true');
+    parts.children[1].onclick();
+    assert.equal(selected,visor);
+    const map=node('div');
+    module.namespace.renderModificationMap(map,{target:visor,rules:[
+        {id:'armor-g18',name:'Система креплений',branch:'Удобство',level:1},
+    ]});
+    const all = function* (element) {
+        yield element;
+        for (const child of element.children) yield* all(child);
+    };
+    const elements=[...all(map)];
+    assert.ok(elements.some(element=>element.textContent?.includes('Занято 1 из 2')));
+    assert.ok(elements.some(element=>element.textContent==='Старое улучшение'));
+    assert.equal(elements.find(element=>element.dataset.modificationId==='armor-g18').dataset.modificationState,'installed');
 });
 
 test('фиксированные бонусы и дробные значения модификаций доходят до предпросмотра',async()=>{
@@ -184,6 +198,11 @@ test('система распределения веса экзоскелета 
     assert.equal(context.getMovementPenaltyBreakdown(data,5).unpoweredWeightUpgrade,true);
     data._artifact_profile={movement_penalty:2};
     assert.equal(context.getMovementPenaltyBreakdown(data,5).artifactPenalty,2);
+    assert.equal(context.getMovementPenaltyBreakdown(data,5).total,7);
+    data._body_transport={mode:'rope',penalty:2.5};
+    assert.equal(context.getMovementPenaltyBreakdown(data,5).bodyTransportPenalty,2.5);
+    assert.equal(context.getMovementPenaltyBreakdown(data,5).total,9.5);
+    data._body_transport=null;
     assert.equal(context.getMovementPenaltyBreakdown(data,5).total,7);
     armor.installedModules=[];
     assert.equal(context.getMovementPenaltyBreakdown(data,5).weightPenalty,1);

@@ -137,6 +137,7 @@ def create_app(config_name='default'):
 
     from app.lobbies import lobbies_bp
     app.register_blueprint(lobbies_bp, url_prefix='/lobbies')
+    from app.services import pda_heartbeat  # Регистрация обработки гибели, передачи и игрового времени.
 
     # Импорт сокет-обработчиков
     from app.sockets import register_handlers

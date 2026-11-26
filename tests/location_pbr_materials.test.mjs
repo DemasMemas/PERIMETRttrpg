@@ -18,17 +18,19 @@ class Vector3 {
 
 const context = vm.createContext({ console });
 const shaderChunks = {
-    map_fragment: '#ifdef USE_MAP\nvec4 texelColor = texture2D(map, vMapUv);\n#endif',
+    map_fragment: '#ifdef USE_MAP\nvec4 sampledDiffuseColor = texture2D(map, vMapUv);\ndiffuseColor *= sampledDiffuseColor;\n#endif',
     normal_fragment_maps: '#ifdef USE_NORMALMAP\nvec3 mapN = texture2D(normalMap, vNormalMapUv).xyz;\n#endif',
     roughnessmap_fragment: '#ifdef USE_ROUGHNESSMAP\nroughnessFactor *= texture2D(roughnessMap, vRoughnessMapUv).g;\n#endif',
     metalnessmap_fragment: '#ifdef USE_METALNESSMAP\nmetalnessFactor *= texture2D(metalnessMap, vMetalnessMapUv).b;\n#endif',
     aomap_fragment: '#ifdef USE_AOMAP\nambientOcclusion *= texture2D(aoMap, vAoMapUv).r;\n#endif',
 };
-const three = new vm.SyntheticModule(['TextureLoader', 'Vector3', 'RepeatWrapping', 'SRGBColorSpace', 'ShaderChunk'], function () {
+const three = new vm.SyntheticModule(['TextureLoader', 'Vector3', 'Color', 'RepeatWrapping', 'SRGBColorSpace', 'LinearSRGBColorSpace', 'ShaderChunk'], function () {
     this.setExport('TextureLoader', TextureLoader);
     this.setExport('Vector3', Vector3);
+    this.setExport('Color', class { constructor(value) { this.value = value; } });
     this.setExport('RepeatWrapping', 'repeat');
     this.setExport('SRGBColorSpace', 'srgb');
+    this.setExport('LinearSRGBColorSpace', 'srgb-linear');
     this.setExport('ShaderChunk', shaderChunks);
 }, { context });
 const source = await readFile(new URL('../app/static/js/locationPbrMaterials.js', import.meta.url), 'utf8');
@@ -38,8 +40,47 @@ await module.link(specifier => {
     return three;
 });
 await module.evaluate();
-const { alignLocationPbrFloorUvs, applyLocationPbrMaterial, releaseLocationPbrMaterial, releaseLocationPbrTextures,
+const { alignLocationPbrFloorUvs, alignLocationPbrWallUvs, applyLocationPbrMaterial, releaseLocationPbrMaterial, releaseLocationPbrTextures,
     tileLocationPbrBoxUvs } = module.namespace;
+
+test('цвет отделки доступен до загрузки карт и сохраняет яркостный рисунок', async () => {
+    const material = {
+        userData: {}, color: { set(value) { this.value = value; } },
+        onBeforeCompile() {}, customProgramCacheKey() { return 'wall'; },
+    };
+    applyLocationPbrMaterial(material, {
+        color: '/wallpaper/color.jpg', normal: '/wallpaper/normal.jpg', arm: '/wallpaper/arm.jpg',
+    }, undefined, {tint: '#9a806b', luminance: .183, fallbackColor: '#6e7265'});
+    assert.equal(material.color.value, '#9a806b');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(material.color.value, 0xffffff);
+    const shader = {uniforms: {}, fragmentShader: '#include <common>\n#include <map_fragment>'};
+    material.onBeforeCompile(shader, {});
+    assert.equal(shader.uniforms.locationSurfaceTint.value.value, '#9a806b');
+    assert.equal(shader.uniforms.locationSurfaceLuminance.value, .183);
+    assert.match(shader.fragmentShader, /surfaceTone = dot\(sampledDiffuseColor\.rgb/);
+    assert.match(shader.fragmentShader, /diffuseColor \*= sampledDiffuseColor/);
+    assert.equal(material.customProgramCacheKey(), 'wall:location-surface-tint');
+});
+
+test('соседние бетонные секции сохраняют фазу рисунка на стыке', () => {
+    const project = (point, nz, rotation) => {
+        const values = [];
+        const attribute = ([x, y, z]) => ({ count: 1, getX: () => x, getY: () => y, getZ: () => z });
+        const geometry = { attributes: {
+            position: attribute(point), normal: attribute([0, 0, nz]),
+            uv: { setXY(_index, u, v) { values.push(u, v); }, clone() { return {}; } },
+        }, setAttribute() {} };
+        alignLocationPbrWallUvs(geometry, { localToWorld(value) { return value; } }, rotation, [8, 2]);
+        return values;
+    };
+    const first = project([6, 2.4, 3.1], 1, 0);
+    const reversed = project([6, 2.4, 3.1], -1, Math.PI);
+    const farther = project([8, 2.4, 3.1], 1, 0);
+    assert.ok(Math.abs(first[0] - reversed[0]) < 1e-10);
+    assert.equal(first[1], reversed[1]);
+    assert.ok(Math.abs(farther[0] - first[0] - .25) < 1e-10);
+});
 
 test('PBR texture slots use color sRGB and share the packed ARM map', async () => {
     const material = { userData: {}, color: { set(value) { this.value = value; } } };
@@ -68,7 +109,7 @@ test('height parallax self-shadows directional light and composes the existing s
     applyLocationPbrMaterial(material, {
         color: '/concrete/color.jpg', normal: '/concrete/normal.jpg', arm: '/concrete/arm.jpg',
         height: '/concrete/height.jpg', heightScale: 0.02, heightFade: [12, 36],
-    });
+    }, { outputColorSpace: 'srgb-linear' });
     await new Promise(resolve => setImmediate(resolve));
     const shader = {
         uniforms: {},
@@ -81,6 +122,7 @@ test('height parallax self-shadows directional light and composes the existing s
                 #include <normal_fragment_maps>
                 #include <lights_fragment_end>
                 #include <aomap_fragment>
+                #include <colorspace_fragment>
             }`,
     };
     const compile = material.onBeforeCompile;
@@ -92,8 +134,11 @@ test('height parallax self-shadows directional light and composes the existing s
     assert.match(shader.fragmentShader, /locationReliefSun\[0\]\.color \*= locationHeightSelfShadow/);
     assert.doesNotMatch(shader.fragmentShader, /reflectedLight\.direct(?:Diffuse|Specular) \*=/);
     assert.match(shader.fragmentShader, /reflectedLight\.indirectDiffuse \*= locationCavityShade/);
+    assert.match(shader.fragmentShader, /textureGrad\(locationHeightMap, uv, dx, dy\)/);
+    assert.match(shader.fragmentShader, /locationSampleHeight\(sampleUv, dx, dy\)/);
     assert.match(shader.fragmentShader, /#ifdef USE_AOMAP\s+ambientOcclusion \*= texture2D\(aoMap, \(vAoMapUv \+ locationParallaxOffset\)\)/);
     assert.match(shader.fragmentShader, /existing static-light hook/);
+    assert.match(shader.fragmentShader, /#include <colorspace_fragment>\s+gl_FragColor = sRGBTransferOETF\(gl_FragColor\);/);
     assert.match(material.customProgramCacheKey(), /existing-static-light-key/);
     assert.match(material.customProgramCacheKey(), /height-parallax/);
 });

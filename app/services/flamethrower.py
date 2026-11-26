@@ -255,7 +255,10 @@ def fire(actor,state,plan):
         item['uses']=charges(item)-plan['charges'];item.setdefault('attributes',{})['uses_remaining']=item['uses']
     wear=C._weapon_use_wear(weapon,fire_mode='burst' if mode=='long' else 'unaimed')
     from app.services import noise
-    noise_targets=noise.apply(actor.location,actor.pos_x,actor.pos_y,actor.floor_level or 0,3 if kind=='jet' else 4)
+    from app.services.character_stealth import shot_sound
+    volume = 3 if kind == 'jet' else 4
+    shot_sound(actor, volume)
+    noise_targets=noise.apply(actor.location,actor.pos_x,actor.pos_y,actor.floor_level or 0,volume)
     flag_modified(actor.character,'data')
     return {'name':('Струйный' if kind=='jet' else 'Реактивный')+' огнемёт','action_points':plan['action_points'],
         'roll_required':True,'check':check,'success':success,'target':{'x':x,'y':y},'hits':hits,

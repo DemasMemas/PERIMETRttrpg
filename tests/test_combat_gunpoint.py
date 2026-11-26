@@ -1,3 +1,7 @@
+from copy import deepcopy
+
+import pytest
+
 from app.extensions import db
 from app.models import (
     Lobby,
@@ -8,6 +12,7 @@ from app.models import (
     User,
 )
 from app.services.combat import CombatService
+from app.services.exceptions import ValidationError
 
 
 def health_data():
@@ -143,6 +148,12 @@ def test_gunpoint_placement_and_reaction_shot_are_server_authoritative(app, monk
     state.current_location_character_id = placed_target.id
     state.turn_index = 1
     db.session.commit()
+    with pytest.raises(ValidationError, match='после действия цели'):
+        CombatService.perform_action(location.id, user.id, placed_attacker.id, 'gunpoint_shot')
+    used = CombatService.perform_action(location.id, user.id, placed_target.id, 'change_facing',
+                                        facing_x=1, facing_y=0, payment='free')
+    holder = next(entry for entry in used['state']['characters'] if entry['location_character_id'] == placed_attacker.id)
+    assert holder['gunpoint']['can_shoot'] is True
     shot = CombatService.perform_action(
         location.id,
         user.id,
@@ -159,6 +170,56 @@ def test_gunpoint_placement_and_reaction_shot_are_server_authoritative(app, monk
     assert attacker.data["weapons"][0]["installedMagazine"]["ammo"][0]["quantity"] == 1
     assert "gunpoint" not in attacker.data["health"]["combatMeta"]
     assert shot["attack"]["weapon_jam"]["triggered"] is True
+
+
+def test_unconscious_target_needs_no_roll_and_allows_the_paid_shot_in_the_same_turn(app, monkeypatch):
+    user, location, attacker, target, holder, placed_target, _ = create_gunpoint_combat()
+    data = deepcopy(target.data)
+    data['health']['effects'] = [{'type': 'unconsciousness', 'name': 'Без сознания', 'active': True}]
+    target.data = data
+    db.session.commit()
+    monkeypatch.setattr('app.services.brigadier_order.boost_roll',
+                        lambda *_: pytest.fail('Для цели без сознания бросок не нужен'))
+    result = CombatService.perform_action(location.id, user.id, holder.id, 'place_gunpoint',
+                                          target_character_id=placed_target.character_id, target_zone='head')
+    assert (result['gunpoint']['success'], result['gunpoint']['roll'], result['gunpoint']['difficulty']) == (True, None, None)
+    assert result['gunpoint']['action_points'] == 3
+    entry = attacker.data['health']['combatMeta']['actionJournal'][-1]
+    assert entry['action_points'] == 3
+    assert 'без броска' in entry['outcome']
+    assert CombatService.perform_action(location.id, user.id, holder.id, 'gunpoint_shot')['attack']['hits'] == 1
+    assert holder.action_points_current == 1
+    assert 'gunpoint' not in attacker.data['health']['combatMeta']
+
+
+def test_failed_placement_is_paid_and_cannot_be_attempted_again_that_round(app, monkeypatch):
+    user, location, _, _, holder, target, _ = create_gunpoint_combat()
+    monkeypatch.setattr('app.services.brigadier_order.boost_roll', lambda *_: ([1], 1, 0))
+    kwargs = {'target_character_id': target.character_id, 'target_zone': 'chest'}
+    result = CombatService.perform_action(location.id, user.id, holder.id, 'place_gunpoint', **kwargs)
+    assert result['gunpoint']['success'] is False
+    assert holder.action_points_current == 3
+    with pytest.raises(ValidationError, match='cannot be repeated'):
+        CombatService.perform_action(location.id, user.id, holder.id, 'place_gunpoint', **kwargs)
+    assert holder.action_points_current == 3
+
+
+def test_leaving_reach_opens_reaction_until_the_target_ends_turn(app, monkeypatch):
+    user, location, attacker, _, holder, target, state = create_gunpoint_combat()
+    monkeypatch.setattr('app.services.brigadier_order.boost_roll', lambda *_: ([20], 20, 0))
+    CombatService.perform_action(location.id, user.id, holder.id, 'place_gunpoint',
+                                 target_character_id=target.character_id, target_zone='chest')
+    state.current_location_character_id = target.id
+    state.turn_index = 1
+    target.movement_points_current = 10
+    db.session.commit()
+    CombatService.move_character(location.id, user.id, target.character_id, 5, 3, movement_mode='walk')
+    assert not CombatService._is_adjacent(holder, target)
+    holder_state = next(c for c in CombatService.get_state(location.id, user.id)['characters']
+                        if c['location_character_id'] == holder.id)
+    assert holder_state['gunpoint']['can_shoot'] is True
+    CombatService.end_turn(location.id, user.id, location_character_id=target.id)
+    assert 'gunpoint' not in attacker.data['health']['combatMeta']
 
 
 def test_gunpoint_head_costs_three_action_points(app, monkeypatch):

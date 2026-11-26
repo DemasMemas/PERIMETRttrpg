@@ -1,7 +1,7 @@
 import { waterProfileControls } from './waterProfiles.js';
 import {initPdaProximity} from './pdaProximity.js';
 // static/js/main.js
-import { initWorldNumericInputs, getWorldNumericValue, bindNumericInput, readNumericInput, syncNumericInput } from './worldNumericInputs.js';
+import { initWorldNumericInputs, getWorldNumericValue, bindNumericInput, bindRepeatedStep, readNumericInput, syncNumericInput } from './worldNumericInputs.js';
 
 import { addTerrainMaterialOptions } from './terrainMaterialCatalog.js';
 import { initSocket } from './socketHandlers.js';
@@ -42,10 +42,10 @@ import { openCharacterSheet, closeCharacterSheet, exportCharacter, importCharact
 import { setCurrentLobbyId as setCharLobbyId } from './characterSheet.js';
 import {
     initLocationScene, loadLocationInStages, startLocationLoadDiagnostics, prepareInitialLocationFrame,
-    updateCharacterPosition, setCurrentLocationId, getCurrentLocationId,
+    updateCharacterPosition, setCurrentLocationId, getCurrentLocationId, playLocationMutantAction,
     loadCombatStartRequests, handleCombatStartRequest, handleCombatStartRequestResolved,
-    addDeleteLocationButton, setDeleteButtonVisible, addEditLocationButton, setEditButtonVisible,
-    addLocationGridButton, addLocationRoofButton, addLocationFloorMenu,
+    addEditLocationButton,
+    addLocationGridButton, addLocationRoofButton, addLocationFloorMenu, addLocationCreatureRoster,
     getLocationViewLevel, setLocationViewLevel, destroyLocationScene,
     setLocationBrushRadius, setLocationBrushHeight, setLocationBrushTerrain, setLocationGrassSubtype,
     setLocationSculptSettings, getLocationSculptSettings,
@@ -62,9 +62,10 @@ import {
     cancelLocationPaste,
     paintLocationDarknessAtTile, saveLocationEnvironment,
     getLocationLightingPreset, setLocationAssetPreset, clearLocationAssetPreset,
-    setLocationAssetElevation,
+    setLocationAssetElevation, setLocationAssetRotation,
     setLocationAssetDimensions, getSelectedLocationEditorAsset, getLocationBuildingIds, getLocationBuildingLevels,
     canRestoreGeneratedLocationFloor, restoreGeneratedLocationFloor, generateLocationFloorInterior, generateLocationFurniture,
+    editLocationInteriorFinishes,
     getSelectedLocationFloorFit, fitSelectedLocationFloorToBuilding,
     addFloorAboveSelectedLocationAsset, beginMoveSelectedLocationAsset,
     beginRotateSelectedLocationAsset, beginResizeSelectedLocationAsset, cancelLocationAssetResize,
@@ -72,10 +73,13 @@ import {
     deleteSelectedLocationAsset, toggleSelectedLocationAssetsHidden, toggleSelectedLocationFire,
     updateSelectedLocationAssetDetails, previewSelectedLocationLamp, updateSelectedLocationRoof, generateSelectedLocationRoof,
     setSelectedLocationTraversalCategory, setSelectedLocationCover, setSelectedLocationLock, setSelectedLocationSignText,
+    setSelectedLocationSurface,
     setLocationDarknessOverlayVisible,
+    setLocationRadiationOverlay, getLocationRadiationSources, selectLocationRadiationSource,
+    previewSelectedLocationRadiation, saveSelectedLocationRadiation,
 } from './locationScene.js';
 import { getUserColorHex, updateMyColor } from './colors.js';
-import { openLobbyRestModal, closeLobbyRestModal, saveLobbyTimeActivity, startLobbyRest } from './rest.js';
+import { openLobbyRestModal, closeLobbyRestModal, startLobbyRest } from './rest.js';
 import { initTimePlanning } from './timePlanning.js';
 import {
     beginWorldGroupCreation,
@@ -212,8 +216,6 @@ window.toggleEditMode = function() {
     if (window.isLocationActive) {
         const newMode = !getLocationEditMode();
         setLocationEditMode(newMode);
-        const btn = document.getElementById('edit-toggle');
-        if (btn) btn.style.background = newMode ? '#4a6fa5' : '';
         if (!newMode) collapseMapToolsPanel();
         else expandMapToolsPanel();
     } else {
@@ -287,9 +289,14 @@ function setLocationViewActive(active) {
         if (clock && menu) menu.querySelector('.lobby-name')?.after(clock);
         document.getElementById('location-time-btn')?.remove();
         document.getElementById('location-weather-btn')?.remove();
-        for (const id of ['actions-toggle', 'chat-toggle', 'common-tools-toggle']) {
+        for (const id of ['actions-toggle', 'chat-toggle', 'common-tools-toggle', 'characters-toggle', 'participants-toggle']) {
             const launcher = document.getElementById(id);
             if (menu && launcher) menu.insertBefore(launcher, anchor);
+        }
+        const plans = document.getElementById('time-plans-btn');
+        if (menu && plans?.classList.contains('location-room-control')) {
+            plans.classList.remove('location-room-control');
+            menu.insertBefore(plans, document.getElementById('world-travel-btn'));
         }
     }
     document.getElementById('canvas-container').style.display = active ? 'none' : 'block';
@@ -326,6 +333,11 @@ function addLocationRoomControls() {
         button.onclick = callback; group.appendChild(button);
     };
     add('location-time-btn', 'Время', () => { closeSettings(); panel.hidden = !panel.hidden; });
+    const plans = document.getElementById('time-plans-btn');
+    if (plans) {
+        plans.classList.add('location-room-control');
+        group.appendChild(plans);
+    }
     add('location-weather-btn', 'Погода', () => { panel.hidden = true; openSettings('weather'); });
 }
 
@@ -335,6 +347,7 @@ function clearLocationEditorSubscriptions() {
         ['location-editor-buildings-changed', 'locationBuildingListHandler'],
         ['location-editor-active-building', 'locationActiveBuildingHandler'],
         ['location-editor-resize', 'locationAssetResizeHandler'],
+        ['location-radiation-changed', 'locationRadiationListHandler'],
     ]) {
         if (window[key]) window.removeEventListener(event, window[key]);
         delete window[key];
@@ -342,7 +355,6 @@ function clearLocationEditorSubscriptions() {
 }
 
 window.enterLocation = async function(locationId, { scoutView = null } = {}) {
-    window.locationScoutView=scoutView;
     clearLocationEditorSubscriptions();
     window.cancelCommonMapTool?.();
     window.clearDirectWorldObjectSelection?.();
@@ -381,7 +393,7 @@ window.enterLocation = async function(locationId, { scoutView = null } = {}) {
 
         // Инициализируем сцену локации
         const initStartedAt = performance.now();
-        initLocationScene('location-canvas');
+        initLocationScene('location-canvas', { scoutView });
         startLocationLoadDiagnostics(networkMs, performance.now() - initStartedAt);
         const loaded = await loadLocationInStages(data, {
             signal,
@@ -391,6 +403,7 @@ window.enterLocation = async function(locationId, { scoutView = null } = {}) {
         addLocationRoofButton();
         addLocationGridButton();
         addLocationFloorMenu();
+        addLocationCreatureRoster();
         addLocationRoomControls();
 
         setLocationBrushRadius(window.brushRadius);
@@ -412,11 +425,7 @@ window.enterLocation = async function(locationId, { scoutView = null } = {}) {
             const locationWorldRules = await Server.getWorldRules(currentLobbyId, { signal }).catch(() => ({ anomalies: [] }));
             if (!isCurrentSceneLoading(loadingToken)) return;
             window.locationAnomalyCatalog = locationWorldRules.anomalies || [];
-            // Кнопки удаления и редактирования параметров
-            addDeleteLocationButton(async () => { await deleteCurrentLocation(locationId); });
-            setDeleteButtonVisible(true);
-            addEditLocationButton(() => openLocationEditModal(currentLocationData));
-            setEditButtonVisible(true);
+            addEditLocationButton(window.toggleEditMode);
 
             const toolsPanel = document.getElementById('panel-tools');
             if (toolsPanel) {
@@ -494,6 +503,7 @@ window.enterLocation = async function(locationId, { scoutView = null } = {}) {
                             <label>Здание <select id="loc-structure-building" class="form-control" style="width:auto;"></select></label>
                             <button type="button" id="loc-restore-generated-floor" hidden>Восстановить пол дома</button>
                             <button type="button" id="loc-generate-interior">Изменить планировку этажа…</button>
+                            <button type="button" id="loc-edit-interior-finishes">Отделка этажа и комнат…</button>
                             <button type="button" id="loc-generate-furniture">Расставить мебель…</button>
                             <input id="loc-structure-building-id" type="hidden" value="${editorBuildingId}">
                             <label>Этаж для изменений <select id="loc-structure-level" class="form-control"></select></label>
@@ -579,6 +589,41 @@ window.enterLocation = async function(locationId, { scoutView = null } = {}) {
                     height: createToolSection('Высота', ['loc-edit-height']),
                     radiation: createToolSection('Радиация', ['loc-edit-radiation']),
                 };
+                sections.radiation.insertAdjacentHTML('beforeend', `
+                    <label><input type="checkbox" data-radiation-overlay> Показать источники</label>
+                    <div class="location-radiation-sources" data-radiation-sources hidden></div>
+                `);
+                const radiationToggle = sections.radiation.querySelector('[data-radiation-overlay]');
+                const radiationList = sections.radiation.querySelector('[data-radiation-sources]');
+                let openRadiationFromList = false;
+                const renderRadiationSources = () => {
+                    radiationList.hidden = !radiationToggle.checked;
+                    radiationList.replaceChildren();
+                    if (!radiationToggle.checked) return;
+                    const sources = getLocationRadiationSources();
+                    const legend = document.createElement('small');
+                    legend.textContent = sources.length ? 'Яркие клетки — излучение ассетов. Приглушённые — фон клеток.'
+                        : 'На этом этаже нет излучающих ассетов.';
+                    radiationList.appendChild(legend);
+                    for (const source of sources) {
+                        const button = document.createElement('button');
+                        button.type = 'button';
+                        button.className = 'btn btn-secondary';
+                        button.textContent = `${source.label} · ${source.power} за раунд · (${Math.floor(source.x)}, ${Math.floor(source.z)})`;
+                        button.onclick = () => {
+                            selectLocationTool('select');
+                            openRadiationFromList = true;
+                            selectLocationRadiationSource(source.selection);
+                        };
+                        radiationList.appendChild(button);
+                    }
+                };
+                radiationToggle.onchange = () => {
+                    setLocationRadiationOverlay(radiationToggle.checked);
+                    renderRadiationSources();
+                };
+                window.locationRadiationListHandler = renderRadiationSources;
+                window.addEventListener('location-radiation-changed', renderRadiationSources);
                 const autoExpandLabel = document.createElement('label');
                 autoExpandLabel.innerHTML = '<input type="checkbox" data-map-editor-auto-expand> Раскрывать панель при смене инструмента';
                 const editModeLabel = document.getElementById('loc-edit-toggle-checkbox').closest('label');
@@ -613,7 +658,7 @@ window.enterLocation = async function(locationId, { scoutView = null } = {}) {
                         <div><dt>Режим и размещение</dt><dd>E — редактирование. При размещении ассета Q / E поворачивают его на 15°. R без доступного изменения размера переключает ластик.</dd></div>
                         <div><dt>Выбор объектов</dt><dd>Shift + клик — несколько объектов · короткий ПКМ — снять выделение или отменить размещение · H — скрыть / показать · Delete — удалить.</dd></div>
                         <div><dt>Перемещение и поворот</dt><dd>G — переместить · T — повернуть мышью. Shift при повороте — шаг 15°, Ctrl — вокруг центра группы. ЛКМ — подтвердить · Esc — отменить.</dd></div>
-                        <div><dt>Размер</dt><dd>R — размер одного объекта · X / Y / Z — ось. Для постройки тяните грань: Shift — симметрично, Ctrl — шаг 0,1 м (пол — 1 м), отпускание ЛКМ — сохранить. Для декора двигайте мышь и подтвердите ЛКМ. Esc — отменить / выйти. + / = / − — масштаб выделенных объектов по всем осям.</dd></div>
+                        <div><dt>Размер</dt><dd>R — размер одного объекта · X / Y / Z — ось. Для постройки тяните грань. Shift — симметрично, Ctrl — шаг 0,1 м (пол — 1 м). Для декора двигайте мышь и подтвердите ЛКМ. Нажмите или удерживайте + / = / −, чтобы изменить масштаб выделенных объектов. Отпустите клавишу для сохранения. Esc — отменить.</dd></div>
                         <div><dt>Кисть и точный ввод</dt><dd>Alt + = / − — радиус · [ / ] — тип покрытия · = / − без выделенного объекта — высота. Ползунки: высота — 0,1; радиация — 0,5. Числовые поля сохраняют точность; Enter или потеря фокуса подтверждают ввод.</dd></div>
                         <div><dt>Камера</dt><dd>W / A / S / D — движение · удержание и движение ПКМ — вращение · колесо — приближение.</dd></div>
                     </dl>`;
@@ -787,6 +832,8 @@ window.enterLocation = async function(locationId, { scoutView = null } = {}) {
                     if (environmentSection) environmentSection.hidden = tool !== 'light';
                     if (sceneSettingsSection) sceneSettingsSection.hidden = tool !== 'settings';
                     setLocationDarknessOverlayVisible(tool === 'light');
+                    setLocationRadiationOverlay(tool === 'radiation' && radiationToggle.checked);
+                    if (tool === 'radiation') renderRadiationSources();
                     if (!['assets','building'].includes(tool)) setLocationBuildMode('terrain');
                     else if (activeAsset) setLocationAssetPreset(activeAsset);
                     setLocationEraserMode(tool === 'erase');
@@ -838,17 +885,23 @@ window.enterLocation = async function(locationId, { scoutView = null } = {}) {
                         <label><span data-placement-height-label>Высота от земли, м</span>
                             <input class="form-control" type="number" data-placement-height min="0" max="10" step="any">
                         </label>
+                        <div class="location-asset-placement-angle" data-placement-angle hidden>
+                            <label>Поворот, ° <input class="form-control" type="number" min="0" max="360" step="any"
+                                value="0" data-exclusive-max="true" data-placement-rotation></label>
+                            <span>Q/E · 15°</span>
+                        </div>
                         <div class="location-asset-dimensions" data-placement-size>
                             <label>Длина X, м <input class="form-control" type="number" data-placement-dimension="width" min="0.005" max="30" step="any"></label>
                             <label>Ширина Z, м <input class="form-control" type="number" data-placement-dimension="depth" min="0.005" max="30" step="any"></label>
                             <label>Высота модели, м <input class="form-control" type="number" data-placement-dimension="height" min="0.005" max="20" step="any"></label>
                         </div>
-                        <label data-placement-building-field style="display:none;">Здание <select class="form-control" data-placement-building></select></label>
-                        <button type="button" data-placement-new-building style="display:none;">Новое здание</button>
+                        <div class="location-asset-actions location-asset-placement-building" hidden>
+                            <label data-placement-building-field hidden>Здание <select class="form-control" data-placement-building></select></label>
+                            <label data-placement-level-field hidden>Этаж размещения <input class="form-control" type="number" step="1" value="0" data-placement-level></label>
+                            <button type="button" data-placement-new-building hidden title="Начать отдельное здание при ручном размещении деталей">Новое здание</button>
+                            <label data-placement-roof-type-field hidden>Крыша <select class="form-control" data-placement-roof-type><option value="gable">Двускатная</option><option value="flat">Плоская</option><option value="none">Без автоматической крыши</option></select></label>
+                        </div>
                         <input type="hidden" data-placement-building-id value="${editorBuildingId}">
-                        <label data-placement-level-field style="display:none;">Этаж размещения <input class="form-control" type="number" step="1" value="0" data-placement-level></label>
-                        <label data-placement-roof-type-field style="display:none;">Крыша <select class="form-control" data-placement-roof-type><option value="gable">Двускатная</option><option value="flat">Плоская</option><option value="none">Без автоматической крыши</option></select></label>
-                        <span data-placement-angle style="display:none;">Поворот: 0° · Q/E: 15°</span>
                         <span class="location-asset-placement-hint">Наведите на карту и кликните для размещения · ПКМ: отмена</span>
                     </div>
                     <div class="location-asset-inspector"></div>
@@ -860,7 +913,7 @@ window.enterLocation = async function(locationId, { scoutView = null } = {}) {
                 for (const id of ['loc-structure-building', 'loc-structure-level']) {
                     buildingTools.appendChild(document.getElementById(id).closest('label'));
                 }
-                for (const id of ['loc-generate-interior', 'loc-generate-furniture', 'loc-restore-generated-floor']) {
+                for (const id of ['loc-generate-interior', 'loc-edit-interior-finishes', 'loc-generate-furniture', 'loc-restore-generated-floor']) {
                     buildingTools.appendChild(document.getElementById(id));
                 }
                 assetSection.querySelector('.location-house-generator').after(buildingTools);
@@ -880,6 +933,7 @@ window.enterLocation = async function(locationId, { scoutView = null } = {}) {
                 sections.select.appendChild(assetInspector);
                 const assetPlacement = assetSection.querySelector('.location-asset-placement');
                 const placementHeight = assetPlacement.querySelector('[data-placement-height]');
+                const placementRotation = assetPlacement.querySelector('[data-placement-rotation]');
                 const assetSearch = assetSection.querySelector('.location-asset-search');
                 const houseButton = assetSection.querySelector('[data-house-draw]');
                 houseButton.onclick = () => {
@@ -896,7 +950,7 @@ window.enterLocation = async function(locationId, { scoutView = null } = {}) {
                     if (enabled) hint.textContent = 'Потяните ЛКМ от первого угла до противоположного; затем настройте здание и проверьте предпросмотр.';
                 };
                 const anomalyAssets = (locationWorldRules.anomalies || []).map(anomaly => ({
-                    id: `anomaly_${anomaly.key}`, group: 'Аномалии', kind: 'decor',
+                    id: `anomaly_${anomaly.key}`, group: 'Аномалии', kind: 'decor', rank: anomaly.rank,
                     label: anomaly.name, icon: '✧', color: '#79d7dd',
                 }));
                 const allLocationAssets = [...LOCATION_ASSETS, ...anomalyAssets].filter(asset => !asset.hidden)
@@ -918,13 +972,16 @@ window.enterLocation = async function(locationId, { scoutView = null } = {}) {
                     assetPlacement.querySelector('[data-placement-height-label]').textContent = activeAsset.kind === 'lamp'
                         ? 'Высота над полом этажа, м' : 'Высота от уровня этажа, м';
                     assetPlacement.querySelector('[data-placement-size]').hidden = activeAsset.id?.startsWith('anomaly_');
-                    assetPlacement.querySelector('[data-placement-building-field]').style.display = activeAsset.kind === 'structure' ? '' : 'none';
-                    assetPlacement.querySelector('[data-placement-new-building]').style.display = activeAsset.kind === 'structure' ? '' : 'none';
-                    assetPlacement.querySelector('[data-placement-level-field]').style.display =
-                        ['structure', 'lamp'].includes(activeAsset.kind) ? '' : 'none';
-                    assetPlacement.querySelector('[data-placement-roof-type-field]').style.display = activeAsset.id === 'floor' ? '' : 'none';
-                    assetPlacement.querySelector('[data-placement-angle]').style.display = activeAsset.kind === 'structure'
-                        || activeAsset.kind === 'decor' || activeAsset.lightKind === 'spot' ? '' : 'none';
+                    const structure = activeAsset.kind === 'structure';
+                    const hasLevel = structure || activeAsset.kind === 'lamp';
+                    assetPlacement.querySelector('.location-asset-placement-building').hidden = !hasLevel;
+                    assetPlacement.querySelector('[data-placement-building-field]').hidden = !structure;
+                    assetPlacement.querySelector('[data-placement-new-building]').hidden = !structure;
+                    assetPlacement.querySelector('[data-placement-level-field]').hidden = !hasLevel;
+                    assetPlacement.querySelector('[data-placement-roof-type-field]').hidden = activeAsset.id !== 'floor';
+                    assetPlacement.querySelector('[data-placement-angle]').hidden = !(
+                        (structure && activeAsset.mount !== 'wall' && activeAsset.id !== 'wall_bulb')
+                        || activeAsset.kind === 'decor' || activeAsset.lightKind === 'spot');
                     const dimensions = assetDimensions(activeAsset, activeAsset.kind, activeAsset.lightKind || activeAsset.id);
                     assetPlacement.querySelectorAll('[data-placement-dimension]').forEach(input => {
                         const axis = input.dataset.placementDimension;
@@ -950,6 +1007,26 @@ window.enterLocation = async function(locationId, { scoutView = null } = {}) {
                     else activeAsset.elevation = value;
                     setLocationAssetElevation(value);
                 } });
+                bindNumericInput(placementRotation, {
+                    onCommit: setLocationAssetRotation,
+                    precision: 3,
+                    blurOnCommit: true,
+                });
+                const createCategoryTab = (group, subgroup = '', expand) => {
+                    const tab = document.createElement('button');
+                    tab.type = 'button';
+                    tab.textContent = subgroup || group;
+                    tab.dataset.assetGroup = group;
+                    tab.dataset.assetSubgroup = subgroup;
+                    tab.onclick = () => {
+                        expand?.();
+                        activeGroup = group;
+                        activeSubgroup = subgroup;
+                        assetSearch.value = '';
+                        renderAssetCards();
+                    };
+                    return tab;
+                };
                 const renderAssetCards = () => {
                     const libraryVisible = window.locationEditorTool === 'assets';
                     for (const node of [assetTabs.parentElement, assetSearch,
@@ -957,24 +1034,33 @@ window.enterLocation = async function(locationId, { scoutView = null } = {}) {
                     if (!libraryVisible) return;
                     const search = assetSearch.value.trim().toLocaleLowerCase('ru');
                     if (!assetTabs.childElementCount) {
-                        for (const group of groups) {
-                            for (const subgroup of group === 'Природа' ? ['', ...natureGroups] : ['']) {
-                                const tab = document.createElement('button');
-                                tab.type = 'button';
-                                tab.textContent = subgroup || group;
-                                tab.dataset.assetGroup = group;
-                                tab.dataset.assetSubgroup = subgroup;
-                                tab.onclick = () => {
-                                    activeGroup = group;
-                                    activeSubgroup = subgroup;
-                                    assetSearch.value = '';
-                                    renderAssetCards();
-                                };
-                                assetTabs.appendChild(tab);
-                            }
+                        for (const [index, group] of groups.entries()) {
+                            const names = group === 'Природа' ? natureGroups : [...new Set(
+                                allLocationAssets.filter(entry => entry.group === group).map(entry => entry.subgroup).filter(Boolean)
+                            )];
+                            const heading = document.createElement('div');
+                            heading.className = 'location-asset-category';
+                            const subgroups = document.createElement('div');
+                            subgroups.className = 'location-asset-subgroups';
+                            subgroups.id = `location-asset-subgroups-${index}`;
+                            subgroups.append(...names.map(name => createCategoryTab(group, name)));
+                            const toggle = document.createElement('button');
+                            toggle.type = 'button';
+                            toggle.className = 'location-asset-category-toggle';
+                            toggle.setAttribute('aria-controls', subgroups.id);
+                            toggle.setAttribute('aria-label', `Подкатегории «${group}»`);
+                            const setExpanded = expanded => {
+                                subgroups.hidden = !expanded;
+                                toggle.setAttribute('aria-expanded', String(expanded));
+                                toggle.title = expanded ? 'Свернуть подкатегории' : 'Развернуть подкатегории';
+                            };
+                            toggle.onclick = () => setExpanded(subgroups.hidden);
+                            setExpanded(group === activeGroup);
+                            heading.append(createCategoryTab(group, '', () => setExpanded(true)), toggle);
+                            assetTabs.append(heading, subgroups);
                         }
                     }
-                    for (const tab of assetTabs.children) {
+                    for (const tab of assetTabs.querySelectorAll('[data-asset-group]')) {
                         tab.setAttribute('aria-pressed', String(!search && tab.dataset.assetGroup === activeGroup
                             && tab.dataset.assetSubgroup === activeSubgroup));
                     }
@@ -993,7 +1079,12 @@ window.enterLocation = async function(locationId, { scoutView = null } = {}) {
                             const preview = document.createElement('span');
                             preview.setAttribute('aria-hidden', 'true');
                             const thumbnail = locationAssetThumbnail(asset.id);
-                            if (thumbnail) {
+                            if (asset.visual?.thumbnailImage) {
+                                preview.className = 'location-asset-thumbnail';
+                                preview.style.backgroundImage = `url("${asset.visual.thumbnailImage}")`;
+                                preview.style.backgroundSize = 'contain';
+                                preview.style.backgroundPosition = 'center';
+                            } else if (thumbnail) {
                                 preview.className = 'location-asset-thumbnail';
                                 preview.style.backgroundSize = thumbnail.size;
                                 preview.style.backgroundPosition = thumbnail.position;
@@ -1050,7 +1141,8 @@ window.enterLocation = async function(locationId, { scoutView = null } = {}) {
                     for (const select of buildingSelectors) {
                         select.replaceChildren(...ids.map((id, index) => new Option(`Здание ${index + 1}`, id)));
                         if (!activeBuildingId) select.add(new Option('Без привязки', ''));
-                        else if (!ids.includes(activeBuildingId)) select.add(new Option('Выберите построенный дом', activeBuildingId));
+                        else if (!ids.includes(activeBuildingId)) select.add(new Option(
+                            select === buildingSelectors[1] ? 'Новое здание (до размещения)' : 'Выберите построенный дом', activeBuildingId));
                         select.value = activeBuildingId;
                     }
                     for (const input of buildingFields) input.value = activeBuildingId;
@@ -1061,6 +1153,7 @@ window.enterLocation = async function(locationId, { scoutView = null } = {}) {
                     document.getElementById('loc-restore-generated-floor').hidden =
                         !canRestoreGeneratedLocationFloor(activeBuildingId, activeLevel);
                     document.getElementById('loc-generate-interior').disabled = !ids.includes(activeBuildingId);
+                    document.getElementById('loc-edit-interior-finishes').disabled = !ids.includes(activeBuildingId);
                     document.getElementById('loc-generate-furniture').disabled = !ids.includes(activeBuildingId);
                     document.getElementById('loc-generate-anomalies').disabled = !ids.includes(activeBuildingId);
                 };
@@ -1108,6 +1201,12 @@ window.enterLocation = async function(locationId, { scoutView = null } = {}) {
                     try {await generateLocationFurniture(activeBuildingId,activeLevel);}
                     finally {button.disabled=false;renderBuildingControls();}
                 };
+                document.getElementById('loc-edit-interior-finishes').onclick = async event => {
+                    const button = event.currentTarget;
+                    button.disabled = true;
+                    try { await editLocationInteriorFinishes(activeBuildingId, activeLevel); }
+                    finally { button.disabled = false; renderBuildingControls(); }
+                };
                 document.getElementById('loc-generate-anomalies').onclick=async event=>{
                     const density = readNumericInput(document.querySelector('[data-building-anomaly-density]'), { report: true });
                     if (!Number.isFinite(density)) return;
@@ -1117,12 +1216,16 @@ window.enterLocation = async function(locationId, { scoutView = null } = {}) {
                 };
                 renderBuildingControls();
                 let lampInspectorSave = Promise.resolve();
+                let radiationInspectorSave = Promise.resolve();
+                let radiationPreviewKey = null;
+                let heightHoldKey = null;
                 const pendingInspectorSaves = new Map();
                 let colorDraft = null;
                 let copiedAssetColor = '';
                 const renderAssetSelection = () => {
                     const selection = getSelectedLocationEditorAsset();
-                    if (selection && pendingInspectorSaves.has(selection.selectionKey)) return;
+                    if (selection && (pendingInspectorSaves.has(selection.selectionKey) || heightHoldKey === selection.selectionKey)) return;
+                    if (radiationPreviewKey !== selection?.selectionKey) radiationPreviewKey = null;
                     if (colorDraft?.selectionKey !== selection?.selectionKey) colorDraft = null;
                     // A socket echo must not discard a number still being typed.
                     const focused = document.activeElement;
@@ -1136,6 +1239,7 @@ window.enterLocation = async function(locationId, { scoutView = null } = {}) {
                     const keepRoofOpen=assetInspector.querySelector('[data-roof-section-fields]')?.open||false;
                     const keepCoverOpen=assetInspector.querySelector('[data-selected-cover-fields]')?.open||false;
                     const keepLockOpen=assetInspector.querySelector('[data-selected-lock-fields]')?.open||false;
+                    const keepRadiationOpen = assetInspector.querySelector('[data-selected-radiation-fields]')?.open || openRadiationFromList;
                     assetInspector.replaceChildren();
                     if (!selection) {
                         const hint = document.createElement('p');
@@ -1143,6 +1247,7 @@ window.enterLocation = async function(locationId, { scoutView = null } = {}) {
                         assetInspector.appendChild(hint);
                         return;
                     }
+                    openRadiationFromList = false;
                     assetInspector.innerHTML = `
                         <div class="location-asset-selection-heading"><strong data-asset-name></strong><span data-asset-position></span></div>
                         <div class="location-asset-height-control">
@@ -1175,6 +1280,16 @@ window.enterLocation = async function(locationId, { scoutView = null } = {}) {
                             <span data-fit-floor-reason hidden></span>
                         </div>
                         <label data-selected-roof-type-field style="display:none;">Крыша <select class="form-control" data-selected-roof-type><option value="gable">Двускатная</option><option value="flat">Плоская</option><option value="none">Без автоматической крыши</option></select></label>
+                        <section data-selected-surface hidden>
+                            <label>Материал поверхности <select class="form-control" data-surface-material></select></label>
+                            <div data-surface-paint hidden>
+                                <label><input type="checkbox" data-surface-tint-enabled> Свой цвет отделки</label>
+                                <label>Цвет <input class="form-control" type="color" data-surface-tint></label>
+                            </div>
+                            <label>Разрушенность <select class="form-control" data-surface-state></select></label>
+                            <small data-surface-breach hidden>Через пролом можно видеть и стрелять. В проломе пола нет опоры.</small>
+                            <div class="location-asset-actions"><button type="button" data-surface-save>Сохранить поверхность</button></div>
+                        </section>
                         <details data-roof-section-fields hidden><summary>Параметры секции крыши</summary>
                             <label>Область<select class="form-control" data-roof-scope><option value="body">Корпус и его сопряжения</option><option value="section">Только эта секция</option></select></label>
                             <label>Тип<select class="form-control" data-roof-setting="type"><option value="flat">Плоская</option><option value="shed">Односкатная</option><option value="gable">Двускатная</option></select></label>
@@ -1203,6 +1318,18 @@ window.enterLocation = async function(locationId, { scoutView = null } = {}) {
                             </div>
                             <button type="button" class="btn btn-secondary" data-cover-save>Сохранить укрытие</button>
                         </details>
+                        <details class="location-cover-settings" data-selected-radiation-fields hidden>
+                            <summary>Радиация</summary>
+                            <label><input type="checkbox" data-radiation-enabled> Источник радиации</label>
+                            <div class="location-cover-fields" data-radiation-values>
+                                <label>Мощность за раунд <input class="form-control" type="number" min="0.1" max="10" step="any" data-radiation-power></label>
+                                <label>Дальность, клеток <input class="form-control" type="number" min="0" max="10" step="1" data-radiation-radius></label>
+                            </div>
+                            <small>Дальность от края объекта. При 0 фонит только под объектом.</small>
+                            <div class="location-asset-actions">
+                                <button type="button" class="location-radiation-preview" data-radiation-preview aria-pressed="false">Показать зону</button>
+                            </div>
+                        </details>
                         <div class="location-cover-settings" data-selected-sign-fields hidden>
                             <div class="location-cover-fields">
                                 <label>Лицевая сторона <textarea class="form-control" data-sign-field="front" rows="3" maxlength="280"></textarea></label>
@@ -1215,15 +1342,15 @@ window.enterLocation = async function(locationId, { scoutView = null } = {}) {
                         </div>
                         <details class="location-cover-settings" data-selected-lock-fields hidden>
                             <summary>Настройка замка</summary>
-                            <div class="location-cover-fields">
+                            <div class="location-lock-fields">
                                 <label><input type="checkbox" data-lock-setting="locked"> Заперт</label>
-                                <label>СЛ взлома <select class="form-control" data-lock-setting="difficulty">
+                                <label><input type="checkbox" data-lock-setting="jammed"> Заклинило</label>
+                                <label class="location-lock-difficulty">Сложность взлома <select class="form-control" data-lock-setting="difficulty">
                                     <option value="3">Очень лёгкий · 3</option><option value="5">Лёгкий · 5</option>
                                     <option value="8">Средний · 8</option><option value="10">Тяжёлый · 10</option>
                                     <option value="13">Очень тяжёлый · 13</option><option value="15">Безумный · 15</option>
                                     <option value="18">Невозможный · 18</option>
                                 </select></label>
-                                <label><input type="checkbox" data-lock-setting="jammed"> Заклинило</label>
                             </div><button type="button" class="btn btn-secondary" data-lock-save>Сохранить замок</button>
                         </details>
                         <div class="location-asset-resize-tools" data-resize-tools hidden>
@@ -1241,6 +1368,9 @@ window.enterLocation = async function(locationId, { scoutView = null } = {}) {
                                 <label>X, м <input class="form-control" type="number" data-asset-field="x" step="any"></label>
                                 <label>Z, м <input class="form-control" type="number" data-asset-field="z" step="any"></label>
                                 <label data-angle-label>Угол, ° <input class="form-control" type="number" data-asset-field="rotation" step="any"></label>
+                                ${selection.tiltable && selection.selectedCount===1 ? `
+                                    <label>Наклон вперёд / назад, ° <input class="form-control" type="number" data-asset-field="tiltX" min="-180" max="180" step="any"></label>
+                                    <label>Наклон вбок, ° <input class="form-control" type="number" data-asset-field="tiltZ" min="-180" max="180" step="any"></label>` : ''}
                                 <label data-lamp-field>Яркость <input class="form-control" type="number" data-asset-field="intensity" min="0" max="10" step="any"></label>
                                 <label data-lamp-field>Радиус, м <input class="form-control" type="number" data-asset-field="distance" min="1" max="30" step="any"></label>
                                 ${Object.entries(selection.colorChannels || { color: 'Цвет' }).map(([field, label]) => `
@@ -1255,6 +1385,9 @@ window.enterLocation = async function(locationId, { scoutView = null } = {}) {
                                     </div>
                                 `).join('')}
                             </div>
+                            ${selection.selectedCount === 1 && selection.openingInfill != null ? `
+                                <label><input type="checkbox" data-opening-infill ${selection.openingInfill ? 'checked' : ''}>
+                                    ${selection.structureType === 'door' ? 'Дверь на месте' : 'Стекло на месте'}</label>` : ''}
                             <button type="button" class="btn btn-secondary" data-asset-save>Сохранить параметры</button>
                         </details>
                         <details class="location-cover-settings" data-building-attachment hidden>
@@ -1318,6 +1451,62 @@ window.enterLocation = async function(locationId, { scoutView = null } = {}) {
                         };
                     }
                     const signFields = assetInspector.querySelector('[data-selected-sign-fields]');
+                    const radiationFields = assetInspector.querySelector('[data-selected-radiation-fields]');
+                    radiationFields.hidden = selection.radiation === undefined || selection.selectedCount !== 1;
+                    if (!radiationFields.hidden) {
+                        radiationFields.open = keepRadiationOpen;
+                        const enabled = radiationFields.querySelector('[data-radiation-enabled]');
+                        const power = radiationFields.querySelector('[data-radiation-power]');
+                        const radius = radiationFields.querySelector('[data-radiation-radius]');
+                        const preview = radiationFields.querySelector('[data-radiation-preview]');
+                        enabled.checked = Boolean(selection.radiation);
+                        power.value = selection.radiation?.power ?? 5;
+                        radius.value = selection.radiation?.radius ?? 1;
+                        const read = () => ({ power: power.valueAsNumber, radius: radius.valueAsNumber });
+                        const valid = () => power.value !== '' && radius.value !== ''
+                            && power.validity.valid && radius.validity.valid;
+                        const sync = () => {
+                            power.disabled = radius.disabled = !enabled.checked;
+                            preview.disabled = !enabled.checked || !valid();
+                            const showing = !preview.disabled && radiationPreviewKey === selection.selectionKey;
+                            preview.setAttribute('aria-pressed', String(showing));
+                            preview.textContent = showing ? 'Скрыть зону' : 'Показать зону';
+                            previewSelectedLocationRadiation(showing ? read() : null);
+                        };
+                        const saveRadiation = () => {
+                            if (enabled.checked && !valid()) return false;
+                            const settings = enabled.checked ? read() : null;
+                            const key = selection.selectionKey;
+                            pendingInspectorSaves.set(key, (pendingInspectorSaves.get(key) || 0) + 1);
+                            const run = async () => {
+                                try {
+                                    return getSelectedLocationEditorAsset()?.selectionKey === key
+                                        && await saveSelectedLocationRadiation(settings);
+                                } finally {
+                                    const pending = pendingInspectorSaves.get(key) - 1;
+                                    if (pending) pendingInspectorSaves.set(key, pending);
+                                    else pendingInspectorSaves.delete(key);
+                                    renderAssetSelection();
+                                }
+                            };
+                            radiationInspectorSave = radiationInspectorSave.then(run, run);
+                            return radiationInspectorSave;
+                        };
+                        for (const input of [power, radius]) {
+                            bindNumericInput(input, { onCommit: saveRadiation });
+                            input.addEventListener('input', sync);
+                        }
+                        enabled.onchange = () => {
+                            if (!enabled.checked) radiationPreviewKey = null;
+                            sync();
+                            void saveRadiation();
+                        };
+                        preview.onclick = () => {
+                            radiationPreviewKey = radiationPreviewKey === selection.selectionKey ? null : selection.selectionKey;
+                            sync();
+                        };
+                        sync();
+                    }
                     signFields.hidden = selection.signText == null || selection.selectedCount !== 1;
                     if (!signFields.hidden) {
                         const inputs = [...signFields.querySelectorAll('[data-sign-field]')];
@@ -1431,6 +1620,49 @@ window.enterLocation = async function(locationId, { scoutView = null } = {}) {
                     const roofTypeInput = assetInspector.querySelector('[data-selected-roof-type]');
                     roofTypeInput.parentElement.style.display = selection.selectedCount === 1 && selection.roofType !== undefined ? '' : 'none';
                     if (selection.roofType !== undefined) roofTypeInput.value = selection.roofType;
+                    const surfaceFields = assetInspector.querySelector('[data-selected-surface]');
+                    surfaceFields.hidden = selection.selectedCount !== 1 || !selection.surface;
+                    if (!surfaceFields.hidden) {
+                        const surface = selection.surface;
+                        const material = surfaceFields.querySelector('[data-surface-material]');
+                        material.add(new Option(`Исходный · ${surface.original}`, ''));
+                        for (const {id, label} of surface.options) material.add(new Option(label, id));
+                        material.value = surface.material;
+                        const paint = surfaceFields.querySelector('[data-surface-paint]');
+                        const tintEnabled = paint.querySelector('[data-surface-tint-enabled]');
+                        const tint = paint.querySelector('[data-surface-tint]');
+                        const refreshPaint = () => {
+                            const option = surface.options.find(entry => entry.id === material.value);
+                            const color = option ? option.tintable && option.color : surface.originalTint;
+                            paint.hidden = !color;
+                            tint.disabled = !tintEnabled.checked;
+                            if (!tintEnabled.checked && color) tint.value = color;
+                        };
+                        tintEnabled.checked = Boolean(surface.tint);
+                        if (surface.tint) tint.value = surface.tint;
+                        material.onchange = refreshPaint;
+                        tintEnabled.onchange = refreshPaint;
+                        refreshPaint();
+                        const condition = surfaceFields.querySelector('[data-surface-state]');
+                        condition.add(new Option('Исходное состояние', ''));
+                        for (const [id, label] of selection.surface.states) condition.add(new Option(label, id));
+                        condition.value = selection.surface.condition;
+                        const refreshBreachHint = () => {
+                            surfaceFields.querySelector('[data-surface-breach]').hidden = condition.value !== 'breached';
+                        };
+                        condition.onchange = refreshBreachHint;
+                        refreshBreachHint();
+                        const save = surfaceFields.querySelector('[data-surface-save]');
+                        save.onclick = async () => {
+                            save.disabled = true;
+                            try {
+                                if (await setSelectedLocationSurface(material.value, condition.value,
+                                    paint.hidden || !tintEnabled.checked ? null : tint.value)) {
+                                    showNotification('Поверхность сохранена', 'success');
+                                }
+                            } finally { if (save.isConnected) save.disabled = false; }
+                        };
+                    }
                     for (const input of assetInspector.querySelectorAll('[data-asset-field]')) {
                         const field = input.dataset.assetField;
                         input.value = colorDraft?.values[field] ?? selection[field] ?? '';
@@ -1556,8 +1788,9 @@ window.enterLocation = async function(locationId, { scoutView = null } = {}) {
                         lampInspectorSave = lampInspectorSave.then(run, run);
                         return lampInspectorSave;
                     };
-                    const saveFields = async () => {
+                    const saveFields = async openingInfill => {
                         const fields = readFields();
+                        if (fields && typeof openingInfill === 'boolean') fields.openingInfill = openingInfill;
                         return fields ? saveDetails(fields) : false;
                     };
                     bindNumericInput(levelInput, { onCommit: saveFields });
@@ -1579,16 +1812,35 @@ window.enterLocation = async function(locationId, { scoutView = null } = {}) {
                     assetInspector.querySelector('[data-asset-action="rotate"]').disabled = selection.selectedCount === 1
                         && selection.kind === 'lamp' && selection.lightKind !== 'spot';
                     assetInspector.querySelectorAll('[data-height-step]').forEach(button => {
-                        button.onclick = async () => {
+                        let startHeight;
+                        const step = () => {
                             const value = readNumericInput(heightInput, { report: true });
-                            if (!Number.isFinite(value)) return;
-                            heightInput.value = Math.max(Number(heightInput.min), Math.min(Number(heightInput.max),
+                            if (!Number.isFinite(value)) return false;
+                            const nextHeight = Math.max(Number(heightInput.min), Math.min(Number(heightInput.max),
                                 value + Number(button.dataset.heightStep)));
-                            await saveFields();
+                            if (nextHeight === value) return false;
+                            heightHoldKey = selection.selectionKey;
+                            startHeight ??= value;
+                            heightInput.value = nextHeight;
+                            return true;
                         };
+                        bindRepeatedStep(button, {
+                            step,
+                            commit: () => {
+                                heightHoldKey = null;
+                                startHeight = undefined;
+                                void saveFields();
+                            },
+                            cancel: () => {
+                                heightHoldKey = null;
+                                if (startHeight !== undefined) heightInput.value = startHeight;
+                                startHeight = undefined;
+                            },
+                        });
                     });
                     assetInspector.querySelector('[data-asset-save]').onclick = async () => {
-                        if (await saveFields()) showNotification('Параметры обновлены', 'success');
+                        const infill = assetInspector.querySelector('[data-opening-infill]');
+                        if (await saveFields(infill ? infill.checked : undefined)) showNotification('Параметры обновлены', 'success');
                     };
                     const resizeState = getLocationAssetResizeState();
                     const resizeTools = assetInspector.querySelector('[data-resize-tools]');
@@ -1688,6 +1940,9 @@ window.enterLocation = async function(locationId, { scoutView = null } = {}) {
                         <span data-environment-status role="status">Изменения видны на карте до сохранения</span>
                     </div>
                 `;
+                const management = document.createElement('div');
+                sceneSettingsSection.append(management);
+                mountLocationManagementControls(management, currentLocationData);
                 toolsRoot.append(environmentSection, sceneSettingsSection);
                 environmentSection.hidden = window.locationEditorTool !== 'light';
                 sceneSettingsSection.hidden = window.locationEditorTool !== 'settings';
@@ -1985,8 +2240,6 @@ window.exitLocation = function() {
     destroyLocationScene();
 
     // Удаляем кнопки удаления/редактирования
-    const delBtn = document.getElementById('delete-location-btn');
-    if (delBtn) delBtn.remove();
     const editBtn = document.getElementById('edit-location-btn');
     if (editBtn) editBtn.remove();
     document.getElementById('location-grid-btn')?.remove();
@@ -2132,121 +2385,96 @@ async function createLocationFromModal() {
     }
 }
 
-function openLocationEditModal(locationData) {
-    let dominantTerrain = 'grass';
-    let terrainCount = {};
+function mountLocationManagementControls(container, locationData) {
+    const tiles = locationData.tiles_data || [];
+    const terrainCounts = new Map();
     let hasObjects = false;
-    if (locationData.tiles_data && locationData.tiles_data.length) {
-        for (let row of locationData.tiles_data) {
-            for (let tile of row) {
-                const t = tile.terrain || 'grass';
-                terrainCount[t] = (terrainCount[t] || 0) + 1;
-                if (tile.objects && tile.objects.length) hasObjects = true;
-            }
-        }
-        let maxCount = 0;
-        for (let [t, count] of Object.entries(terrainCount)) {
-            if (count > maxCount) {
-                maxCount = count;
-                dominantTerrain = t;
-            }
+    for (const row of tiles) {
+        for (const tile of row) {
+            const terrain = tile.terrain || 'grass';
+            terrainCounts.set(terrain, (terrainCounts.get(terrain) || 0) + 1);
+            hasObjects ||= Boolean(tile.objects?.length);
         }
     }
-
-    const modal = document.createElement('div');
-    modal.className = 'modal';
-    modal.innerHTML = `
-        <div class="modal-content" style="max-width: 620px;max-height:90vh;overflow:auto;">
-            <span class="close" onclick="this.closest('.modal').remove()">&times;</span>
-            <h3>Редактирование локации</h3>
-            <div class="form-group">
-                <label>Название</label>
-                <input type="text" id="edit-loc-name" value="${escapeHtml(locationData.name)}" class="form-control">
+    const dominant = [...terrainCounts].sort((a, b) => b[1] - a[1])[0]?.[0] || 'grass';
+    const terrainOptions = [
+        ['grass', 'Поле / Трава'], ['forest', 'Лес'], ['rock', 'Горы / Камни'], ['swamp', 'Болото'],
+        ['water', 'Вода'], ['desert', 'Пустыня'], ['urban', 'Город / Руины'], ['camp', 'Лагерь'],
+    ];
+    container.className = 'location-management-settings';
+    container.innerHTML = `
+        <section class="map-editor-section">
+            <h4>Подлокация</h4>
+            <label>Название <input type="text" data-location-name required value="${escapeHtml(locationData.name)}" class="form-control"></label>
+            <div class="location-management-size">
+                <label>Ширина <input type="number" data-location-width min="10" max="100" step="1" required value="${locationData.grid_width}" class="form-control"></label>
+                <label>Высота <input type="number" data-location-height min="10" max="100" step="1" required value="${locationData.grid_height}" class="form-control"></label>
             </div>
-            <div class="form-group">
-                <label>Ширина (тайлов)</label>
-                <input type="number" id="edit-loc-width" value="${locationData.grid_width}" min="10" max="100" class="form-control">
+            <button type="button" class="btn btn-sm btn-primary" data-location-save>Сохранить название и размер</button>
+        </section>
+        <section class="map-editor-section">
+            <label>Тип ландшафта <select data-location-terrain class="form-control">
+                ${terrainOptions.map(([value, label]) => `<option value="${value}"${(dominant === value || dominant === 'sand' && value === 'desert') ? ' selected' : ''}>${label}</option>`).join('')}
+            </select></label>
+            <label><input type="checkbox" data-location-decoration ${hasObjects ? 'checked' : ''}> Генерировать декоративные объекты</label>
+            <div class="location-management-actions">
+                <button type="button" class="btn btn-sm btn-secondary" data-location-regenerate>Перегенерировать ландшафт</button>
+                <button type="button" class="btn btn-sm btn-danger" data-location-clear>Очистить структуры</button>
+                <button type="button" class="btn btn-sm btn-danger" data-location-delete>Удалить подлокацию</button>
             </div>
-            <div class="form-group">
-                <label>Высота (тайлов)</label>
-                <input type="number" id="edit-loc-height" value="${locationData.grid_height}" min="10" max="100" class="form-control">
-            </div>
-            <div class="form-group">
-                <label>Тип ландшафта</label>
-                <select id="edit-loc-terrain" class="form-control">
-                    <option value="grass" ${dominantTerrain === 'grass' ? 'selected' : ''}>🌿 Поле / Трава</option>
-                    <option value="forest" ${dominantTerrain === 'forest' ? 'selected' : ''}>🌲 Лес</option>
-                    <option value="rock" ${dominantTerrain === 'rock' ? 'selected' : ''}>⛰️ Горы / Камни</option>
-                    <option value="swamp" ${dominantTerrain === 'swamp' ? 'selected' : ''}>💧 Болото</option>
-                    <option value="water" ${dominantTerrain === 'water' ? 'selected' : ''}>🌊 Вода</option>
-                    <option value="desert" ${dominantTerrain === 'sand' ? 'selected' : ''}>🏜️ Пустыня</option>
-                    <option value="urban" ${dominantTerrain === 'urban' ? 'selected' : ''}>🏙️ Город / Руины</option>
-                    <option value="camp" ${dominantTerrain === 'camp' ? 'selected' : ''}>🔥 Лагерь</option>
-                </select>
-            </div>
-            <div class="form-group">
-                <label><input type="checkbox" id="edit-loc-gen-objects" ${hasObjects ? 'checked' : ''}> Генерировать декоративные объекты</label>
-            </div>
-            <div class="form-group">
-                <button id="regenerate-loc-btn" class="btn btn-secondary">🔄 Перегенерировать ландшафт</button>
-            </div>
-            <div class="form-group" style="padding:10px 12px;border:1px solid rgba(172,75,57,.45);background:rgba(91,31,23,.16);border-radius:7px;">
-                <label style="display:flex;gap:8px;align-items:flex-start;cursor:pointer;">
-                    <input type="checkbox" id="edit-loc-delete-structures" style="margin-top:3px;">
-                    <span>
-                        <strong>Удалить все созданные структуры</strong><br>
-                        <small style="opacity:.75;">Будут удалены стены, полы, двери, мебель и контейнеры. Декор, аномалии и предметы на земле сохранятся.</small>
-                    </span>
-                </label>
-            </div>
-            <div class="form-actions">
-                <button id="save-loc-changes" class="btn btn-primary">Сохранить</button>
-                <button class="btn btn-secondary" onclick="this.closest('.modal').remove()">Отмена</button>
-            </div>
-        </div>
-    `;
-    document.body.appendChild(modal);
-    modal.style.display = 'flex';
-    let tempTiles = null;
-    document.getElementById('regenerate-loc-btn').onclick = () => {
-        const newWidth = parseInt(document.getElementById('edit-loc-width').value);
-        const newHeight = parseInt(document.getElementById('edit-loc-height').value);
-        const terrainType = document.getElementById('edit-loc-terrain').value;
-        const genObjects = document.getElementById('edit-loc-gen-objects').checked;
-        if (isNaN(newWidth) || isNaN(newHeight)) return;
-        tempTiles = generateLocationTiles(terrainType, newWidth, newHeight, genObjects);
-        showNotification('Ландшафт перегенерирован. Не забудьте сохранить.', 'success');
-    };
-    document.getElementById('save-loc-changes').onclick = async () => {
-        const newName = document.getElementById('edit-loc-name').value;
-        let newWidth = parseInt(document.getElementById('edit-loc-width').value);
-        let newHeight = parseInt(document.getElementById('edit-loc-height').value);
-        const deleteStructures = document.getElementById('edit-loc-delete-structures').checked;
-        if (deleteStructures && !window.confirm('Удалить все созданные структуры этой локации? Отменить это действие после сохранения будет нельзя.')) {
-            return;
-        }
-        let finalTiles = tempTiles;
-        if (!finalTiles) finalTiles = locationData.tiles_data;
-        if (newWidth !== locationData.grid_width || newHeight !== locationData.grid_height) {
-            finalTiles = resizeTilesData(finalTiles, newWidth, newHeight);
-        }
+        </section>`;
+    const field = key => container.querySelector(`[data-location-${key}]`);
+    const name = field('name'), width = field('width'), height = field('height');
+    let saving = false;
+    const update = async updates => {
+        if (saving || Number(getCurrentLocationId()) !== Number(locationData.id)) return;
+        saving = true;
+        container.querySelectorAll('button').forEach(button => { button.disabled = true; });
         try {
-            const updates = {
-                name: newName,
-                grid_width: newWidth,
-                grid_height: newHeight,
-                delete_structures: deleteStructures,
-            };
-            if (tempTiles || newWidth !== locationData.grid_width || newHeight !== locationData.grid_height) {
-                updates.tiles_data = finalTiles;
-            }
             await Server.updateLocation(currentLobbyId, locationData.id, updates);
-            showNotification('Локация обновлена', 'success');
-            modal.remove();
-            window.enterLocation(locationData.id);
-        } catch (err) {
-            showNotification(err.message);
+            showNotification('Подлокация обновлена', 'success');
+            if (Number(getCurrentLocationId()) === Number(locationData.id)) {
+                const stayEditing = getLocationEditMode();
+                await window.enterLocation(locationData.id);
+                if (stayEditing && Number(getCurrentLocationId()) === Number(locationData.id)) {
+                    setLocationEditMode(true);
+                    expandMapToolsPanel();
+                    window.selectLocationEditorTool?.('settings');
+                }
+            }
+        } catch (error) {
+            showNotification(error.message);
+        } finally {
+            saving = false;
+            container.querySelectorAll('button').forEach(button => { button.disabled = false; });
         }
+    };
+    field('save').onclick = () => {
+        if (![name, width, height].every(input => input.reportValidity())) return;
+        const updates = { name: name.value.trim(), grid_width: width.valueAsNumber, grid_height: height.valueAsNumber };
+        if (updates.grid_width !== locationData.grid_width || updates.grid_height !== locationData.grid_height) {
+            updates.tiles_data = resizeTilesData(tiles, updates.grid_width, updates.grid_height);
+        }
+        return update(updates);
+    };
+    field('regenerate').onclick = () => {
+        if (![width, height].every(input => input.reportValidity())) return;
+        if (!window.confirm('Заменить ландшафт и декор подлокации?')) return;
+        const grid_width = width.valueAsNumber, grid_height = height.valueAsNumber;
+        const tiles_data = generateLocationTiles(field('terrain').value, grid_width, grid_height, field('decoration').checked);
+        return update({ grid_width, grid_height, tiles_data });
+    };
+    field('clear').onclick = () => {
+        if (window.confirm('Удалить стены, полы, двери, мебель и контейнеры подлокации?')) {
+            return update({ delete_structures: true });
+        }
+    };
+    field('delete').onclick = async event => {
+        if (saving || !window.confirm(`Удалить подлокацию «${locationData.name}» целиком?`)) return;
+        const button = event.currentTarget;
+        button.disabled = true;
+        try { await deleteCurrentLocation(locationData.id); }
+        finally { button.disabled = false; }
     };
 }
 
@@ -2323,6 +2551,7 @@ if (socket) {
                     s.height,
                     s.appearance,
                     s.condition_state,
+                    s.mutant_variant,
                 );
             });
         });
@@ -2345,6 +2574,7 @@ if (socket) {
         }
     });
     socket.on('character_moved', (data) => {
+        if (data.mutant_jump && Number(data.location_id) !== Number(getCurrentLocationId())) return;
         updateCharacterPosition(data.character_id, data.x, data.y, data);
         for (const check of data.slip_checks || []) {
             showNotification(`Лёд · Ловкость: ${check.total} против СЛ12 — ${check.success ? 'успех' : 'провал, переход на ходьбу'}`, 'system');
@@ -2354,6 +2584,11 @@ if (socket) {
             const damage = (data.fall.legs || []).reduce((sum,leg)=>sum+Number(leg.damage || 0),0);
             const outcome = data.fall.artifact ? `${data.fall.artifact} погасила удар` : `урон ногам: ${damage}`;
             showNotification(`Падение с ${Number(data.fall.height).toFixed(1)} м · ${outcome}`, 'system');
+        }
+    });
+    socket.on('location_mutant_animation', data => {
+        if (Number(data.location_id) === Number(getCurrentLocationId())) {
+            playLocationMutantAction(data.character_id, data.clip);
         }
     });
     socket.on('movement_rejected', (data) => {
@@ -2441,6 +2676,7 @@ if (socket) {
                 data.character.height,
                 data.character.appearance,
                 data.character.condition_state ?? data.character.condition?.state,
+                data.character.mutant_variant,
             );
         });
     });
@@ -2502,6 +2738,9 @@ if (socket) {
 
     socket.on('combat_state', syncCombatState);
     socket.on('combat_state_updated', syncCombatState);
+    socket.on('pda_screen_usage', data => {
+        import('./locationScene.js').then(module => module.applyPdaScreenUsage(data));
+    });
     socket.on('combat_explosion', (data) => {
         if (Number(data?.location_id) !== Number(getCurrentLocationId())) return;
         import('./locationScene.js').then(module => module.showCombatExplosion(data));
@@ -2576,7 +2815,6 @@ window.showNpcGeneratorSettings = showNpcGeneratorSettings;
 window.showCreateMutantForm = showCreateMutantForm;
 window.openLobbyRestModal = openLobbyRestModal;
 window.closeLobbyRestModal = closeLobbyRestModal;
-window.saveLobbyTimeActivity = saveLobbyTimeActivity;
 window.startLobbyRest = startLobbyRest;
 window.openWorldTravelModal = openWorldTravelModal;
 window.closeWorldTravelModal = closeWorldTravelModal;

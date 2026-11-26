@@ -23,11 +23,17 @@ def glove_protection(data):
     return max(0, CombatService._coerce_float(attrs.get('anomaly_protection_bonus'), 0))
 
 
-def craft_difficulty_modifier(data):
+def craft_difficulty_modifier(data, lobby_id=None):
+    from app.services.catalog_descriptions import glove_name
     from app.services.combat import CombatService
+    from app.services.item_template_lookup import resolve_item_template
     item = _item(data, 'gloves')
-    template = CombatService._equipment_template(item) if item else None
-    if not template or template.category != 'gloves' or str(item.get('name') or '').strip().casefold() != str(template.name).strip().casefold():
+    template = resolve_item_template(item, lobby_id) if item else None
+    if not template or template.category != 'gloves':
+        return 0
+    name = str(glove_name(item.get('name')) or '').strip().casefold()
+    template_name = str(glove_name(template.name) or '').strip().casefold()
+    if name != template_name:
         return 0
     attrs = template.attributes if isinstance(template.attributes, dict) else {}
     return max(-5, min(0, CombatService._coerce_float(attrs.get('craft_difficulty_modifier'), 0)))
@@ -80,28 +86,36 @@ def darkness_modifier(data, stat, *, jammed_by=None):
 def validate_glasses(data, previous=None):
     from app.services.combat import CombatService
     from app.services.exceptions import ValidationError
+    from app.services.helmet_compatibility import is_gas_mask_helmet, is_respirator
     equipment = (data or {}).get('equipment') or {}
     if not isinstance(equipment, dict):
         return
+    def worn(value, slot):
+        slots = (value or {}).get('equipment')
+        item = slots.get(slot) if isinstance(slots, dict) else None
+        return item if isinstance(item, dict) and (item.get('templateId') or item.get('name')) else {}
     if previous is not None:
         def identity(value):
-            return [(slot, _item(value, slot).get('id'), _item(value, slot).get('templateId'),
-                     _item(value, slot).get('name'),
-                     [(module.get('templateId'), module.get('name'), module.get('slotType'))
-                      for module in _item(value, slot).get('installedModules') or [] if isinstance(module, dict)])
-                    for slot in ('glasses', 'helmet', 'gasMask', 'armor')]
+            return [(item.get('id'), item.get('templateId'), item.get('name'), item.get('eyePhysicalProtection'),
+                     [(module.get('templateId'), module.get('name'), module.get('slotType'),
+                       module.get('protectionDisabled'), module.get('stopLayerBroken'))
+                      for module in item.get('installedModules') or [] if isinstance(module, dict)])
+                    for item in (worn(value, slot) for slot in ('glasses', 'helmet', 'gasMask', 'armor'))]
         if identity(previous) == identity(data):
             return  # Старый несовместимый комплект не мешает сохранить другие поля листа.
-    glasses, attrs = _worn(data, 'glasses')
+    glasses = worn(data, 'glasses')
     if not glasses:
         return
-    mask = _item(data, 'gasMask')
-    if attrs.get('incompatible_with_gasmask') and (mask.get('templateId') or mask.get('name')):
-        raise ValidationError('Защитные очки нельзя носить вместе с противогазом. Сначала снимите один из предметов.')
-    if attrs.get('incompatible_with_visor'):
-        helmet = _item(data, 'helmet')
-        armor = _item(data, 'armor')
-        integrated = CombatService._integrated_helmet_from_armor(armor, CombatService._equipment_template(armor))
-        if (helmet and CombatService._helmet_blocks_gas_mask(helmet, CombatService._equipment_template(helmet))
-                or integrated and CombatService._helmet_blocks_gas_mask(integrated)):
-            raise ValidationError('Защитные очки нельзя носить со шлемом с забралом. Сначала снимите очки или шлем.')
+    helmet = worn(data, 'helmet')
+    helmet_template = CombatService._equipment_template(helmet)
+    mask = worn(data, 'gasMask')
+    if (mask and not is_respirator(mask, CombatService._equipment_template(mask))) or is_gas_mask_helmet(helmet, helmet_template):
+        raise ValidationError('С этим противогазом или шлемом-противогазом очки несовместимы. Сначала снимите один из предметов.')
+    attrs = CombatService._template_attributes(glasses)
+    protective = (attrs.get('incompatible_with_visor')
+                  or CombatService._protection_percent(glasses.get('eyePhysicalProtection', attrs.get('eye_physical_protection')), 0) > 0
+                  or str(glasses.get('name', '')).casefold().startswith('противоосколочные очки'))
+    armor = worn(data, 'armor')
+    if protective and (CombatService._helmet_blocks_gas_mask(helmet, helmet_template)
+                       or CombatService._integrated_helmet_from_armor(armor, CombatService._equipment_template(armor))):
+        raise ValidationError('Противоосколочные очки нельзя носить со шлемом с забралом. Сначала снимите очки или шлем.')

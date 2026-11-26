@@ -420,3 +420,109 @@ def sterilize(character_id,user_id,payload):
     if actor:actor.action_points_current-=3
     character.data=data;flag_modified(character,'data')
     return character,actor,{'action_points':3 if actor else 0,'sterile_seconds':3600}
+
+
+def plan_filter_recharge(data, target_path, selection, lobby_id):
+    from app.services.combat import CombatService
+    from app.services.equipment_module import _validate_identity, _validate_source_path
+    from app.services.gas_mask_filters import ACTIVATED_CHARCOAL, filter_capacity, filter_charges, is_gas_mask_filter
+    from app.services.item_template_lookup import resolve_item_template
+    from app.services.magazine import inventory_slot
+    from app.services.portable_lights import walk
+
+    _validate_source_path(target_path)
+    if 'installedModules' in target_path:
+        raise ValidationError('Сначала снимите фильтр')
+    parent, index = inventory_slot(data, target_path)
+    target = parent[index]
+    _validate_identity(target, selection, label='фильтр')
+    capacity = filter_capacity(target)
+    quantity = target.get('quantity', 1)
+    if (not is_gas_mask_filter(target) or filter_charges(target) != 0 or capacity <= 0
+            or type(quantity) is not int or quantity < 1):
+        raise ValidationError('Для восстановления нужен пустой фильтр')
+    if CombatService._skill_value(data, 'skills.other.engineering') <= 10:
+        raise ValidationError('Для восстановления нужна Инженерия выше 10')
+
+    tablets = []
+    needed = 2
+    for path, item in walk(data, all_items=True):
+        carried = path[:2] in (['inventory', 'pockets'], ['inventory', 'backpack'], ['inventory', 'held'])
+        pouched = path[:2] in (['equipment', 'belt'], ['equipment', 'vest']) and path[2:3] == ['pouches']
+        if not (carried or pouched) or not isinstance(path[-1], int) or 'installedModules' in path:
+            continue
+        if str(item.get('name') or '').strip().casefold() != ACTIVATED_CHARCOAL.casefold():
+            continue
+        template = resolve_item_template(item, lobby_id)
+        category = template.category if template else item.get('category')
+        name = template.name if template else item.get('name')
+        if category != 'consumable' or name.strip().casefold() != ACTIVATED_CHARCOAL.casefold():
+            continue
+        quantity = item.get('quantity', 1)
+        if type(quantity) is not int or quantity < 1:
+            continue
+        if item.get('medicineEconomy') and CombatService._coerce_int(item.get('uses'), 0) < 2:
+            quantity -= 1
+        if not quantity:
+            continue
+        amount = min(needed, quantity)
+        tablets.append((path, amount))
+        needed -= amount
+        if not needed:
+            return parent, target, capacity, tablets
+    raise ValidationError('Для восстановления нужны две таблетки активированного угля')
+
+
+def apply_filter_recharge(data, plan):
+    from app.services.combat import CombatService
+
+    parent, target, capacity, tablets = plan
+    for path, amount in reversed(tablets):
+        CombatService._take_inventory_item(data, path, amount)
+    restored = target
+    if target.get('quantity', 1) > 1:
+        target['quantity'] -= 1
+        restored = {**deepcopy(target), 'id': str(uuid4()), 'quantity': 1}
+        parent.append(restored)
+    restored['durability'] = capacity
+    restored.setdefault('attributes', {})['durability'] = capacity
+    outcome = f"{restored['name']}: {capacity:g} зарядов. Израсходованы две таблетки активированного угля."
+    return capacity, outcome
+
+
+@atomic_operation
+def recharge_filter(character_id, user_id, payload):
+    from datetime import datetime, timezone
+    from app.services.action_journal import LIMIT
+    from app.services.character import CharacterService
+    from app.services.combat import CombatService
+
+    if not isinstance(payload, dict) or set(payload) != {'character_revision', 'item_path', 'filter'}:
+        raise ValidationError('Выберите фильтр в инвентаре')
+    character = db.session.get(LobbyCharacter, character_id)
+    if not character:
+        raise NotFoundError('Персонаж не найден')
+    CharacterService.check_access(character, user_id, edit=True)
+    if type(payload['character_revision']) is not int or payload['character_revision'] != character.revision:
+        raise ConflictError('Лист изменился. Выберите фильтр заново')
+    if LocationCharacter.query.join(
+        LocationCombatState, LocationCombatState.location_id == LocationCharacter.location_id,
+    ).filter(LocationCharacter.character_id == character_id, LocationCombatState.status == 'active').first():
+        raise ValidationError('В бою используйте действие восстановления фильтра за 24 ОД')
+    data = deepcopy(character.data or {})
+    if CombatService._character_condition(data)['state'] != 'active':
+        raise ValidationError('Персонаж не может восстановить фильтр')
+    plan = plan_filter_recharge(data, payload['item_path'], payload['filter'], character.lobby_id)
+    capacity, outcome = apply_filter_recharge(data, plan)
+    journal = data.setdefault('health', {}).setdefault('combatMeta', {}).setdefault('actionJournal', [])
+    journal.append({
+        'id': str(uuid4()), 'timestamp': datetime.now(timezone.utc).isoformat(),
+        'action': 'filter_recharge', 'kind': 'equipment_care', 'label': 'Восстановление фильтра',
+        'status': 'completed', 'location_id': None,
+        'action_points': 0, 'movement_points': 0, 'free_actions': 0,
+        'outcome': outcome,
+    })
+    data['health']['combatMeta']['actionJournal'] = journal[-LIMIT:]
+    character.data = data
+    flag_modified(character, 'data')
+    return character, {'charges': capacity, 'action_points': 0}

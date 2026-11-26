@@ -173,7 +173,8 @@ test('adding a fire recolors only dark tiles whose light changed', () => {
         currentLocationData: { grid_width: 2, grid_height: 2, objects: [],
             tiles_data: Array.from({ length: 2 }, () => Array.from({ length: 2 }, () => ({ terrain: 'grass' }))) },
         activeLightingProfile: profile, locationDarknessFactors: Float32Array.from([1, 0.2, 1, 1]),
-        locationDarknessTexture: null, locationTileMesh: { setColorAt(index) { recolored.push(index); },
+        locationDarknessTexture: null, locationTileMesh: { setColorAt(slot) { recolored.push(slot); },
+            terrainTileSlots: { get: index => index === 1 ? 0 : -1 },
             instanceColor: {} }, waterTileMesh: null,
         computeDarknessFactors: () => Float32Array.from([1, 0.6, 1, 1]),
         getLocationEmissiveSources: () => [], isWorldDarkTime: () => false,
@@ -186,6 +187,6 @@ test('adding a fire recolors only dark tiles whose light changed', () => {
     });
     vm.runInContext(scene.slice(start, end), context);
     context.refreshLocationDarkness(profile, true);
-    assert.deepEqual(recolored, [1]);
+    assert.deepEqual(recolored, [0]);
     assert.equal(rebuiltOverlay, false);
 });

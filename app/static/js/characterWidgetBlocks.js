@@ -196,9 +196,12 @@ export function projectWidgetBlock(entry) {
         }
     }
     if (key.startsWith('skill:')) {
-        clone.querySelectorAll('button').forEach(button => button.remove());
+        clone.querySelectorAll('button').forEach(button => {
+            if (!button.dataset.widgetControl?.startsWith('click:window.rollSkill(')) button.remove();
+        });
         const checks = clone.querySelectorAll('[data-widget-control^="click:"]');
         [...checks].slice(1).forEach(control => control.remove());
+        clone.querySelectorAll('[data-skill-progress]').forEach(progress => progress.remove());
         clone.querySelectorAll('span').forEach(span => { if (span.textContent.includes('Опыт:')) span.remove(); });
         clone.querySelectorAll('input').forEach(control => { control.readOnly = true; delete control.dataset.widgetControl; });
     }

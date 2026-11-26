@@ -63,15 +63,21 @@ test('стая использует четыре модели, готовый к
 });
 
 test('анимация за камерой пропускается и продолжает общее время при возвращении', async () => {
-    const {flight, camera, mixers} = await fixture();
+    const {flight, camera, mixers, scene} = await fixture();
+    const wing = scene.getObjectByName('Wings');
+    const savedMatrix = wing.matrixWorld.clone();
     camera.lookAt(5, 2, 100);
     camera.updateMatrixWorld();
     const before = mixers.reduce((total, mixer) => total+mixer.samples, 0);
     flight.update(1, 20, 20);
+    scene.updateMatrixWorld();
+    assert.ok(wing.matrixWorld.equals(savedMatrix));
     assert.equal(mixers.reduce((total, mixer) => total+mixer.samples, 0), before);
     camera.lookAt(5, 2, 10);
     camera.updateMatrixWorld();
     flight.update(.1, 20, 20);
+    scene.updateMatrixWorld();
+    assert.ok(!wing.matrixWorld.equals(savedMatrix));
     assert.ok(mixers.reduce((total, mixer) => total+mixer.samples, 0) > before);
     assert.ok(mixers.some(mixer => mixer.time >= 1.1));
     flight.dispose();

@@ -1073,8 +1073,9 @@ def test_world_group_exposes_only_allowed_optional_member_appearance(
     }
 
 
+@pytest.mark.parametrize('room_template', [False, True])
 def test_world_anomaly_field_can_be_searched_and_looted(
-    client, create_user, auth_headers, monkeypatch
+    client, create_user, auth_headers, monkeypatch, room_template
 ):
     gm = create_user('field-gm')
     lobby = create_lobby(client, gm, auth_headers)
@@ -1100,17 +1101,32 @@ def test_world_anomaly_field_can_be_searched_and_looted(
             'hazard': 'Повышенное давление', 'rank': 1,
         }},
     )
-    template = ItemTemplate(
-        name='Камень проверки', category='artifact', subcategory='Гравитационное',
-        item_class='trash', attributes={'artifact_class': 'trash'},
-    )
-    db.session.add(template)
-    db.session.commit()
-    artifact = {
-        'name': template.name, 'artifact_class': 'trash',
-        'anomaly_type': 'Гравитационное',
-    }
-    monkeypatch.setattr('app.lobbies.random_artifact', lambda *_args, **_kwargs: artifact)
+    if room_template:
+        from app.services.world_rules import random_artifact
+        response = client.post(
+            f"/lobbies/{lobby['id']}/templates", headers=auth_headers(gm),
+            json={'name': 'Камень проверки', 'category': 'artifact', 'attributes': {
+                'artifact_class': 'trash', 'anomaly_type': 'Гравитационные аномалии',
+                'artifact_properties': {'positive': [{'key': 'awareness', 'values': {'value': 4}}], 'negative': []},
+            }},
+        )
+        assert response.status_code == 201
+        saved_template = response.get_json()
+        monkeypatch.setattr('app.lobbies.random_artifact', lambda *args, **kwargs: random_artifact(
+            *args, chooser=lambda candidates: candidates[-1], **kwargs,
+        ))
+    else:
+        template = ItemTemplate(
+            name='Камень проверки', category='artifact', subcategory='Гравитационное',
+            item_class='trash', attributes={'artifact_class': 'trash'},
+        )
+        db.session.add(template)
+        db.session.commit()
+        artifact = {
+            'name': template.name, 'artifact_class': 'trash',
+            'anomaly_type': 'Гравитационное',
+        }
+        monkeypatch.setattr('app.lobbies.random_artifact', lambda *_args, **_kwargs: artifact)
 
     def fixed_randint(low, high):
         if high == 100:
@@ -1141,7 +1157,13 @@ def test_world_anomaly_field_can_be_searched_and_looted(
     assert recovered.status_code == 200
     assert recovered.get_json()['recovery']['success'] is True
     stored = db.session.get(LobbyCharacter, character['id'])
-    assert stored.data['inventory']['pockets'][0]['name'] == 'Камень проверки'
+    inventory_item = stored.data['inventory']['pockets'][0]
+    assert inventory_item['name'] == 'Камень проверки'
+    if room_template:
+        from app.services.lobby_template_versions import LOCAL_OFFSET
+        assert inventory_item['templateId'] == saved_template['id'] + LOCAL_OFFSET
+        assert inventory_item['templateVersion'] == saved_template['templateVersion']
+        assert inventory_item['attributes']['positive_effect'] == 'Внимательность +4'
 
 
 def test_gm_can_create_mutant_from_world_rule_catalog(
@@ -1169,6 +1191,11 @@ def test_gm_can_create_mutant_from_world_rule_catalog(
     assert forbidden.status_code == 403
     assert catalogs.status_code == 200
     assert len(catalogs.get_json()['anomalies']) == 48
+    grenade_profiles = {item['key']: item for item in catalogs.json['grenade_editor']}
+    assert grenade_profiles['rgd5']['fuse'] == 'round'
+    assert grenade_profiles['rgd5']['projectile_range'] is None
+    assert grenade_profiles['vog25']['projectile_range'] > 0
+    assert 'fragment' not in grenade_profiles['rdg6']['stats']
     assert created.status_code == 201
     stored = db.session.get(LobbyCharacter, created.get_json()['id'])
     assert stored.name == 'Клык'
@@ -1509,13 +1536,29 @@ def test_world_radiation_damage_uses_starting_dose_before_new_exposure(
     assert len(radiation_bleedings) == 1
 
 
-def test_location_end_turn_subtracts_radiation_protection(
-    client, create_user, auth_headers
+@pytest.mark.parametrize(
+    ('filter_percent', 'capacity', 'filtered', 'remaining_capacity'),
+    [(0, 0, 0, None), (100, 50, 3.5, 46.5), (50, 100, 1.75, 98.25), (100, 1, 1, None)],
+)
+def test_location_end_turn_applies_percentage_radiation_protection(
+    client, create_user, auth_headers, filter_percent, capacity, filtered, remaining_capacity,
 ):
     gm = create_user("location-radiation-gm")
     lobby = create_lobby(client, gm, auth_headers)
+    effects = []
+    if capacity:
+        effects.append({
+            "type": "radiation_filter",
+            "name": "Защита от входящей радиации",
+            "value": filter_percent,
+            "capacity": capacity,
+            "remaining_capacity": capacity,
+            "remaining": 24,
+            "time_unit": "hour",
+            "tick": "time_elapsed",
+        })
     exposed = create_character(client, lobby, gm, auth_headers, data={
-        "health": {"radiation": 74},
+        "health": {"radiation": 74, "effects": effects},
         "equipment": {
             "armor": {"protection": {"radiation": 0.2}},
             "helmet": {"protection": {"radiation": 0.1}},
@@ -1572,19 +1615,28 @@ def test_location_end_turn_subtracts_radiation_protection(
     radiation_result = ended.get_json()["radiation"]
     assert radiation_result["incoming"] == 5
     assert radiation_result["protection"] == 30
-    assert radiation_result["required_protection"] == 50
-    assert radiation_result["received"] == 2
+    assert radiation_result["required_protection"] == 100
+    assert radiation_result["equipment_received"] == 3.5
+    assert radiation_result["filtered"] == filtered
+    assert radiation_result["received"] == 3.5 - filtered
     assert radiation_result["before"] == 74
-    assert radiation_result["after"] == 76
-    assert radiation_result["critical"] is True
+    expected_dose = 77.5 - filtered
+    assert radiation_result["after"] == expected_dose
+    assert radiation_result["critical"] is (expected_dose >= 76)
+    db.session.expire_all()
     stored = db.session.get(LobbyCharacter, exposed["id"])
-    assert stored.data["health"]["radiation"] == 76
+    assert stored.data["health"]["radiation"] == expected_dose
+    remaining_filters = [
+        effect["remaining_capacity"] for effect in stored.data["health"]["effects"]
+        if effect["type"] == "radiation_filter"
+    ]
+    assert remaining_filters == ([] if remaining_capacity is None else [remaining_capacity])
     assert any(
         effect.get("type") == "critical_condition"
         and effect.get("source") == "radiation_sickness"
         for effect in stored.data["health"]["effects"]
-    )
-    assert db.session.get(LocationCharacter, exposed_loc.id).posture == "prone"
+    ) is (expected_dose >= 76)
+    assert (db.session.get(LocationCharacter, exposed_loc.id).posture == "prone") is (expected_dose >= 76)
 
 
 
@@ -1865,7 +1917,7 @@ def test_mutants_and_npcs_can_be_activated_for_world_time(
         f"/lobbies/{lobby['id']}/world-groups", headers=auth_headers(gm),
     ).get_json()["groups"][0]
     assert {member["id"] for member in visible_group["members"]} == {
-        human["id"], joining_npc["id"],
+        human["id"], npc["id"], joining_npc["id"],
     }
 
     activity_url = f"/lobbies/{lobby['id']}/characters/time-active"
@@ -4289,7 +4341,9 @@ def test_weapon_fire_rate_rejects_excess_shots_without_spending_ammo_or_ap(
     client,
     create_user,
     auth_headers,
+    monkeypatch,
 ):
+    monkeypatch.setattr("app.services.combat.random.randint", lambda _low, high: high)
     gm = create_user("fire-rate-gm")
     lobby = create_lobby(client, gm, auth_headers)
     actor = create_character(client, lobby, gm, auth_headers, data={
@@ -4551,7 +4605,8 @@ def test_area_fire_uses_two_bursts_and_applies_weapon_class_penalty(
     assert {
         entry["character_id"] for entry in attack["area_stressed_characters"]
     } == {target["id"], unselected_target["id"]}
-    assert response.get_json()["character"]["must_do_retry"]["kind"] == "attack"
+    pending_retry = response.get_json()["character"]["must_do_retry"]
+    assert pending_retry["kind"] == "attack"
     db.session.refresh(actor_location.character)
     assert actor_location.character.data["weapons"][0]["ammo"] == 12
 
@@ -4562,6 +4617,7 @@ def test_area_fire_uses_two_bursts_and_applies_weapon_class_penalty(
         json={
             "location_character_id": actor_location.id,
             "action_key": "must_do_it",
+            "attribute_choice": {"retry_id": pending_retry["id"]},
         },
     )
 
@@ -4575,7 +4631,7 @@ def test_area_fire_uses_two_bursts_and_applies_weapon_class_penalty(
     assert actor_location.character.data["health"]["stress"] == 1
 
 
-def test_new_burst_replaces_stale_must_do_target(
+def test_new_burst_requires_a_decision_and_gets_its_own_retry_target(
     client, create_user, auth_headers, monkeypatch,
 ):
     gm = create_user("must-do-burst-target-gm")
@@ -4655,7 +4711,20 @@ def test_new_burst_replaces_stale_must_do_target(
         "target_character_id": player_target["id"],
     })
     assert first.status_code == 200
-    assert first.get_json()["character"]["must_do_retry"]["name"].endswith(player_target["name"])
+    first_retry = first.get_json()["character"]["must_do_retry"]
+    assert first_retry["name"].endswith(player_target["name"])
+
+    blocked = client.post(url, headers=auth_headers(gm), json={
+        "location_character_id": actor_location.id,
+        "action_key": "attack",
+    })
+    assert blocked.status_code == 409
+    declined = client.post(url, headers=auth_headers(gm), json={
+        "location_character_id": actor_location.id,
+        "action_key": "must_do_it",
+        "attribute_choice": {"retry_id": first_retry["id"], "decline": True},
+    })
+    assert declined.status_code == 200, declined.get_json()
 
     monkeypatch.setattr("app.services.combat.random.randint", lambda *_: 20)
     successful = client.post(url, headers=auth_headers(gm), json={
@@ -4683,7 +4752,14 @@ def test_new_burst_replaces_stale_must_do_target(
         "target_character_id": player_target["id"],
     })
     assert stale.status_code == 200
-    assert stale.get_json()["character"]["must_do_retry"]["name"].endswith(player_target["name"])
+    stale_retry = stale.get_json()["character"]["must_do_retry"]
+    assert stale_retry["name"].endswith(player_target["name"])
+    declined = client.post(url, headers=auth_headers(gm), json={
+        "location_character_id": actor_location.id,
+        "action_key": "must_do_it",
+        "attribute_choice": {"retry_id": stale_retry["id"], "decline": True},
+    })
+    assert declined.status_code == 200, declined.get_json()
 
     burst = client.post(url, headers=auth_headers(gm), json={
         "location_character_id": actor_location.id,
@@ -4707,6 +4783,7 @@ def test_new_burst_replaces_stale_must_do_target(
     repeated = client.post(url, headers=auth_headers(gm), json={
         "location_character_id": actor_location.id,
         "action_key": "must_do_it",
+        "attribute_choice": {"retry_id": retry["id"]},
     })
     assert repeated.status_code == 200
     assert {

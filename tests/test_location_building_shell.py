@@ -9,7 +9,7 @@ import pytest
 
 from app.models import LocationCharacter, LocationObject
 from app.services.combat import CombatService
-from app.services.location_navigation import find_path, surface
+from app.services.location_navigation import contains, find_path, pose, surface
 from app.extensions import db, socketio
 
 
@@ -24,6 +24,100 @@ import('data:text/javascript;base64,'+Buffer.from(source).toString('base64'))
         depth=depth, storeys=storeys, basements=basements, shape=shape, condition=condition, seed='shell', buildingId='shell',roofType=roof_type))],
         cwd=Path(__file__).resolve().parents[1], check=True, capture_output=True, text=True, encoding='utf-8')
     return json.loads(result.stdout)
+
+
+def test_small_broken_slab_keeps_solid_ground_below():
+    objects = shell(condition='ruins', storeys=1, basements=0, roof_type='gable', width=14, depth=14)
+    slab = next(o for o in objects if o['type']=='floor' and o['properties'].get('surface_breach_scale'))
+    x, z, width, _, _ = pose(slab)
+    assert not contains(slab, x, z)
+    assert contains(slab, x + width * .32, z)
+    location = SimpleNamespace(tiles_data=[])
+    assert surface(location, objects, x-.5, z-.5, 0)['height'] == pytest.approx(1)
+
+
+@pytest.mark.parametrize('width', [16, 20, 24])
+def test_both_entrances_lead_to_the_upper_apartments(width):
+    script = """const {modules}=require('./tests/location_furniture_fixture.cjs');
+    (async()=>{const {H,I}=await modules();
+        const shell=H.planBuildingShell({minX:2,minZ:3,width:Number(process.argv[1]),depth:16,storeys:3,buildingId:'block',
+            buildingType:'apartments',roofType:'flat',seed:'apt-navigation'});
+        const all=[...shell.objects];
+        for(let level=0;level<3;level++)all.push(...I.planBuildingInterior(all,{buildingId:'block',level}).objects);
+        console.log(JSON.stringify(all));
+    })().catch(error=>{console.error(error);process.exitCode=1;});"""
+    raw = subprocess.run(['node','-e',script,str(width)], cwd=Path(__file__).resolve().parents[1],
+                         check=True, capture_output=True, text=True, encoding='utf-8')
+    objects = [SimpleNamespace(id=i+1,**o) for i,o in enumerate(json.loads(raw.stdout))]
+    for obj in objects:
+        if obj.type == 'door':
+            obj.properties['is_open'] = True
+    location = SimpleNamespace(id=1,grid_width=28,grid_height=24,
+                               tiles_data=[[{'height':1} for _ in range(28)] for _ in range(24)])
+    geometry = CombatService._movement_wall_geometry(location,objects)
+    for x in [2,2+width//2]:
+        start = (x+.5,2,0)
+        for end in [(x+5,8,2),(x+3,15,2)]:
+            assert find_path(location,objects,start,end,lambda _: (set(),{}),
+                             can_traverse=geometry.can_traverse,geometry=geometry,continuous=True), (start,end)
+
+
+def test_editor_breach_removes_only_the_middle_of_a_structural_element():
+    from app.services.cover_geometry import parts, ray_interval
+    from app.services.location_navigation import contains
+    from app.services.movement_geometry import WallGeometry, wall_boxes
+
+    wall = SimpleNamespace(type='wall', tile_x=4, tile_y=4, properties={
+        'dimensions': {'width': 2, 'depth': .2, 'height': 2.4}, 'surface_state': 'chipped',
+    })
+    crossing = ((4, 3, 0), (4, 5, 0))
+    assert not WallGeometry(wall_boxes(wall, [])).can_traverse(*crossing)
+    wall.properties['surface_state'] = 'breached'
+    geometry = WallGeometry(wall_boxes(wall, []))
+    assert geometry.can_traverse(*crossing)
+    assert not geometry.can_traverse((4.85, 3, 0), (4.85, 5, 0))
+    cover = parts(wall, 2, .2, 2.4, 0)
+    assert not any(ray_interval(box, (4.5, 1, 3.5), (4.5, 1, 5.5)) for box in cover)
+    assert any(ray_interval(box, (5.35, 1, 3.5), (5.35, 1, 5.5)) for box in cover)
+    assert any(ray_interval(box, (3.85, .15, 3.5), (3.85, .15, 5.5)) for box in cover)
+    assert not any(ray_interval(box, (3.85, 2.2, 3.5), (3.85, 2.2, 5.5)) for box in cover)
+
+    location = SimpleNamespace(tiles_data=[[{'height': 1} for _ in range(9)] for _ in range(9)])
+    floor = SimpleNamespace(type='floor', tile_x=4, tile_y=4, properties={
+        'dimensions': {'width': 4, 'depth': 4}, 'level': 1, 'surface_state': 'worn',
+    })
+    roof = SimpleNamespace(type='roof', tile_x=4, tile_y=4, properties={**floor.properties})
+    assert surface(location, [floor], 4, 4, 1)
+    assert contains(roof, 4.5, 4.5)
+    floor.properties['surface_state'] = roof.properties['surface_state'] = 'breached'
+    assert surface(location, [floor], 4, 4, 1) is None
+    assert surface(location, [floor], 2.6, 4, 1)
+    assert not contains(roof, 4.5, 4.5)
+    assert contains(roof, 3.08, 3.89)
+    assert not contains(roof, 3.08, 4.039)
+    floor.properties['surface_breach_variant'] = 1
+    assert contains(floor, 3.08, 4.039)
+    assert not contains(floor, 3.08, 4.961)
+
+
+def test_generated_roof_uses_remaining_polygon_for_cover_footprint():
+    from app.services.location_navigation import contains, pose
+
+    plan = shell(condition='damaged', roof_type='gable', width=14, depth=14)
+    for roof in [o for o in plan if o['type'] == 'roof' and o['properties']['roof_section'].get('openings')]:
+        section = roof['properties']['roof_section']
+        cx, cz, _, _, _ = pose(roof)
+        for part in section['footprint']:
+            x = cx + sum(point[0] for point in part) / len(part)
+            z = cz + sum(point[1] for point in part) / len(part)
+            assert contains(roof, x, z)
+        for opening in section['openings']:
+            points = opening['points']
+            x = cx + sum(point[0] for point in points) / len(points)
+            z = cz + sum(point[1] for point in points) / len(points)
+            if opening['body'] == section['owner'] and not contains(roof, x, z):
+                return
+    pytest.fail('Внутри сохранённой секции должен быть реальный просвет')
 
 
 @pytest.mark.parametrize('size', [6, 8, 12, 16])

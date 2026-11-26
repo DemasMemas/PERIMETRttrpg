@@ -182,7 +182,7 @@ def _detach(item, owner, path, changes, *, whole_stack=False):
     return moved
 
 
-def apply(actor, data, selection):
+def apply(actor, data, selection, *, artifact_name=MAGNET):
     from app.services.combat import CombatService
     from app.services.container_transfer import put_on_ground
     item, owner, path = selection
@@ -199,7 +199,7 @@ def apply(actor, data, selection):
         changes[ground.id] = 'created' if created and changes.get(ground.id) != 'deleted' else 'updated'
     name = moved.get('name') or 'Предмет'
     destination = 'в руке' if caught else 'под ногами'
-    return {'name': f'Ферромагнит · {name} {destination}', 'attracted_item': name,
+    return {'name': f'{artifact_name} · {name} {destination}', 'attracted_item': name,
             'at_feet': not caught, '_affected_character_ids': affected,
             '_object_changes': changes, '_vision_location_id': actor.location_id}
 

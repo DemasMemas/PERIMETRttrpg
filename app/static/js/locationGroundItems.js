@@ -4,7 +4,9 @@ import {
 } from 'three';
 import { characterEquipmentVisuals, HUMAN_APPEARANCE_ASSET } from './characterAppearance.js';
 import { createLooseBeltItem } from './characterBelt.js';
+import { createGrenadeModel, grenadeModel } from './characterGrenades.js';
 import { mountLocationModel } from './locationModelAssets.js';
+import { vestPouchModel } from './inventoryContainers.js';
 
 const defaultGlow = '#dcf0aa';
 
@@ -25,6 +27,7 @@ function glowAppearance(item) {
 function authoredItem(item, glow) {
     if (glow) return { model: 'device_' + glow.model, tilt: 0 };
     const name = itemName(item);
+    if (name === 'кпк') return { model: 'device_pda_hand', tilt: Math.PI };
     const light = item.attributes?.portable_light;
     if (light === 'head' || ['налобный фонарик', 'налобный фонарь'].includes(name)) {
         return { model: 'device_headlamp', tilt: 0 };
@@ -41,8 +44,7 @@ function authoredItem(item, glow) {
 
 function looseItem(item) {
     const name = itemName(item);
-    if (item.category === 'pouch') return 'pouch';
-    if (name === 'ргд-5') return 'grenade';
+    if (item.category === 'pouch') return 'pouch_' + (vestPouchModel(item,true) || 'utility');
     if (name === 'рация') return 'radio';
     if (name === 'хомут пластиковый') return 'tie';
     if (/^вер[её]вка/.test(name)) return 'rope';
@@ -86,6 +88,15 @@ function makeBundle() {
     group.add(buckle);
     group.rotation.y = -.26;
     return group;
+}
+
+export function layGroundEquipment(model) {
+    model.rotation.set(-Math.PI / 2, 0, -.31);
+    model.updateMatrixWorld(true);
+    const bounds = new Box3().setFromObject(model);
+    model.position.copy(bounds.getCenter(new Vector3())).negate();
+    model.position.y = -bounds.min.y;
+    return model;
 }
 
 export function createGroundItemVisual(object, onMounted) {
@@ -134,6 +145,11 @@ export function createGroundItemVisual(object, onMounted) {
                     child.castShadow = !active;
                     child.receiveShadow = true;
                     child.userData.groundLightPart = active;
+                    if (child.material.name === 'device_pda_hand_emitter' && item.pdaState?.on !== false
+                        && !item.pdaState?.broken && !item.electronicsState?.burned
+                        && (item.pdaState?.charge_percent ?? 100) > 0) {
+                        child.material.emissive.set('#b6ded0');
+                    }
                     if (!active || child.material.name !== 'device_' + glow.model + '_emitter') return;
                     const color = item.glowState?.color || defaultGlow;
                     child.material.emissive.set(color);
@@ -146,17 +162,9 @@ export function createGroundItemVisual(object, onMounted) {
             if (!active && !slot.children.length) slot.add(makeBundle());
         } else {
             const kind = looseItem(item);
-            if (!kind) slot.add(makeBundle());
-            else {
-                const model = createLooseBeltItem(kind);
-                model.rotation.z = -.31;
-                model.rotation.x = -Math.PI / 2;
-                model.updateMatrixWorld(true);
-                const bounds = new Box3().setFromObject(model);
-                model.position.copy(bounds.getCenter(new Vector3())).negate();
-                model.position.y = -bounds.min.y;
-                slot.add(model);
-            }
+            const model = createGrenadeModel(grenadeModel(item)) || (kind ? createLooseBeltItem(kind) : null);
+            if (!model) slot.add(makeBundle());
+            else slot.add(layGroundEquipment(model));
         }
     }
 

@@ -188,17 +188,24 @@ def guaranteed_artifact_class(field_rank):
     return ("trash", "1", "2", "3")[max(1, min(4, int(field_rank))) - 1]
 
 
-def random_artifact(artifact_class, field_type=None, *, chooser=None):
+def _anomaly_family(value):
+    text = str(value or '').strip().casefold().replace('ё', 'е')
+    return 'радиация' if text.startswith('ради') else text[:5]
+
+
+def random_artifact(artifact_class, field_type=None, *, chooser=None, room_artifacts=()):
     candidates = [
         item for item in artifact_catalog()
         if item["artifact_class"] == artifact_class
     ]
     if field_type:
-        prefix = str(field_type).strip().casefold().replace("ё", "е")
+        family = _anomaly_family(field_type)
         typed = [
             item for item in candidates
-            if str(item.get("anomaly_type") or "").casefold().replace("ё", "е").startswith(prefix[:5])
+            if _anomaly_family(item.get('anomaly_type')) == family
         ]
+        typed.extend(item for item in room_artifacts
+                     if item['artifact_class'] == artifact_class and _anomaly_family(item.get('anomaly_type')) == family)
         if typed:
             candidates = typed
     if not candidates:

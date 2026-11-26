@@ -243,7 +243,7 @@ def test_generated_glasses_and_gas_mask_conflict_rolls_back(client,create_user,a
         'operation_id':'npc-glasses-123','name':'Имя автора 1',
         'danger_id':'danger_low','wealth_id':'wealth_low'})
     assert created.status_code==400,created.json
-    assert 'очки нельзя носить' in created.json['error']['message'].casefold()
+    assert 'очки несовместимы' in created.json['error']['message'].casefold()
     assert LobbyCharacter.query.count()==before and NpcCreationReceipt.query.count()==0
 
 

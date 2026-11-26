@@ -12,10 +12,98 @@ from sqlalchemy.orm.attributes import flag_modified
 
 import app.services.combat as combat_module
 from app.extensions import db
-from app.models import LobbyCharacter
+from app.models import LobbyCharacter, Lobby, WorldGroup
 from app.services.combat import CombatService
 from app.services.effects import advance_timed_effects
 from test_character_interactions import _setup_pair
+from test_lobby_api import create_lobby, create_character, join_lobby
+
+
+@pytest.mark.parametrize('trigger',['direct_attack','explosion','area_fire','suppression','ally_critical',
+    'ally_death','witness_human_death','torturer_scream','deafness_90','mutant_battle_cry'])
+def test_combat_event_does_not_give_stress_to_bystander(time_case,monkeypatch,trigger):
+    from app.models import LocationCombatState
+    actor,target=time_case['actor_location'],time_case['target_location']
+    state=LocationCombatState.query.filter_by(location_id=actor.location_id).one()
+    state.turn_order=[actor.id]
+    seed_initial_health(target.character,[],stress=2,time_active=True)
+    target.character.data={**deepcopy(target.character.data),'is_npc':True};db.session.commit()
+    before=deepcopy(target.character.data)
+    monkeypatch.setattr(combat_module.random,'randint',lambda *args:pytest.fail('У постороннего НПС не должно быть броска стресса'))
+    result=CombatService.apply_stress_trigger(target,1,trigger=trigger)
+    assert result['reason']=='outside_combat' and result['before']==result['after']==2
+    assert target.character.data==before
+    state.turn_order=[actor.id,target.id];db.session.commit()
+    result=CombatService.apply_stress_trigger(target,1,trigger=trigger,check_manifestation=False)
+    assert result['after']==3
+
+
+def test_injury_entering_pain_shock_keeps_stress_and_discards_only_pending_manifestation(time_case,monkeypatch):
+    target=time_case['target_location']
+    pending={'id':'pending-stress','type':'stress_effect','source':'stress_manifestation','active':True,'gmPending':True}
+    approved={**pending,'id':'approved-stress','gmPending':False,'gmApproved':True}
+    seed_initial_health(target.character,[pending,approved],stress=2)
+    data=deepcopy(target.character.data);data['health'].update(current=700,max=700,painLevel=9)
+    target.character.data=data;flag_modified(target.character,'data');db.session.commit()
+    assert CombatService._character_condition(data)['state']=='active'
+    monkeypatch.setattr(combat_module.random,'randint',lambda *args:pytest.fail('В болевом шоке проявление не бросается'))
+    result=CombatService._apply_general_damage(target,100,round_number=1,source='blast_wave')
+    assert result['health_state']=='pain_shock'
+    health=target.character.data['health']
+    assert health['stress']==3
+    assert not any(e.get('gmPending') for e in health['effects'])
+    assert any(e.get('id')=='approved-stress' for e in health['effects'])
+    db.session.commit();db.session.expire_all()
+    assert target.character.data['health']['stress']==3
+
+
+def test_noncombat_event_still_gives_stress_outside_initiative(time_case):
+    from app.models import LocationCombatState
+    target=time_case['target_location']
+    state=LocationCombatState.query.filter_by(location_id=target.location_id).one();state.status='idle';state.turn_order=[]
+    seed_initial_health(target.character,[],stress=0)
+    result=CombatService.apply_stress_trigger(target,1,trigger='fright',check_manifestation=False)
+    assert result['after']==1
+
+
+@pytest.mark.parametrize('activity', ['paused', 'personal', 'group', 'combat'])
+def test_unselected_paused_npc_does_not_receive_round_artifact_time(time_case, activity):
+    from app.models import LocationCharacter, LocationCombatState
+    from app.services.artifact_effects import sync_clocks
+    from test_artifact_radiation import sponge_data
+
+    case = time_case
+    data = sponge_data(radiation=1)
+    data['is_npc'] = True
+    data['health']['current'] = 5
+    data['health']['effects'] = sync_clocks(data)
+    for clock in data['health']['effects']:
+        clock['remaining_seconds'] = 6
+        clock['remaining'] = 1
+    npc = LobbyCharacter(lobby_id=case['lobby'].id, owner_id=case['actor_user']['id'],
+                         name='НПС вне боя с артефактом', data=data, time_active=activity == 'personal')
+    db.session.add(npc)
+    db.session.flush()
+    placed = LocationCharacter(location_id=case['location'].id, character_id=npc.id, pos_x=10, pos_y=10)
+    db.session.add(placed)
+    db.session.flush()
+    state = LocationCombatState.query.filter_by(location_id=case['location'].id).one()
+    if activity == 'group':
+        db.session.add(WorldGroup(lobby_id=case['lobby'].id, name='Активная группа', tile_x=1, tile_y=1,
+                                 member_character_ids=[npc.id], turn_active=True, created_by=case['actor_user']['id']))
+    if activity == 'combat':
+        state.turn_order = [*state.turn_order, placed.id]
+    db.session.commit()
+    for identity in list(state.turn_order):
+        CombatService.end_turn(case['location'].id, case['actor_user']['id'], identity)
+    health = persisted_health(npc.id)
+    if activity == 'paused':
+        assert health['current'] == 5 and health['radiation'] == 1
+        assert not any(effect['type'] == 'death' for effect in health['effects'])
+        assert health['effects'][0]['remaining_seconds'] == 6
+    else:
+        assert health['current'] == 0 and health['radiation'] == 0
+        assert any(effect['type'] == 'death' for effect in health['effects'])
 
 
 def test_global_pain_recovers_per_six_seconds_and_preserves_fractional_time():
@@ -347,6 +435,11 @@ def test_world_group_warns_about_active_bleeding(client, time_case, auth_headers
     assert moved.status_code == 200, moved.json
     assert moved.json['group']['tile_x'] == 6
     assert len(moved.json['blood_loss']) == (0 if closed else 1)
+    if not closed:
+        db.session.refresh(actor)
+        journal=actor.data['health']['combatMeta']['actionJournal'][-1]
+        assert journal['action']=='world_blood_loss'
+        assert journal['checks'][0]['rolls']==[moved.json['blood_loss'][0]['roll']]
 
 
 def seed_initial_health(character, effects, *, stress=0, time_active=True):
@@ -431,6 +524,37 @@ def test_global_clock_completes_medication_without_a_combat_turn(client, time_ca
     assert not health['effects']
     advance_global_minutes(client, time_case, auth_headers, 10)
     assert persisted_health(character.id)['current'] == 200
+
+
+@pytest.mark.parametrize('payment', ['action', 'free'])
+def test_hand_pressure_reserves_a_hand_until_release(client, time_case, auth_headers, payment):
+    from app.services.effects import get_bleeding_state
+    from app.services.weapon_grip import functional_arms
+
+    character = time_case['actor_character']
+    actor = time_case['actor_location']
+    seed_initial_health(character, [
+        {'type': 'bleeding_external_light', 'area': 'head'},
+        {'type': 'bleeding_internal_light', 'area': 'head'},
+        {'type': 'bleeding_external_light', 'area': 'chest'},
+    ])
+    actor.action_points_current, actor.free_actions_current = 5, 1
+    db.session.commit()
+    url = combat_url(time_case) + '/action'
+    headers = auth_headers(time_case['actor_user'])
+    choice = {'location_character_id': actor.id, 'action_key': 'bleeding_pressure', 'payment': payment}
+    assert client.post(url, headers=headers, json={**choice, 'attribute_choice': 'chest'}).status_code == 400
+    pressed = client.post(url, headers=headers, json={**choice, 'attribute_choice': 'head'})
+    assert pressed.status_code == 200, pressed.json
+    assert actor.action_points_current == 5 - int(payment == 'action')
+    assert actor.free_actions_current == 1 - int(payment == 'free')
+    assert functional_arms(character.data) == 1
+    suppressed = get_bleeding_state(character.data['health'])
+    assert {(entry['kind'], entry['area']) for entry in suppressed['effects']} == {('internal', 'head'), ('external', 'chest')}
+    released = client.post(url, headers=headers, json={**choice, 'attribute_choice': 'release'})
+    assert released.status_code == 200, released.json
+    assert functional_arms(character.data) == 2
+    assert len(get_bleeding_state(character.data['health'])['effects']) == 3
 
 
 def test_delayed_morphine_activates_in_real_turn_and_blocks_then_releases_pain(
@@ -690,3 +814,102 @@ def test_harmony_expires_at_1800_seconds_through_global_time_api(
     assert after["rolls"] == [18]
     assert after["attack_stress_block_chance"] == 0
     assert calls == [(1, 20, 18)]
+
+
+# Регрессии общего времени и управления группами.
+@pytest.mark.parametrize('mode', ['clock', 'world_turn', 'rest'])
+@pytest.mark.parametrize('group_active', [True, False])
+@pytest.mark.parametrize('minutes', [1, 15])
+def test_group_world_time_uses_one_effective_activity_rule(
+        client, create_user, auth_headers, mode, group_active, minutes):
+    from copy import deepcopy
+    from app.lobbies import _advance_world_time
+    gm = create_user('effective-time-gm')
+    lobby = create_lobby(client, gm, auth_headers)
+    patient = create_character(client, lobby, gm, auth_headers, data={'health': {
+        'current': 100, 'max': 700, 'zones': {'leftArm': {'current': 10, 'max': 90}},
+        'effects': [
+            {'type': 'fracture', 'area': 'leftArm', 'tick': 'manual'},
+            {'type': 'delayed_limb_treatment', 'remaining': 1, 'duration': 1,
+             'remaining_seconds': 60, 'time_unit': 'minute', 'tick': 'time_elapsed',
+             'area': 'leftArm', 'restore_limb_health': 50, 'cure_fracture': True},
+        ], 'combatMeta': {'consumableModifiers': [
+            {'stat': 'charisma', 'value': .5, 'remaining': 2, 'remaining_seconds': 120, 'time_unit': 'minute'},
+        ]},
+    }})
+    patient_row = db.session.get(LobbyCharacter, patient['id'])
+    patient_row.time_active = False
+    clock_owner = create_character(client, lobby, gm, auth_headers, data={'health': {}})
+    db.session.add_all([
+        WorldGroup(lobby_id=lobby['id'], name='Primary', tile_x=1, tile_y=1,
+                   member_character_ids=[patient['id']], turn_active=group_active, created_by=gm['id']),
+        WorldGroup(lobby_id=lobby['id'], name='Duplicate membership', tile_x=2, tile_y=1,
+                   member_character_ids=[patient['id']], turn_active=group_active, created_by=gm['id']),
+    ])
+    db.session.commit()
+    before = deepcopy(patient_row.data['health'])
+    listing = client.get(f"/lobbies/{lobby['id']}/characters", headers=auth_headers(gm)).json
+    listed = next(row for row in listing if row['id'] == patient['id'])
+    assert listed['time_active'] is False and listed['world_time_active'] is group_active
+    if mode == 'clock':
+        response = client.patch(f"/lobbies/{lobby['id']}/time", headers=auth_headers(gm),
+                                json={'game_day': 1, 'game_time_minutes': 480 + minutes})
+        assert response.status_code == 200, response.json
+    elif mode == 'world_turn':
+        _advance_world_time(db.session.get(Lobby, lobby['id']), minutes)
+        db.session.commit()
+    else:
+        response = client.post(f"/lobbies/{lobby['id']}/rest", headers=auth_headers(gm),
+                               json={'type': 'rest', 'character_ids': [clock_owner['id']]})
+        assert response.status_code == 200, response.json
+    db.session.expire_all()
+    stored = db.session.get(LobbyCharacter, patient['id'])
+    health = stored.data['health']
+    assert stored.time_active is False
+    if not group_active:
+        assert health == before
+        return
+    assert health['zones']['leftArm']['current'] == 50
+    assert not any(e['type'] in {'fracture', 'delayed_limb_treatment'} for e in health['effects'])
+    modifiers = health['combatMeta']['consumableModifiers']
+    if minutes == 1 and mode != 'rest':
+        assert len(modifiers) == 1 and modifiers[0]['remaining_seconds'] == 60
+    else:
+        assert modifiers == []
+
+
+def test_active_group_member_can_rest_and_group_rename_preserves_state(
+        client, create_user, auth_headers, monkeypatch):
+    gm = create_user('group-rename-gm')
+    player = create_user('group-rename-player')
+    lobby = create_lobby(client, gm, auth_headers)
+    join_lobby(client, lobby, player, auth_headers)
+    character = create_character(client, lobby, player, auth_headers, data={'health': {'current': 100, 'max': 700}})
+    db.session.get(LobbyCharacter, character['id']).time_active = False
+    group = WorldGroup(lobby_id=lobby['id'], name='Old name', tile_x=2, tile_y=3,
+                       member_character_ids=[character['id']], turn_active=True,
+                       turn_submitted_day=1, turn_submitted_minutes=480, created_by=gm['id'])
+    db.session.add(group); db.session.commit()
+    url = f"/lobbies/{lobby['id']}/world-groups/{group.id}"
+    assert client.patch(url, headers=auth_headers(player), json={'name': 'Forbidden'}).status_code == 403
+    for name in ['', '   ', 'x' * 101, None, 123]:
+        assert client.patch(url, headers=auth_headers(gm), json={'name': name}).status_code == 400
+    sent = []
+    monkeypatch.setattr('app.lobbies.socketio.emit', lambda *args, **kwargs: sent.append((args, kwargs)))
+    response = client.patch(url, headers=auth_headers(gm), json={'name': '  Разведчики  '})
+    assert response.status_code == 200, response.json
+    assert response.json['name'] == 'Разведчики'
+    db.session.expire_all()
+    saved = db.session.get(WorldGroup, group.id)
+    assert (saved.tile_x, saved.tile_y, saved.member_character_ids, saved.turn_active,
+            saved.turn_submitted_day, saved.turn_submitted_minutes) == (2, 3, [character['id']], True, 1, 480)
+    assert db.session.get(Lobby, lobby['id']).game_time_minutes == 480
+    assert any(args[0] == 'world_group_updated' and args[1]['name'] == 'Разведчики'
+               and kwargs['room'] == f"lobby_{lobby['id']}" for args, kwargs in sent)
+    other_lobby = create_lobby(client, gm, auth_headers, name='Other lobby')
+    assert client.patch(f"/lobbies/{other_lobby['id']}/world-groups/{group.id}",
+                        headers=auth_headers(gm), json={'name': 'Wrong lobby'}).status_code == 404
+    rest = client.post(f"/lobbies/{lobby['id']}/rest", headers=auth_headers(gm),
+                       json={'type': 'rest', 'character_ids': [character['id']]})
+    assert rest.status_code == 200, rest.json
+    assert next(row for row in rest.json['characters'] if row['character_id'] == character['id'])['healed'] == 35

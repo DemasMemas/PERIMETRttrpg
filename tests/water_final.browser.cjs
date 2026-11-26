@@ -118,8 +118,13 @@ module.exports=async({page,request,token,lobby,base,connect,debugPort,safeSessio
         const saved=await request(`/lobbies/${lobby.id}/locations/${loc.id}`,null,token,'GET');
         assert.equal(saved.tiles_data[5][24].height,1);assert.equal(saved.tiles_data[5][24].water_level_offset,-.2);
         await page.evaluate(`L.applyLocationLighting(${JSON.stringify({...saved.lighting,dark_tiles:[{x:0,z:10}]})},false);L.applyLocationLighting(${JSON.stringify(saved.lighting)},false)`);
-        const sideColor=await page.evaluate(`(()=>{const m=localRender.scene.children.find(m=>m.isInstancedMesh&&m.geometry.attributes.waterSideMask);return new T.Color().fromArray(m.instanceColor.array,(10*32)*3).getHexString()})()`);
-        assert.notEqual(sideColor,'ffffff');regressions.repeatedDarkness=sideColor;
+        const sideColor=await page.evaluate(`(()=>{
+            const mesh=localRender.scene.children.find(m=>m.isInstancedMesh&&m.geometry.attributes.waterSideMask);
+            const slot=mesh.userData.tileByInstance.findIndex(tile=>tile?.x===0&&tile.z===10);
+            if(slot<0)return null;
+            return new T.Color().fromArray(mesh.instanceColor.array,slot*3).getHexString();
+        })()`);
+        assert.ok(sideColor&&sideColor!=='ffffff');regressions.repeatedDarkness=sideColor;
         await page.evaluate('L.setLocationEditMode(true);L.applyLocationBrush(5,5,{height:1.5},0);L.setLocationEditMode(false)');await page.until('waterY(5,5)>1.2','height brush final');regressions.brush=true;
         const target=await(await fetch(`http://127.0.0.1:${debugPort}/json/new?${encodeURIComponent(base+'/lobbies/'+lobby.id+'/page')}`,{method:'PUT'})).json(),peer=await connect(target.webSocketDebuggerUrl);
         try{

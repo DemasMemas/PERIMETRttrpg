@@ -119,6 +119,13 @@ def test_only_gm_assigns_valid_nested_faction_and_sheet_cannot_override_it(clien
     assigned=client.put(assign,headers=gm,json=payload)
     assert assigned.status_code==200,assigned.json
     assert character.data['basic']['faction_id']=='faction-first'
+    affiliation = client.get(assign, headers=player)
+    assert affiliation.status_code == 200
+    assert affiliation.json == {
+        'group': {'id': 'group-first', 'name': 'Группа автора А', 'has_factions': True},
+        'faction': {'id': 'faction-first', 'name': 'Отделение автора'},
+    }
+    assert client.get(url, headers=player).status_code == 403
     snapshot=character.data_snapshot();snapshot['basic']['group_id']='group-second'
     snapshot['basic']['faction_id']=None
     sheet=client.put(f'/lobbies/characters/{character.id}',headers=player,json={'data':snapshot})

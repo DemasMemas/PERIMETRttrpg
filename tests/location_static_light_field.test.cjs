@@ -7,7 +7,7 @@ test('field lifetime follows scene loading; legacy enable/disable API, UI and al
     const scene = read('locationScene.js');
     assert.match(scene, /function initializeLocationLightField\(/);
     assert.match(scene, /controls\.update\(\);\s*updateLampPreviewLights\(\);\s*initializeLocationLightField\(\);/);
-    assert.match(scene, /function\* buildLocationStages\(data\)\s*\{[\s\S]*?disposeLocationLightField\(\);/);
+    assert.match(scene, /function\* buildLocationStages\(data, waitForTerrainRelief = false, texture = null\)\s*\{[\s\S]*?disposeLocationLightField\(\);/);
     assert.match(scene, /export function destroyLocationScene\(\)[\s\S]*?disposeLocationLightField\(\);/);
     for (const obsolete of ['setLocationStaticLightFieldEnabled', 'locationStaticLightFieldButton',
         'staticFieldLastToggle', 'setStaticObjectRenderLightsEnabled', 'createFirePointLight',

@@ -335,9 +335,11 @@ def test_placed_station_is_available_only_nearby_on_same_floor(workshop):
     station.type='household_workbench';station.name='Верстак'
     station.properties={'craft_workbench':'Смесительный Станок','level':placement.floor_level or 0,
                         'visual_asset':'station_mixer'}
+    station.tile_x+=2;db.session.commit()
+    assert _tools(character,character.data,recipe,0)==[]
     station.tile_x+=3;db.session.commit()
     assert any('смеситель' in name.casefold() for name in _tools(character,character.data,recipe,0))
-    station.tile_x-=3;station.properties={**station.properties,'level':(placement.floor_level or 0)+1};db.session.commit()
+    station.tile_x-=5;station.properties={**station.properties,'level':(placement.floor_level or 0)+1};db.session.commit()
     assert any('смеситель' in name.casefold() for name in _tools(character,character.data,recipe,0))
     assert not any(entry['attributes'].get('craft_workbench') for entry in load_catalog())
 
@@ -638,13 +640,13 @@ def test_spirit_recipe_accepts_catalog_beer_and_moonshine_still(client,workshop,
     placement=workshop['actor_location']
     origin=placement.pos_x
     advance_distillery_clock(client,workshop,auth_headers,4)
-    placement.pos_x+=4;db.session.commit()
+    placement.pos_x+=5;db.session.commit()
     advance_distillery_clock(client,workshop,auth_headers,60)
     assert workshop['actor_character'].data['crafting']['current']['preparation_remaining']==360
     placement.pos_x=origin;db.session.commit()
     advance_distillery_clock(client,workshop,auth_headers,6)
     job=workshop['actor_character'].data['crafting']['current']
-    placement.pos_x+=4;db.session.commit()
+    placement.pos_x+=5;db.session.commit()
     assert_recipe_wait(client, workshop, auth_headers, job, 1440, chosen_loss=[])
     remote=call(client,workshop,auth_headers,'finish',job_id=job['id'],chosen_loss=[])
     assert remote.status_code==400 and 'Вернитесь' in str(remote.json)
@@ -1182,7 +1184,7 @@ def test_aeration_spends_charges_across_filters_and_produces_eight_water_portion
         assert units(result.json['data'],'Вода')==0
     else:
         start_x=placement.pos_x
-        placement.pos_x+=3
+        placement.pos_x+=5
         db.session.commit()
         assert_recipe_wait(client, workshop, auth_headers, job, 30, chosen_loss=[])
         remote=call(client,workshop,auth_headers,'finish',job_id=job['id'],chosen_loss=[])

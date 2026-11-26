@@ -16,6 +16,33 @@ await variants.evaluate();
 const { placementForLocationAsset, visualAssetForLocationObject, locationObjectLabel, vegetationColorValues } = variants.namespace;
 const { findLocationAsset, locationAssetCategory, LOCATION_ASSETS } = modules.get('locationAssetCatalog.js').namespace;
 
+test('новые покрытия доступны в редакторе и сохраняются при повреждении поверхности', async () => {
+    const { finishedLocationSurface, locationSurfaceOptions, locationSurfaceTint } = variants.namespace;
+    const surfaces = LOCATION_ASSETS.filter(asset => asset.surfaceTypes);
+    assert.equal(surfaces.length, 30);
+    for (const asset of surfaces) {
+        for (const type of asset.surfaceTypes) {
+            assert.ok(locationSurfaceOptions(type).includes(asset), asset.id);
+            for (const state of ['worn', 'chipped', 'breached']) {
+                assert.equal(finishedLocationSurface(type, {surface_material: asset.id, surface_state: state}), asset);
+            }
+        }
+        assert.equal(finishedLocationSurface(asset.baseType, {visual_asset: asset.id}), asset);
+        for (const url of [asset.visual.thumbnailImage, ...Object.values(asset.visual.maps)]) {
+            assert.ok(url.startsWith(`/static/materials/art/${asset.id}/`));
+            assert.ok((await readFile(new URL(`../app${url}`, import.meta.url))).length > 0);
+        }
+    }
+    const wallpaper = findLocationAsset('cc0_wallpaper_6');
+    assert.equal(locationSurfaceTint(wallpaper, {surface_tint: '#839780'}), '#839780');
+    assert.equal(locationSurfaceTint(wallpaper, {surface_tint: '#invalid'}), null);
+    assert.equal(locationSurfaceTint(wallpaper, {surface_tint: null, material_color_exact: true, color: '#839780'}), null);
+    assert.equal(locationSurfaceTint(findLocationAsset('cc0_red_bricks_04'), {surface_tint: '#839780'}), null);
+    assert.equal(placementForLocationAsset(findLocationAsset('cc0_painted_block')).properties.cover_class, 'medium');
+    assert.equal(placementForLocationAsset(findLocationAsset('cc0_red_bricks_04')).properties.cover_class, 'strong');
+    assert.equal(placementForLocationAsset(findLocationAsset('cc0_gravel_embedded_concrete')).properties.cover_class, 'very_strong');
+});
+
 test('весь каталог показывает игровые названия, включая сохранённые технические имена', () => {
     const assets = modules.get('locationAssetCatalog.js').namespace.LOCATION_ASSETS;
     for (const asset of assets) {
@@ -52,6 +79,27 @@ test('replacement furniture keeps both generations of saved IDs and original dim
     }
 });
 
+test('скамейка и поддон используют новые модели в старых и новых размещениях', () => {
+    for (const [id, previousVariant, dimensions, passable, coverClass] of [
+        ['household_street_bench', 'megascans_street_bench', [1.8, .6, .9], false, 'medium'],
+        ['household_pallet', 'megascans_wooden_pallet', [1.2, .8, .15], true, 'conditional'],
+    ]) {
+        const asset = findLocationAsset(id);
+        assert.equal(asset.visual.renderMode, 'glb');
+        assert.ok(asset.visual.modelPath.includes(`/${previousVariant}.glb?`));
+        assert.ok(asset.visual.thumbnailImage.endsWith(`/${previousVariant}.webp`));
+        assert.deepEqual(Array.from(asset.dimensions), dimensions);
+        assert.equal(asset.passable, passable);
+        assert.equal(findLocationAsset(previousVariant), null);
+        assert.equal(visualAssetForLocationObject(id, {}), asset);
+        assert.equal(visualAssetForLocationObject(id, { visual_asset: previousVariant }), asset);
+        const placement = placementForLocationAsset(asset);
+        assert.equal(placement.type, id);
+        assert.equal(placement.visualAsset, null);
+        assert.equal(placement.properties.cover_class, coverClass);
+    }
+});
+
 test('plumbing is a separate category and leaves the kitchen sink available', () => {
     const assets = modules.get('locationAssetCatalog.js').namespace.LOCATION_ASSETS;
     assert.ok(assets.filter(a => a.group === 'Сантехника' && !a.hidden).length >= 3);
@@ -60,6 +108,26 @@ test('plumbing is a separate category and leaves the kitchen sink available', ()
         assert.equal(findLocationAsset(id).visual.pivot, 'bottom-center');
     }
     assert.equal(findLocationAsset('household_sink').group, 'Кухня и быт');
+});
+
+test('у всех видимых ассетов вне природы есть подкатегория', () => {
+    for (const asset of LOCATION_ASSETS.filter(entry => !entry.hidden)) {
+        const { group, subgroup } = locationAssetCategory(asset);
+        if (group === 'Природа') continue;
+        assert.ok(subgroup && subgroup !== group, asset.id);
+    }
+    for (const [id, group, subgroup] of [
+        ['roof', 'Постройки', 'Конструкции'],
+        ['ruin_wall_low', 'Постройки', 'Разрушения'],
+        ['household_coffee_table', 'Мебель', 'Столы'],
+        ['household_washbasin', 'Быт', 'Сантехника'],
+        ['household_pallet', 'Оборудование', 'Склад и мастерская'],
+        ['household_street_bench', 'Улица', 'Городская мебель'],
+        ['spot_lamp', 'Свет', 'Источники света'],
+        ['household_desk_lamp', 'Свет', 'Светильники'],
+        ['campfire', 'Свет', 'Огонь'],
+    ]) assert.deepEqual({ ...locationAssetCategory(findLocationAsset(id)) }, { group, subgroup });
+    assert.equal(locationAssetCategory({ id: 'anomaly_test', group: 'Аномалии', rank: 2 }).subgroup, 'Ранг 2');
 });
 
 test('artistic variants keep the existing gameplay type and stable visual id', () => {

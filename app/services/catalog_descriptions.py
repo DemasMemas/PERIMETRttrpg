@@ -4,6 +4,7 @@ import re
 
 # Уточнения автора о периодических эффектах имеют приоритет над краткими ячейками книги.
 CONSUMABLE_DESCRIPTIONS = {
+    'активированный уголь (таблетка)': 'Снимает 1 радиации. Две таблетки восстанавливают пустой фильтр при Инженерии выше 10. В бою восстановление фильтра стоит 24 ОД.',
     'стимулятор сова': 'Ампула. Закрывает действие сна. На следующие сутки: +2 истощения. На 4 часа даёт +3 к визуальной Внимательности и точности в темноте; бонус не работает в ПНВ. На свету: −3 к Внимательности.',
     'стимулятор сова-н': 'Ампула. Закрывает действие сна. На 8 часов даёт +5 к визуальной Внимательности и точности в темноте; бонус не работает в ПНВ.',
     'морфин': 'Ампула. Начинает действовать через ход. В каждый из трёх ходов действия снимает 3 уровня боли и блокирует новую боль; заблокированная боль не возвращается. При применении: −1 истощение, −2 стресса. Через час: +2 истощения. Бонус медикамента +1.',
@@ -51,8 +52,9 @@ def clean_description(value):
     value = value.replace('трамва', 'травма').replace('коэффицент', 'коэффициент')
     value = value.replace('Останаливает', 'Останавливает').replace('предназачен', 'предназначен')
     value = re.sub(r'Штраф перемещения -(\d+)', r'Снижает штраф перемещения на \1', value)
-    value = re.sub(r'Штраф к весу -(\d+)', r'Снижает штраф нагрузки на \1', value)
-    value = re.sub(r'Штраф к весу \+(\d+)', r'Повышает штраф нагрузки на \1', value)
+    value = re.sub(r'Штраф к весу -(\d+)', r'Снижает штраф веса на \1', value)
+    value = re.sub(r'Штраф к весу \+(\d+)', r'Повышает штраф веса на \1', value)
+    value = re.sub(r'(?i)(штраф\w*\s+)нагрузки', r'\1веса', value)
     sentences, seen = [], set()
     for part in re.split(r'(?<=[.!?])\s+', value):
         key = part.strip().rstrip('.!?').casefold()
@@ -104,17 +106,24 @@ def describe_template(item):
         modes = attrs.get('fire_modes') or {}
         options = ['Одиночная стрельба']
         if modes.get('duplex_size'):
-            options.append('дуплет')
+            options.append('дуплет' if modes['duplex_size'] == 2 else f"залп из {modes['duplex_size']} выстрелов")
         if modes.get('supports_burst'):
             options.append('стрельба очередью')
+        if modes.get('supports_suppression'):
+            options.append('огонь на подавление')
+        if modes.get('supports_area_fire'):
+            options.append('огонь по области')
         clauses.append(', '.join(options) + '.')
     elif category == 'magazine':
-        if attrs.get('isLoader') or attrs.get('loadingDevice'):
+        loader = attrs.get('isLoader') or attrs.get('loadingDevice')
+        if loader:
             clauses.append('Приспособление для зарядки. Само по себе не заменяет установленный магазин.')
         names = attrs.get('compatible_weapon_names') or []
         if names:
             clauses.append('Совместимость: ' + ', '.join(names) + '.')
             original = ''  # В исходной ячейке здесь находится тот же список без подписи.
+        elif not loader and not original and attrs.get('caliber') and not attrs.get('compatible_weapons'):
+            clauses.append('Подходит к оружию того же калибра со сменным магазином.')
     elif category == 'ammo':
         if re.search(r'12[.,]7[хx×]55', item['name'], re.I):
             original = ('При непробитии наносит четверть урона; вариант ЭП — десятую часть. '
@@ -142,8 +151,6 @@ def describe_template(item):
         composition = ', '.join(f'{name.lower()} ×{count} (вместимость {capacity:g})'
                                 for (name, capacity), count in pouches.items())
         clauses.append('В комплекте подсумки: ' + composition + '.')
-    elif category == 'vest' and attrs.get('loader_attachment'):
-        clauses.append('Разгрузка с креплением для подавача.')
     elif category == 'glasses' and not original:
         clauses.append('Снижает получаемое ослепление.')
     elif category in {'armor', 'helmet', 'mask'}:
@@ -159,4 +166,6 @@ def describe_template(item):
         clauses.append('Продукт питания.')
     if original:
         clauses.append(original)
+    if category == 'vest' and attrs.get('loader_attachment') and 'снаряжател' not in original.casefold():
+        clauses.append('Разгрузка с креплением для снаряжателя магазина.')
     return clean_description(' '.join(clauses))

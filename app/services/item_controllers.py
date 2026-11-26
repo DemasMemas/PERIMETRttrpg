@@ -228,6 +228,8 @@ def prepare(actor,data,payload,user_id):
     if operation=='detonate':
         pda=held_pda(data)
         if not pda:raise ValidationError('Возьмите привязанный КПК в руку')
+        from app.services.held_items import validate_take
+        validate_take(data, actor, required_hands=2)
         power=pda_state(pda)
         if not power['on'] or power['charge_percent']<=0:raise ValidationError('КПК выключен, разряжен или неисправен')
         host,path,item=_find(character.lobby_id,payload.get('attachment_id'));state=item['controllerState']

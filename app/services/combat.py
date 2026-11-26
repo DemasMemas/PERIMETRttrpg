@@ -12,9 +12,10 @@ from app.services.lighting_rules import location_is_dark
 from app.services.weather_rules import at_character as weather_at,profile as weather_profile
 from app.services.action_journal import journaled
 from app.models.templates import ItemTemplate
-from app.services.exceptions import NotFoundError, PermissionDenied, ValidationError
-from app.services.effects import health_blocks_new_stress, advance_timed_effects, apply_effect_to_health, apply_expired_effects_to_health, apply_periodic_effects_to_health, normalize_character_effects, normalize_effect_list, sync_health_derived_statuses, tick_effects
+from app.services.exceptions import ConflictError, NotFoundError, PermissionDenied, ShotDifficultyWarning, ValidationError
+from app.services.effects import health_blocks_new_stress, advance_timed_effects, apply_effect_to_health, apply_expired_effects_to_health, apply_limb_loss, apply_periodic_effects_to_health, normalize_character_effects, normalize_effect_list, sync_health_derived_statuses, tick_effects
 from app.services.effects import active_tourniquet_areas
+from app.services.effects import manual_bleeding_pressure, manual_pressure_areas, tourniquet_area
 from app.services.artifact_effects import artifact_passive_profile,incoming_thermal_damage
 from app.services.artifact_special import GRAVITY_HIT, HEAVY_HIT, consume_prepared_hit, effective_pain, forecast_accuracy, has_daylight_vision, record_damage
 from app.services.magazine import validate_magazine_selection, install_magazine
@@ -95,6 +96,8 @@ POSTURES = {
     },
 }
 
+POSTURE_BODY_HEIGHTS = {'standing': 1.8, 'sitting': 1.2, 'prone': .4}
+
 MOVEMENT_MODES = {
     'walk': {
         'label': 'Ходьба',
@@ -134,6 +137,7 @@ MOVEMENT_MODES = {
 }
 
 COVER_PENETRATION_LOSS = 10
+WINDOW_FRAME_WIDTH = .07
 COVER_CLASSES = {
     'conditional': {'label': 'Условное', 'max_hp': 200, 'physical_protection': 0},
     'flimsy': {'label': 'Хлипкое', 'max_hp': 1000, 'physical_protection': 5},
@@ -146,6 +150,10 @@ COVER_CLASSES = {
 
 
 from app.services.improvised_explosives import PROFILE as IMPROVISED_BOMB_PROFILE
+
+LAUNCHER_GRENADE_KEYS = frozenset({
+    'vog25', 'n1012', 'og12', 'rosh92', 'underbarrel_gas', 'underbarrel_smoke', 'underbarrel_flash',
+})
 
 EXPLOSIVE_PROFILES = {
     'improvised_bomb':deepcopy(IMPROVISED_BOMB_PROFILE),
@@ -204,6 +212,8 @@ ACTION_CATALOG = [
     {'key': 'change_equipment_module', 'label': 'Сменить модуль экипировки', 'action_points': 0, 'free_actions': 0, 'movement_points': 0},
     {'key': 'place_gunpoint', 'label': 'Приставить ствол', 'action_points': 2, 'free_actions': 0, 'movement_points': 0},
     {'key': 'gunpoint_shot', 'label': 'Выстрелить в упор', 'action_points': 1, 'free_actions': 0, 'movement_points': 0},
+    {'key': 'filter_recharge', 'label': 'Восстановление фильтра', 'action_points': 24, 'free_actions': 0, 'movement_points': 0},
+    {'key': 'bleeding_pressure', 'label': 'Перекрытие кровотечения рукой', 'action_points': 0, 'free_actions': 0, 'movement_points': 0},
     {'key': 'escape_anomaly', 'label': 'Вырваться из аномалии', 'action_points': 3, 'free_actions': 0, 'movement_points': 0},
     {'key': 'clear_weapon_jam', 'label': 'Устранить клин', 'action_points': 0, 'free_actions': 0, 'movement_points': 0},
     {'key': 'narrative_action', 'label': 'Другое действие', 'action_points': 0, 'free_actions': 0, 'movement_points': 0},
@@ -312,6 +322,11 @@ class CombatService:
         'area_fire',
         'anomalous_soul_projectile',
     }
+    COMBAT_STRESS_TRIGGERS = ATTACK_STRESS_TRIGGERS | {
+        'ally_death','ally_critical','witness_human_death','torturer_scream',
+        'mutant_battle_cry','combat_start_panicker','anomaly','blindness_90',
+        'deafness_90','fear','fright','dread','psy_state_suicide',
+    }
     NARRATIVE_SKILLS = {
         'skills.physical.strength': 'Сила',
         'skills.physical.agility': 'Ловкость',
@@ -366,6 +381,8 @@ class CombatService:
 
     @staticmethod
     def _collapse_character(loc_char, previous_condition=None):
+        if getattr(loc_char,'character',None) and CombatService._character_condition(loc_char.character.data)['state'] in {'pain_shock','critical','dead'}:
+            if CombatService._discard_pending_stress(loc_char.character.data):flag_modified(loc_char.character,'data')
         if CombatService._posture_key(loc_char) != 'prone':
             loc_char.prone_on_back = True
         elif previous_condition == 'active':
@@ -431,6 +448,7 @@ class CombatService:
                 'label': 'Критическое состояние',
                 'can_act': False,
                 'can_recover': False,
+                'unconscious': True,
             }
         if 'stress_stupor' in active_types:
             return {'state': 'critical', 'label': 'Stress stupor', 'can_act': False, 'can_recover': False}
@@ -514,7 +532,15 @@ class CombatService:
         )
 
     @staticmethod
+    def _require_retry_decision(loc_char,action_key=None):
+        data=getattr(getattr(loc_char,'character',None),'data',None) or {}
+        retry=(((data.get('health') or {}).get('combatMeta') or {}).get('mustDoRetry') or {})
+        if retry.get('awaiting_decision') and action_key!='must_do_it':
+            raise ConflictError('Сначала решите, использовать ли «Должен это сделать»')
+
+    @staticmethod
     def ensure_character_can_act(loc_char, action_key=None):
+        CombatService._require_retry_decision(loc_char,action_key)
         from app.services.prosthesis_surgery import busy
         if loc_char.character and busy(loc_char.character.data):raise ValidationError('Персонаж участвует в операции установки протеза')
         data = loc_char.character.data if getattr(loc_char, 'character', None) and isinstance(loc_char.character.data, dict) else {}
@@ -548,36 +574,32 @@ class CombatService:
         base_protection = max(
             0,
             min(100, CombatService._coerce_int(
-                properties.get('cover_base_physical_protection'),
+                properties.get('cover_base_physical_protection', properties.get('cover_physical_protection')),
                 20 if tree else base['physical_protection'],
             )),
         )
-        current_protection = max(
-            0,
-            min(base_protection, CombatService._coerce_int(
-                properties.get('cover_physical_protection'),
-                round(base_protection * current_hp / max_hp),
-            )),
-        )
+        if getattr(obj, 'type', None) == 'window':
+            base_protection = 0
         return {
             'class': cover_class,
             'label': base['label'],
             'hp': current_hp,
             'max_hp': max_hp,
             'base_physical_protection': base_protection,
-            'physical_protection': current_protection,
+            'physical_protection': base_protection if current_hp > 0 else 0,
             'mesh_hit_chance': 25 if properties.get('mesh_cover') else 100,
         }
 
     @staticmethod
     def _is_cover_object(obj):
+        from app.services.location_navigation import opening_has_infill
         properties = getattr(obj, 'properties', {}) or {}
         obj_type = str(getattr(obj, 'type', '') or '').lower()
         if properties.get('cover_enabled') is False:
             return False
         if obj_type in {'floor', 'ground_item', 'campfire', 'torch', 'fire_barrel', 'anomaly', 'poster', 'ladder', 'floor_opening'}:
             return False
-        if obj_type in {'door', 'window'} and properties.get('is_open'):
+        if opening_has_infill(obj) is False or obj_type == 'window' and properties.get('is_open'):
             return False
         return CombatService._object_height(obj) > 0
 
@@ -593,10 +615,7 @@ class CombatService:
             'crushing', 'blunt', 'дробящий', 'дробление', 'fire', 'огонь',
         }
         remaining_hp = max(0, profile['hp'] - damage)
-        remaining_protection = min(
-            profile['physical_protection'],
-            round(profile['base_physical_protection'] * remaining_hp / profile['max_hp']),
-        )
+        remaining_protection = profile['base_physical_protection'] if remaining_hp > 0 else 0
         properties = dict(obj.properties or {})
         properties.update({
             'cover_class': profile['class'],
@@ -611,7 +630,7 @@ class CombatService:
         result = {
             'destroyed': destroyed,
             'class': profile['class'], 'label': profile['label'],
-            'hp': remaining_hp, 'max_hp': profile['max_hp'],
+            'hp_before': profile['hp'], 'hp': remaining_hp, 'max_hp': profile['max_hp'],
             'base_physical_protection': profile['base_physical_protection'],
             'physical_protection': remaining_protection,
             'mesh_hit_chance': profile['mesh_hit_chance'],
@@ -689,13 +708,18 @@ class CombatService:
         return distance_behind_cover
 
     @staticmethod
-    def _line_object_entry(shooter, target, obj):
-        from app.services.movement_geometry import WallBox, tree_trunk_box
+    def _line_object_entry(shooter, target, obj, *, door_host=None):
+        from app.services.movement_geometry import WallBox, open_door_leaf_box, tree_trunk_box
         width, depth = CombatService._object_dimensions(obj,axis_aligned=False)
         properties = obj.properties or {}
         center_x = float(obj.tile_x) + 0.5 + float(properties.get('offset_x', 0) or 0)
         center_y = float(obj.tile_y) + 0.5 + float(properties.get('offset_z', 0) or 0)
-        box = tree_trunk_box(obj, (width, depth)) or WallBox(center_x,center_y,width,depth,float(properties.get('rotation',0) or 0),0)
+        if obj.type == 'door' and properties.get('is_open'):
+            box = open_door_leaf_box(obj, (width, depth), CombatService._object_height(obj), 0, door_host)
+            if box is None:
+                return None
+        else:
+            box = tree_trunk_box(obj, (width, depth)) or WallBox(center_x,center_y,width,depth,float(properties.get('rotation',0) or 0),0)
         lower = box.segment_entry((float(shooter.pos_x)+.5,float(shooter.pos_y)+.5),
                                   (float(target.pos_x)+.5,float(target.pos_y)+.5))
         if lower is None or lower <= 1e-9 or lower >= 1-1e-9:
@@ -703,7 +727,8 @@ class CombatService:
         return lower
 
     @staticmethod
-    def _cover_analysis(location_id, shooter, target, *, objects=None, point_height=None):
+    def _cover_analysis(location_id, shooter, target, *, objects=None, point_height=None, eye_ray=None, pierced_object_id=None,
+                        pierced_object_ids=()):
         from app.services.location_navigation import level_of, contains, surface, ground, opening_at
         from app.services.terrain_los import TerrainMesh
         location = db.session.get(Location, location_id)
@@ -744,25 +769,32 @@ class CombatService:
                 'chest': 0.3, 'left_arm': 0.3, 'right_arm': 0.3, 'head': 0.4,
             },
         }[CombatService._posture_key(target)]
-        if point_height is not None:
+        if eye_ray is not None:
+            shooter_eye, eye_height = eye_ray
+            zone_heights = {'point': eye_height}
+        elif point_height is not None:
             zone_heights = {'point': point_height}
-        shooter_eye += base_height(shooter)
-        target_base=base_height(target)
-        zone_heights = {zone: height + target_base for zone, height in zone_heights.items()}
+        if eye_ray is None:
+            shooter_eye += base_height(shooter)
+            target_base=base_height(target)
+            zone_heights = {zone: height + target_base for zone, height in zone_heights.items()}
         passages=[obj for obj in objects if obj.type in {'hatch','floor_opening','stairs','ladder'}]
-        from app.services.cover_geometry import parts, ray_entry
+        from app.services.cover_geometry import parts, ray_interval
         from app.services.movement_geometry import CHARACTER_RADIUS
         from types import SimpleNamespace
 
         terrain = TerrainMesh(location.tiles_data)
         smoke = None if getattr(shooter, 'ignore_smoke', False) else CombatService._smoke_blocks_line(location_id, shooter, target)
-        doors = [obj for obj in objects if obj.type == 'door' or (obj.type == 'window' and (obj.properties or {}).get('is_open'))]
+        portals = [obj for obj in objects if obj.type in {'door', 'window'}]
         planes, solids = [], []
-        extent = CHARACTER_RADIUS if point_height is None else 0
+        whole_body = point_height is None and eye_ray is None
+        extent = CHARACTER_RADIUS if whole_body else 0
         west, east = sorted((shooter.pos_x + .5, target.pos_x + .5))
         north, south = sorted((shooter.pos_y + .5, target.pos_y + .5))
         for obj in objects:
-            if obj.type == 'hatch' and (obj.properties or {}).get('is_open'):
+            if obj.id == pierced_object_id and pierced_object_id is not None or obj.id in pierced_object_ids:
+                continue
+            if obj.type == 'window' or (obj.type == 'hatch' and (obj.properties or {}).get('is_open')):
                 continue
             level = level_of(obj)
             is_plane = obj.type in {'floor', 'ceiling', 'roof', 'hatch'}
@@ -774,7 +806,8 @@ class CombatService:
                 planes.append((obj, level, bottom))
             else:
                 dimensions = CombatService._object_dimensions(obj, axis_aligned=False)
-                for box in parts(obj, *dimensions, CombatService._object_height(obj), bottom):
+                host = CombatService._door_host_wall(obj, objects) if obj.type == 'door' and properties.get('is_open') else None
+                for box in parts(obj, *dimensions, CombatService._object_height(obj), bottom, door_host=host):
                     left, top, right, lower = box.bounds()
                     if right >= west - extent and left <= east + extent and lower >= north - extent and top <= south + extent:
                         solids.append((obj, box, bottom))
@@ -782,7 +815,7 @@ class CombatService:
         origin = (shooter.pos_x + .5, shooter_eye, shooter.pos_y + .5)
         dx, dz = target.pos_x - shooter.pos_x, target.pos_y - shooter.pos_y
         distance = math.hypot(dx, dz)
-        offsets = (0, -CHARACTER_RADIUS * .6, CHARACTER_RADIUS * .6) if point_height is None and distance else (0,)
+        offsets = (0, -CHARACTER_RADIUS * .6, CHARACTER_RADIUS * .6) if whole_body and distance else (0,)
         lanes = {zone: [] for zone in zone_heights}
         for offset in offsets:
             x = target.pos_x - dz * offset / distance if distance else target.pos_x
@@ -800,24 +833,30 @@ class CombatService:
                     if not 0 < entry < first:
                         continue
                     hit_x, hit_z = origin[0] + (end[0] - origin[0]) * entry, origin[2] + (end[2] - origin[2]) * entry
-                    if not contains(obj, hit_x, hit_z) or opening_at(passages, level, hit_x, hit_z, (obj.properties or {}).get('building_id')):
+                    if not contains(obj, hit_x, hit_z) or opening_at(
+                        passages, level, hit_x, hit_z, (obj.properties or {}).get('building_id'),
+                        include_closed_hatches=obj.type == 'floor',
+                    ):
                         continue
                     first = entry
                     blocked = {'object_id': obj.id, 'object_name': obj.name or obj.type, 'object_height': plane,
                                'distance_factor': entry, **CombatService._cover_profile(obj)}
                 for obj, box, bottom in solids:
-                    entry = ray_entry(box, origin, end)
-                    if entry is None or entry >= first:
+                    interval = ray_interval(box, origin, end)
+                    if not interval or interval[0] >= first:
                         continue
+                    entry, exit_factor = interval
                     if obj.type == 'wall' and any(
-                        CombatService._line_through_door(shooter, ray_target, door, obj, shooter_eye + delta * entry - bottom)
-                        for door in doors
+                        CombatService._line_through_door(shooter, ray_target, portal, obj, shooter_eye + delta * entry - bottom)
+                        for portal in portals
                     ):
                         continue
                     first = entry
                     blocked = {'object_id': obj.id, 'object_name': obj.name or obj.type, 'object_height': box.top,
                                'distance_factor': round(entry, 4), 'procedural_tree': bool((obj.properties or {}).get('procedural_tree')),
                                **CombatService._cover_profile(obj)}
+                    if point_height is not None:
+                        blocked['exit_factor'] = exit_factor
                 lanes[zone].append(blocked)
         blocked = {zone: hits[0] for zone, hits in lanes.items() if all(hits)}
         if smoke:
@@ -836,6 +875,13 @@ class CombatService:
             'disadvantage': disadvantage,
             'targetable': targetable,
         }
+
+    @staticmethod
+    def _aimed_blocked_zones(target, cover):
+        zones = set(cover['blocked_zones'])
+        if target.grapple_live_shield and target.grapple_target_id:
+            zones.update(zone for zone in HIT_ZONES if zone != 'head')
+        return [zone for zone in HIT_ZONES if zone in zones]
 
     @staticmethod
     def _cover_grade(blocked_count, total_zones=7):
@@ -948,8 +994,8 @@ class CombatService:
         if not text:
             return value
         if text.startswith('='):
-            return CombatService._coerce_int(text[1:], 0)
-        return value + CombatService._coerce_int(text, 0)
+            return CombatService._coerce_float(text[1:], 0)
+        return value + CombatService._coerce_float(text, 0)
 
     @staticmethod
     def _ergonomics_effects(value):
@@ -1768,7 +1814,9 @@ class CombatService:
         carried_items.extend(belt_items(belt))
         from app.services.auto_injector import loaded as injector_loaded
         carried_items.extend(item for _,item in injector_loaded(equipment.get('armor')))
-        carried_items.extend(entry['item'] for entry in ((character_data.get('crafting') or {}).get('current') or {}).get('escrow',[]))
+        crafting = character_data.get('crafting') or {}
+        for job in [crafting.get('current') or {}, *crafting.get('queue', [])]:
+            carried_items.extend(entry['item'] for entry in job.get('escrow', []))
         for key in ('backpack', 'pockets', 'held'):
             values = inventory.get(key)
             if isinstance(values, list):
@@ -2106,7 +2154,7 @@ class CombatService:
         return False
 
     @staticmethod
-    def _consume_stress_check_modifier(character_data, *, is_attack=False):
+    def _consume_stress_check_modifier(character_data, *, is_attack=False, consume=True):
         health = character_data.get('health') if isinstance(character_data, dict) else {}
         effects = normalize_effect_list((health or {}).get('effects') or [])
         for effect in effects:
@@ -2118,7 +2166,7 @@ class CombatService:
                 effect.get('attack_modifier') if is_attack else effect.get('next_check_modifier'),
                 0,
             )
-            if effect.get('consume_on_check'):
+            if consume and effect.get('consume_on_check'):
                 effect['active'] = False
                 health['effects'] = effects
             return value
@@ -2144,6 +2192,21 @@ class CombatService:
                 break
 
     @staticmethod
+    def _discard_pending_stress(data):
+        health=data.get('health') or {}
+        if not any(isinstance(effect,dict) and effect.get('source')=='stress_manifestation' and effect.get('gmPending') for effect in health.get('effects') or []):return False
+        health['effects']=[effect for effect in normalize_effect_list(health.get('effects') or [])
+            if not (effect.get('source')=='stress_manifestation' and effect.get('gmPending'))]
+        return True
+
+    @staticmethod
+    def _participates_in_combat_context(loc_char):
+        from flask import has_app_context
+        if not has_app_context() or not getattr(loc_char,'location_id',None):return True
+        state=LocationCombatState.query.filter_by(location_id=loc_char.location_id).first()
+        return not state or state.status!='active' or loc_char.id in (state.turn_order or [])
+
+    @staticmethod
     def apply_stress_trigger(
         loc_char, amount=1, trigger='stress_increase', force_manifest=False,
         check_manifestation=True,
@@ -2151,6 +2214,11 @@ class CombatService:
         """Raise stress and resolve its manifestation table when the rules require it."""
         data = loc_char.character.data if loc_char and loc_char.character else {}
         health = data.setdefault('health', {})
+        amount = CombatService._coerce_int(amount, 0)
+        if (amount>0 or force_manifest) and trigger in CombatService.COMBAT_STRESS_TRIGGERS and not CombatService._participates_in_combat_context(loc_char):
+            before=max(0,CombatService._coerce_int(health.get('stress'),0))
+            return {'before':before,'after':before,'trigger':trigger,'blocked':True,
+                'manifested':False,'reason':'outside_combat','attack_stress_block_chance':0,'attack_stress_block_roll':None}
         if CombatService._is_mutant_character(data):
             # Mutants do not use the human stress system. Clean up stress that
             # may have been added to an older mutant before this rule existed.
@@ -2232,6 +2300,10 @@ class CombatService:
             sync_health_derived_statuses(health)
             loc_char.character.data = data
             flag_modified(loc_char.character, 'data')
+        if CombatService._character_condition(data)['state']=='pain_shock':
+            CombatService._discard_pending_stress(data)
+            result.update(manifested=False,manifestation_suppressed=True,reason='pain_shock')
+            return result
         if stress_unavailable or not check_manifestation or (not force_manifest and (amount <= 0 or blocked)):
             return result
         will_bonus = CombatService._skill_modifier(data, 'skills.physical.will')
@@ -2377,7 +2449,7 @@ class CombatService:
             raise NotFoundError('Stress effect not found')
         if not effect.get('gmPending'):
             raise ValidationError('Stress effect has already been resolved')
-        if action in {'approve', 'replace'} and health_blocks_new_stress(health, include_medicine=False):
+        if action in {'approve', 'replace'} and (health_blocks_new_stress(health, include_medicine=False) or CombatService._character_condition(data)['state']=='pain_shock'):
             raise ValidationError('Нельзя применить проявление стресса к мёртвому или бессознательному персонажу')
         if action == 'skip':
             effect.update({'active': False, 'gmPending': False, 'gmSkipped': True})
@@ -2463,7 +2535,7 @@ class CombatService:
         )
 
     @staticmethod
-    def _narrative_skill_check(character_data, skill_path, advantage=False, darkness=False,roll_bonus=0,forced_disadvantage=False,charisma_level_delta=0,weather=None, *, jammed_by=None):
+    def _narrative_skill_check(character_data, skill_path, advantage=False, darkness=False,roll_bonus=0,forced_disadvantage=False,charisma_level_delta=0,weather=None, *, jammed_by=None, actor=None):
         if skill_path not in CombatService.NARRATIVE_SKILLS:
             raise ValidationError("Unknown skill")
         from app.services.brigadier_order import consume
@@ -2506,11 +2578,16 @@ class CombatService:
                 if key == 'helmet' and integrated_profile and (
                     not item or isinstance(item, dict) and item.get('integratedWithArmor')
                 ):
-                    equipment_modifier -= integrated_profile['charisma_penalty']
+                    from app.services.equipment_modifications import charisma_bonus
+                    equipment_modifier += charisma_bonus(item or {}, -integrated_profile['charisma_penalty'])
                     continue
                 if isinstance(item, dict):
-                    attrs=item.get('attributes') or {}
-                    bonus=CombatService._coerce_float(item.get('charismaBonus',item.get('charisma_bonus',attrs.get('charisma_bonus'))),0)
+                    attrs=CombatService._template_attributes(item)
+                    bonus=item.get('charismaBonus',item.get('charisma_bonus',attrs.get('charisma_bonus')))
+                    if key == 'helmet':
+                        from app.services.helmet_compatibility import visor_stat
+                        bonus=visor_stat(bonus)
+                    bonus=CombatService._coerce_float(bonus,0)
                     if key=='glasses' and trait_count(character_data,'Сварщик') and (
                         attrs.get('welding_glasses') or str(item.get('name','')).strip().casefold() in {'очки сварщика', 'сварочные защитные очки'}
                     ):bonus=1
@@ -2557,6 +2634,10 @@ class CombatService:
         if awareness_mode=='hearing':hearing_penalty+=facial_profile(character_data)['hearing']
         status_modifier+=hearing_penalty
         if skill_path=='skills.other.stealth' and background_is(character_data,'Ночной дозор'):status_modifier+=3 if darkness else -5
+        posture_modifier = POSTURES[CombatService._posture_key(actor)]['stealth_bonus'] if (
+            actor is not None and skill_path == 'skills.other.stealth'
+        ) else 0
+        status_modifier += posture_modifier
         hearing_blocked = awareness_mode == 'hearing' and (deafness >= 90 or facial_profile(character_data)['ears']==2)
         if hearing_blocked:
             rolls = [0]
@@ -2596,13 +2677,14 @@ class CombatService:
             'related_modifier': related_modifier,
             'equipment_modifier': equipment_modifier,
             'status_modifier': status_modifier,
+            'posture_modifier': posture_modifier,
             'stress_modifier': stress_modifier,
             'modifier': modifier,
             'total': roll + modifier,
         }
 
     @staticmethod
-    def _consume_help_advantage(character, skill_path):
+    def _consume_help_advantage(character, skill_path, *, consume=True):
         """Consume a GM-approved one-use help bonus only for its declared skill."""
         if not character or not character.character:
             return None
@@ -2616,9 +2698,10 @@ class CombatService:
         declared_skill = str(help_bonus.get('skill_path') or '').strip()
         if declared_skill and declared_skill != skill_path:
             return None
-        meta.pop('helpAdvantage', None)
-        character.character.data = data
-        flag_modified(character.character, 'data')
+        if consume:
+            meta.pop('helpAdvantage', None)
+            character.character.data = data
+            flag_modified(character.character, 'data')
         return help_bonus
 
     @staticmethod
@@ -2630,6 +2713,7 @@ class CombatService:
 
     @staticmethod
     def _template_attributes(item):
+        from app.services.weapon_catalog import shooting_knife_attributes
         attributes = CombatService._item_attributes(item)
         template_id = CombatService._coerce_int(item.get('templateId'), 0) if isinstance(item, dict) else 0
         if template_id:
@@ -2637,8 +2721,8 @@ class CombatService:
             if template and isinstance(template.attributes, dict):
                 merged = dict(template.attributes)
                 merged.update(attributes)
-                return merged
-        return attributes
+                return shooting_knife_attributes(item, merged)
+        return shooting_knife_attributes(item, attributes)
 
     @staticmethod
     def _weapon_template(item):
@@ -2968,6 +3052,9 @@ class CombatService:
     def _weapon_subcategory(item):
         if not isinstance(item, dict):
             return ''
+        from app.services.weapon_catalog import is_shooting_knife
+        if is_shooting_knife(item):
+            return 'пистолеты'
         subcategory = str(
             item.get('subcategory') or ''
         ).strip().lower().replace('ё', 'е')
@@ -3148,6 +3235,8 @@ class CombatService:
     @staticmethod
     def _weapon_damage_profile(weapon, attack_type=None):
         attributes = CombatService._template_attributes(weapon)
+        if attack_type and attributes.get('knife_melee'):
+            attributes = {**attributes, **attributes['knife_melee']}
         damage = CombatService._coerce_float(attributes.get('damage', weapon.get('damage', 0)), 0)
         penetration = CombatService._parse_percent(
             attributes.get('armor_piercing', attributes.get('penetration', weapon.get('armor_piercing', 0))),
@@ -3402,6 +3491,21 @@ class CombatService:
         return first is not second and not same_id and CombatService._character_distance(first,second) <= 1+1e-9
 
     @staticmethod
+    def _interaction_point(character):
+        x, y = character.pos_x, character.pos_y
+        if CombatService._posture_key(character) != 'prone':
+            return x, y
+        dx, dy = character.facing_x or 0, character.facing_y or 0
+        length = math.hypot(dx, dy)
+        return (x + .5 * dx / length, y + .5 * dy / length) if length else (x, y)
+
+    @staticmethod
+    def _can_reach_interaction(first, second):
+        if first.id == second.id or (first.floor_level or 0) != (second.floor_level or 0):
+            return False
+        return math.dist(CombatService._interaction_point(first), CombatService._interaction_point(second)) <= 2 + 1e-9
+
+    @staticmethod
     def _gunpoint_meta(loc_char):
         data = (
             loc_char.character.data
@@ -3455,6 +3559,27 @@ class CombatService:
         return -5 if CombatService._is_pistol_weapon(weapon) else 0
 
     @staticmethod
+    def _gunpoint_action_time(character):
+        return character.last_action.replace(tzinfo=None).isoformat() if character.last_action else ''
+
+    @staticmethod
+    def _gunpoint_can_shoot(holder, target, state, gunpoint):
+        if not state or state.status != 'active' or not target or target.location_id != holder.location_id:
+            return False
+        if not CombatService._is_adjacent(holder, target):
+            return (gunpoint.get('left_reach_round') == state.round_number
+                    and state.current_location_character_id == target.id)
+        if CombatService._location_character_condition(target).get('unconscious'):
+            return state.current_location_character_id == holder.id
+        if state.current_location_character_id != target.id:
+            return False
+        target_time = CombatService._gunpoint_action_time(target)
+        if 'target_last_action' in gunpoint:
+            return target_time != gunpoint['target_last_action']
+        # Старые записи не хранят отметку цели. Время действия стрелка задаёт нижнюю границу.
+        return target_time > CombatService._gunpoint_action_time(holder)
+
+    @staticmethod
     def _clear_gunpoint(loc_char):
         data, meta = CombatService._gunpoint_meta(loc_char)
         removed = meta.pop('gunpoint', None)
@@ -3464,7 +3589,7 @@ class CombatService:
         return removed
 
     @staticmethod
-    def _release_invalid_gunpoints(location_id):
+    def _release_invalid_gunpoints(location_id, *, state=None, movement=None):
         holders = LocationCharacter.query.filter_by(location_id=location_id).all()
         for holder in holders:
             _, meta = CombatService._gunpoint_meta(holder)
@@ -3475,10 +3600,20 @@ class CombatService:
                 LocationCharacter,
                 CombatService._coerce_int(gunpoint.get('target_location_character_id'), 0),
             )
+            adjacent = target and CombatService._is_adjacent(holder, target)
+            if (not adjacent and movement and target and target.id == movement[0] and state
+                    and state.status == 'active' and state.current_location_character_id == target.id):
+                _, x, y, floor = movement
+                if (holder.floor_level or 0) == floor and math.hypot(holder.pos_x - x, holder.pos_y - y) <= 1.5 + 1e-9:
+                    # Как у провоцированной атаки, реакция сохраняется до конца хода цели.
+                    gunpoint['left_reach_round'] = state.round_number
+                    flag_modified(holder.character, 'data')
+            if not adjacent and target and 'left_reach_round' in gunpoint and state is None:
+                state = LocationCombatState.query.filter_by(location_id=location_id).first()
             invalid = bool(
                 not target
                 or target.location_id != location_id
-                or not CombatService._is_adjacent(holder, target)
+                or (not adjacent and not CombatService._gunpoint_can_shoot(holder, target, state, gunpoint))
                 or CombatService._location_character_condition(holder)['state'] != 'active'
             )
             try:
@@ -3667,43 +3802,65 @@ class CombatService:
 
     @staticmethod
     def _has_free_hand(loc_char):
+        from app.services.held_items import free_sides
         data = loc_char.character.data if loc_char.character and isinstance(loc_char.character.data, dict) else {}
-        from app.services.portable_lights import held_hand
-        from app.services.weapon_grip import pair
-        from app.services.held_items import items as held_items
-        if pair(loc_char):return False
-        occupied_extra = int(bool(data.get('health', {}).get('combatMeta', {}).get('heldWaterItem')))+int(held_hand(data))+len(held_items(data))
-        if loc_char.drawn_weapon_index is None:
-            return occupied_extra<2
-        data = loc_char.character.data if loc_char.character and isinstance(loc_char.character.data, dict) else {}
-        weapons = data.get('weapons') if isinstance(data.get('weapons'), list) else []
-        index = CombatService._coerce_int(loc_char.drawn_weapon_index, -1)
-        if not 0 <= index < len(weapons):
-            return occupied_extra<2
-        weapon = weapons[index] if isinstance(weapons[index], dict) else {}
-        if weapon.get('naturalWeapon') or CombatService._template_attributes(weapon).get('natural_weapon'):
-            return occupied_extra<2
-        from app.services.weapon_grip import hands
-        return hands(data) + occupied_extra < 2
+        return bool(free_sides(data, loc_char, functional=False))
+
+    @staticmethod
+    def _plan_bleeding_pressure(actor, data, choice, payment, in_combat):
+        from app.services.held_items import free_sides
+
+        health = data.get('health') or {}
+        current = (health.get('combatMeta') or {}).get('manualBleedingPressure')
+        if choice == 'release':
+            if not isinstance(current, dict) or not isinstance(current.get('area'), str):
+                raise ValidationError('Персонаж не перекрывает кровотечение')
+            return {'release': True, 'area': current['area'], 'action_points': 0, 'free_actions': 0}
+        if manual_bleeding_pressure(health):
+            raise ValidationError('Сначала освободите руку')
+        area = tourniquet_area({'area': choice})
+        if area not in manual_pressure_areas(health):
+            raise ValidationError('Выберите активное наружное кровотечение на руке, ноге или голове')
+        if not CombatService._has_usable_free_hand(actor) or actor.grapple_target_id:
+            raise ValidationError('Нужна свободная действующая рука')
+        hand = next((side for side in free_sides(data, actor) if area != side + 'arm'), None)
+        if not hand:
+            raise ValidationError('Нужна свободная рука, которой можно перекрыть кровотечение')
+        if in_combat and payment not in ('free', 'action'):
+            raise ValidationError('Выберите оплату: 1 СД или 1 ОД')
+        action_cost = int(in_combat and payment == 'action')
+        free_cost = int(in_combat and payment == 'free')
+        if actor.action_points_current < action_cost or actor.free_actions_current < free_cost:
+            raise ValidationError('Для перекрытия нужно 1 СД или 1 ОД')
+        return {'release': False, 'area': area, 'hand': hand, 'action_points': action_cost, 'free_actions': free_cost}
+
+    @staticmethod
+    def _apply_bleeding_pressure(actor, data, plan):
+        labels = {'head': 'голова', 'leftarm': 'левая рука', 'rightarm': 'правая рука',
+                  'leftleg': 'левая нога', 'rightleg': 'правая нога'}
+        health = data.setdefault('health', {})
+        meta = health.setdefault('combatMeta', {})
+        if plan['release']:
+            meta.pop('manualBleedingPressure', None)
+            verb = 'Рука освобождена'
+        else:
+            meta['manualBleedingPressure'] = {'area': plan['area'], 'hand': plan['hand']}
+            actor.free_actions_current -= plan['free_actions']
+            verb = 'Перекрыто рукой'
+        sync_health_derived_statuses(health)
+        actor.character.data = data
+        flag_modified(actor.character, 'data')
+        return {**plan, 'name': f"{verb}: {labels.get(plan['area'], 'кровотечение')}"}
 
     @staticmethod
     def _has_usable_free_hand(loc_char, *, reserved_hands=0):
-        if not CombatService._has_free_hand(loc_char):
-            return False
+        from app.services.held_items import free_sides
         data = (
             loc_char.character.data
             if loc_char and loc_char.character and isinstance(loc_char.character.data, dict)
             else {}
         )
-        from app.services.weapon_grip import hands, functional_arms
-        weapons=data.get('weapons') or []
-        index=getattr(loc_char,'drawn_weapon_index',None)
-        weapon=weapons[index] if type(index) is int and 0<=index<len(weapons) else {}
-        natural=weapon.get('naturalWeapon') or CombatService._template_attributes(weapon).get('natural_weapon')
-        from app.services.portable_lights import held_hand
-        from app.services.held_items import items as held_items
-        occupied_hands=(hands(data) if weapon and not natural else 0)+int(bool(((data.get('health') or {}).get('combatMeta') or {}).get('heldWaterItem')))+int(held_hand(data))+len(held_items(data))+reserved_hands
-        return functional_arms(data) > occupied_hands
+        return len(free_sides(data, loc_char)) > reserved_hands
 
     @staticmethod
     def _clear_grapple(holder, captive=None):
@@ -3891,6 +4048,12 @@ class CombatService:
         basic = data.get('basic') if isinstance(data.get('basic'), dict) else {}
         mutant = data.get('mutant') if isinstance(data.get('mutant'), dict) else {}
         return str(basic.get('mutant_type') or mutant.get('profile') or '').strip()
+
+    @staticmethod
+    def _mutant_variant_name(character_data):
+        data = character_data if isinstance(character_data, dict) else {}
+        basic = data.get('basic') if isinstance(data.get('basic'), dict) else {}
+        return str(basic.get('mutant_variant') or '').strip()
 
     @staticmethod
     def _mutant_pack_roll_bonus(loc_char, participant_ids=None):
@@ -5039,6 +5202,10 @@ class CombatService:
 
     @staticmethod
     def _armor_covers_zone(slot, item, attributes, zone, head_protection_zone=None):
+        if slot == 'helmet' and zone == 'head' and head_protection_zone == 'face':
+            from app.services.equipment_modifications import face_protection_lost
+            if face_protection_lost(item):
+                return False
         zone_group = (
             'head' if zone == 'head'
             else 'torso' if zone in {'chest', 'abdomen'}
@@ -5338,7 +5505,11 @@ class CombatService:
         integrated_profile = CombatService._integrated_helmet_profile(armor)
         if integrated_profile:
             from app.services.equipment_modifications import gear_stat
-            return max(0,gear_stat(armor,'accuracy_penalty',integrated_profile['accuracy_penalty']))
+            penalty = gear_stat(armor, 'accuracy_penalty', integrated_profile['accuracy_penalty'])
+            helmet = equipment.get('helmet') or {}
+            if helmet.get('integratedWithArmor'):
+                penalty = gear_stat(helmet, 'accuracy_penalty', penalty)
+            return max(0, penalty)
 
         total = 0
         for slot in ('helmet', 'gasMask'):
@@ -5348,6 +5519,9 @@ class CombatService:
                 penalty = item.get('accuracy_penalty')
             if penalty is None:
                 penalty = (item.get('attributes') or {}).get('accuracy_penalty')
+            if slot == 'helmet':
+                from app.services.helmet_compatibility import visor_stat
+                penalty=visor_stat(penalty)
             from app.services.equipment_modifications import gear_stat
             total += max(0,gear_stat(item,'accuracy_penalty',CombatService._coerce_float(penalty,0)))
         return total
@@ -5373,7 +5547,12 @@ class CombatService:
             if zone == 'head'
             else None
         )
-        if integrated_profile:
+        mounted_helmet = equipment.get('helmet')
+        mounted_helmet = mounted_helmet if isinstance(mounted_helmet, dict) else {}
+        from app.services.equipment_modifications import face_protection_lost
+        if integrated_profile and not (
+            head_protection_zone == 'face' and face_protection_lost(mounted_helmet)
+        ):
             candidates.append((
                 'integratedHelmet',
                 armor_item,
@@ -5396,9 +5575,10 @@ class CombatService:
                 candidates.append((slot, item, attrs, protection))
         if zone=='head' and head_protection_zone=='face':
             helmet=equipment.get('helmet') or {}
-            if isinstance(helmet,dict) and not helmet.get('protectionDisabled'):
-                for visor in helmet.get('installedModules') or []:
-                    if not isinstance(visor,dict) or visor.get('slotType')!='visor' or visor.get('stopLayerBroken') or visor.get('stage',1)==5:continue
+            from app.services.equipment_modifications import face_protection_lost, visor_modules
+            if isinstance(helmet,dict) and not helmet.get('protectionDisabled') and not face_protection_lost(helmet):
+                for visor in visor_modules(helmet):
+                    if visor.get('integratedVisor') or visor.get('stage',1)==5:continue
                     if type(visor.get('durability')) in {int,float} and visor['durability']<=0:continue
                     attrs=CombatService._template_attributes(visor)
                     protection=visor.get('protection') if isinstance(visor.get('protection'),dict) else attrs.get('protection') or {}
@@ -5422,6 +5602,13 @@ class CombatService:
             parsed = max(0.0, min(100.0, CombatService._protection_percent(value, 0)))
             from app.services.equipment_modifications import stat as modification_stat,rule as modification_rule
             parsed=max(0,min(100,modification_stat(item,'physical',parsed)))
+            if slot == 'integratedHelmet' and mounted_helmet.get('integratedWithArmor'):
+                parsed = min(100, max(0, modification_stat(mounted_helmet, 'physical', parsed)))
+                if head_protection_zone == 'face':
+                    from app.services.equipment_modifications import visor_modules
+                    for visor in visor_modules(mounted_helmet):
+                        if visor.get('integratedVisor') and not visor.get('protectionDisabled'):
+                            parsed = min(100, max(0, modification_stat(visor, 'physical', parsed)))
             from app.services.equipment_care import liquid_crystal_ready
             crystal_active=(slot in {'armor','integratedHelmet'} and bool(modification_rule(item,'liquid_crystal_layer'))
                 and (liquid_crystal_context.get('active') and liquid_crystal_context.get('item') is item
@@ -5531,6 +5718,7 @@ class CombatService:
     def _target_elemental_protection(target_data, damage_type, zone='chest',*,target=None):
         from app.services.artifact_special import damage_immunity
         if damage_immunity(target_data,damage_type):return 100
+        head_protection_zone = target_data.get('_headProtectionZone') if isinstance(target_data, dict) else None
         equipment = target_data.get('equipment') if isinstance(target_data, dict) else {}
         equipment = equipment if isinstance(equipment, dict) else {}
         best = 0.0
@@ -5541,7 +5729,7 @@ class CombatService:
             if item.get('protectionDisabled'):
                 continue
             attributes = CombatService._template_attributes(item)
-            if not CombatService._armor_covers_zone(slot, item, attributes, zone):
+            if not CombatService._armor_covers_zone(slot, item, attributes, zone, head_protection_zone):
                 continue
             protection = item.get('protection')
             if not isinstance(protection, dict):
@@ -5575,11 +5763,15 @@ class CombatService:
         return max(0, min(100, best))
 
     @staticmethod
-    def _equipped_radiation_protection(character_data,target=None):
-        """Sum ambient radiation protection from all worn protective equipment."""
+    def radiation_protection_profile(character_data, *, artifact_profile=None):
+        """Ambient radiation protection in percentage points, before the combat-only bonus."""
+        from app.services.equipment_modifications import rule as modification_rule, stat as modification_stat
+        from app.services.equipment_passives import glove_protection
+        from app.services.gas_mask_filters import filter_charges, is_gas_mask_filter
+
         equipment = character_data.get('equipment') if isinstance(character_data, dict) else {}
         equipment = equipment if isinstance(equipment, dict) else {}
-        total = 0.0
+        sources = {}
         for slot in ('armor', 'helmet', 'gasMask'):
             item = equipment.get(slot)
             if not isinstance(item, dict) or item.get('protectionDisabled'):
@@ -5605,46 +5797,53 @@ class CombatService:
                     else {}
                 )
             value = CombatService._protection_percent(protection.get('radiation'), 0)
-            from app.services.equipment_modifications import stat as modification_stat
-            value=modification_stat(item,'radiation',value)+modification_stat(item,'anomaly',0)
-            from app.services.equipment_modifications import rule as modification_rule
-            if CombatService._functioning_gas_protection(character_data):value+=modification_rule(item,'radiation_with_mask')
+            value = modification_stat(item, 'radiation', value) + modification_stat(item, 'anomaly', 0)
+            mask_bonus = modification_rule(item, 'radiation_with_mask')
+            if mask_bonus and CombatService._functioning_gas_protection(character_data):
+                value += mask_bonus
             if is_gas_mask:
-                from app.services.gas_mask_filters import is_gas_mask_filter, filter_charges
                 if not any(is_gas_mask_filter(module) and filter_charges(module) > 0
                            for module in item.get('installedModules') or []):
                     value = 0
             if not CombatService._uses_gas_mask_durability(slot, item, attributes):
                 value -= CombatService._armor_stage_penalty(item, 'radiation')
-            total += max(0.0, value)
-        total += artifact_passive_profile(character_data)['protection']['radiation']
-        if CombatService._combat_background_active(target,'Стойкий'):total+=5
-        from app.services.equipment_passives import glove_protection
-        total += glove_protection(character_data)
-        return max(0, total)
+            sources[slot] = max(0.0, value)
+        if artifact_profile is None:
+            artifact_profile = artifact_passive_profile(character_data)
+        sources['artifacts'] = artifact_profile['protection']['radiation']
+        sources['gloves'] = glove_protection(character_data)
+        return {'sources': sources, 'combat_bonus': 5 if background_is(character_data, 'Стойкий') else 0}
 
     @staticmethod
-    def _apply_incoming_radiation(character_data, incoming, *, binary=False,target=None,lobby=None,character=None):
+    def _equipped_radiation_protection(character_data,target=None):
+        profile = CombatService.radiation_protection_profile(character_data)
+        bonus = profile['combat_bonus'] if CombatService._combat_background_active(target, 'Стойкий') else 0
+        return max(0, sum(profile['sources'].values()) + bonus)
+
+    @staticmethod
+    def _apply_incoming_radiation(character_data, incoming, *, binary=False,target=None,lobby=None,character=None,
+                                  apply_weather=True):
         incoming = max(0.0, CombatService._coerce_float(incoming, 0))
         original_incoming=incoming
-        weather=weather_at(getattr(target,'location',None),target) if target is not None else weather_profile(lobby.weather_settings) if lobby is not None else {}
-        weather_multiplier=weather.get('radiation_multiplier',1)
+        weather_multiplier = 1
+        if apply_weather:
+            if target is not None:
+                weather_multiplier = weather_at(getattr(target, 'location', None), target)['radiation_multiplier']
+            elif lobby is not None:
+                weather_multiplier = weather_profile(lobby.weather_settings)['radiation_multiplier']
         incoming*=weather_multiplier
         protection = CombatService._equipped_radiation_protection(character_data,target) if background_is(character_data,'Стойкий') else CombatService._equipped_radiation_protection(character_data)
-        required_protection = incoming * 10
-        equipment_received = (
-            incoming if protection < required_protection else 0.0
-        ) if binary else max(0.0, incoming - protection / 10)
+        if binary:
+            required_protection = incoming * 10
+            equipment_received = incoming if protection < required_protection else 0.0
+        else:
+            required_protection = 100 if incoming else 0
+            equipment_received = incoming * (100 - min(protection, required_protection)) / 100
         health = character_data.setdefault('health', {})
-        filter_result = CombatService._apply_world_radiation_filters(
+        filter_result = CombatService._apply_radiation_filters(
             health,
             equipment_received,
-        ) if binary else {
-            'received': equipment_received,
-            'prevented': 0.0,
-            'effects': [],
-            'changed': False,
-        }
+        )
         received = filter_result['received']
         if received:
             from app.services.artifact_area import fan_protects
@@ -5674,7 +5873,7 @@ class CombatService:
         }
 
     @staticmethod
-    def _apply_world_radiation_filters(health, incoming):
+    def _apply_radiation_filters(health, incoming):
         remaining_dose = max(0.0, CombatService._coerce_float(incoming, 0))
         active_effects = normalize_effect_list(health.get('effects') or [])
         updated_effects = []
@@ -5787,12 +5986,12 @@ class CombatService:
         return {'before': before, 'after': 0, 'changed': True}
 
     @staticmethod
-    def _apply_world_radiation_consequences(character_data):
-        """Apply one ten-minute radiation sickness interval before world travel."""
-        health = apply_health_maximums(character_data)
+    def radiation_sickness_profile(character_data):
+        health = character_data.get('health') or {}
         dose = max(0.0, CombatService._coerce_float(health.get('radiation'), 0))
         from app.services.artifact_special import stat_value
-        radiation = 0 if stat_value(character_data, 'radiation_sickness_immunity') > 0 else dose
+        immune = stat_value(character_data, 'radiation_sickness_immunity') > 0
+        radiation = 0 if immune else dose
         damage = 0
         bleeding_stage = None
         bleeding_count = 0
@@ -5809,7 +6008,17 @@ class CombatService:
         elif 76 <= radiation < 100:
             damage, bleeding_stage, bleeding_count = 200, 'severe', 1
             critical = True
+        return {'dose': dose, 'damage': damage, 'bleeding_stage': bleeding_stage, 'bleeding_count': bleeding_count,
+                'critical': critical, 'death': death, 'immune': immune, 'interval_minutes': 10}
 
+    @staticmethod
+    def _apply_world_radiation_consequences(character_data):
+        """Apply one ten-minute radiation sickness interval before world travel."""
+        health = apply_health_maximums(character_data)
+        profile = CombatService.radiation_sickness_profile(character_data)
+        dose, damage = profile['dose'], profile['damage']
+        bleeding_stage, bleeding_count = profile['bleeding_stage'], profile['bleeding_count']
+        critical, death = profile['critical'], profile['death']
         before_health = max(
             0.0,
             CombatService._coerce_float(health.get('current'), health.get('max', 700)),
@@ -5870,15 +6079,13 @@ class CombatService:
         }
 
     @staticmethod
-    def _location_tile_radiation(location, tile_x, tile_y):
-        tiles = location.tiles_data if isinstance(location.tiles_data, list) else []
+    def _location_tile_radiation(location, tile_x, tile_y, level=0):
+        from app.services.location_radiation import radiation_at
         try:
-            tile = tiles[int(tile_y)][int(tile_x)]
-        except (IndexError, TypeError, ValueError):
+            x, y = math.floor(float(tile_x) + .5), math.floor(float(tile_y) + .5)
+        except (OverflowError, TypeError, ValueError):
             return 0.0
-        if not isinstance(tile, dict):
-            return 0.0
-        return max(0.0, CombatService._coerce_float(tile.get('radiation'), 0))
+        return radiation_at(location, x, y, level)
 
     @staticmethod
     def _apply_location_end_turn_radiation(location, location_character):
@@ -5889,6 +6096,7 @@ class CombatService:
             location,
             location_character.pos_x,
             location_character.pos_y,
+            location_character.floor_level or 0,
         )
         result = CombatService._apply_incoming_radiation(
             character.data,
@@ -6385,20 +6593,25 @@ class CombatService:
         stoic_active=CombatService._combat_background_active(target,'Стойкий')
         if stoic_active:damage=max(0,damage*.9)
         damage=incoming_thermal_damage(data,damage,damage_type)
-        stop_layer=None
         if damage > 0 and damage_type == 'chemical':
             from app.services.artifact_area import fan_protects
             if fan_protects(data, target):
                 damage *= .5
-        if zone=='head' and damage>10 and not ignore_armor:
-            from app.services.equipment_modifications import stop_layer_candidate,consume_stop_layer
-            visor=stop_layer_context if stop_layer_context is not None else stop_layer_candidate(data,head_impact)
-            if visor is not None:
-                stop_layer=consume_stop_layer(visor,data);damage=0;allow_bleeding=False;bleeding_result=None;trauma_checks=0
         neck_brace=None
         if zone=='head' and damage>0 and not armor_penetrated and neck_brace_context is not None:
             from app.services.equipment_care import consume_neck_brace
             neck_brace=consume_neck_brace(neck_brace_context);damage=0;allow_bleeding=False;bleeding_result=None;trauma_checks=0
+        stop_layer=None
+        if zone == 'head' and damage > 10 and not ignore_armor:
+            from app.services.equipment_modifications import stop_layer_candidate, consume_stop_layer
+            context = stop_layer_context if stop_layer_context is not None else stop_layer_candidate(data, head_impact)
+            if context is not None:
+                stop_layer = consume_stop_layer(context, damage_type)
+                stop_layer['blocked_damage'] = damage
+                damage = 0
+                allow_bleeding = False
+                bleeding_result = None
+                trauma_checks = 0
         previous_condition = CombatService._character_condition(data)['state']
         health = apply_health_maximums(data)
         if anomaly_damage or stress_trigger == 'anomaly':
@@ -6498,40 +6711,12 @@ class CombatService:
             has_amputation = any(effect.get('type') == 'amputation' for effect in active_area_effects)
             has_mangled_limb = any(effect.get('type') == 'mangled_limb' for effect in active_area_effects)
             if destruction_ratio >= 5 and not has_amputation:
-                loss_roll = random.randint(1, 6)
-                loss_extent = (
-                    'entire_limb' if loss_roll <= 2
-                    else 'elbow_or_knee' if loss_roll <= 4
-                    else 'hand_or_foot'
-                )
-                health['effects'] = [
-                    effect for effect in normalize_effect_list(health.get('effects') or [])
-                    if not (
-                        effect.get('type') == 'mangled_limb'
-                        and str(effect.get('area') or '') == str(zone_key)
-                    )
-                ]
-                apply_effect_to_health(health, {
-                    'type': 'amputation',
-                    'name': 'Утраченная конечность',
-                    'area': zone_key,
-                    'source': 'catastrophic_limb_damage',
-                    'tick': 'manual',
-                    'loss_roll': loss_roll,
-                    'loss_extent': loss_extent,
-                    'treatment_window_seconds': 3600,
-                })
+                loss = apply_limb_loss(health, zone_key, 'catastrophic_limb_damage')
                 apply_effect_to_health(health, {
                     'type': 'shock', 'area': zone_key,
                     'source': 'catastrophic_limb_damage',
                 })
-                catastrophic_limb_injury = {
-                    'type': 'amputation',
-                    'area': zone_key,
-                    'damage_ratio': destruction_ratio,
-                    'loss_roll': loss_roll,
-                    'loss_extent': loss_extent,
-                }
+                catastrophic_limb_injury = {**loss, 'damage_ratio': destruction_ratio}
             elif destruction_ratio >= 3 and not has_mangled_limb and not has_amputation:
                 apply_effect_to_health(health, {
                     'type': 'mangled_limb',
@@ -6663,6 +6848,7 @@ class CombatService:
                     'type': 'additional_trauma',
                     'area': zone_key,
                     'chance_roll': trauma_chance_roll,
+                    'chance_threshold':threshold,
                     'roll': trauma_roll,
                     'fracture': bool(trauma_rules['fracture']),
                     'bleeding': (
@@ -6738,6 +6924,7 @@ class CombatService:
     def _explosive_key(value):
         normalized = re.sub(r'[^0-9a-z\u0430-\u044f]+', '', str(value or '').lower().replace('\u0451', '\u0435'))
         aliases = (
+            ('underbarrel_gas', ('перцовка',)),
             ('improvised_bomb',('кустарнаябомба',)),
             ('underbarrel_gas', ('\u043f\u043e\u0434\u0441\u0442\u0432\u043e\u043b\u044c\u043d\u044b\u0439\u0433\u0430\u0437\u043e\u0432\u044b\u0439',)),
             ('underbarrel_smoke', ('\u043f\u043e\u0434\u0441\u0442\u0432\u043e\u043b\u044c\u043d\u044b\u0439\u0434\u044b\u043c\u043e\u0432\u043e\u0439',)),
@@ -6768,17 +6955,24 @@ class CombatService:
     def _explosive_profile(item):
         item = item if isinstance(item, dict) else {}
         attributes = CombatService._template_attributes(item)
-        key = CombatService._explosive_key(
+        key = attributes.get('explosive_key')
+        if key not in EXPLOSIVE_PROFILES:
+            key = CombatService._explosive_key(
             item.get('name') or attributes.get('caliber') or item.get('caliber')
-        )
+            )
         if not key:
             key = CombatService._explosive_key(
-                attributes.get('name') or attributes.get('ammo_name')
+                attributes.get('catalog_name') or attributes.get('name') or attributes.get('ammo_name')
             )
         base = EXPLOSIVE_PROFILES.get(key)
         if not base:
             return None
         profile = deepcopy(base)
+        configured = attributes.get('explosive_profile')
+        if isinstance(configured, dict):
+            for field in ('radius', 'fragment', 'penetration', 'blast_base', 'blast_falloff', 'duration_rounds'):
+                if field in configured:
+                    profile[field] = configured[field]
         profile['key'] = key
         profile['name'] = str(item.get('name') or profile['label'])
         if 'noise' in attributes or 'noise' in item:
@@ -7033,6 +7227,7 @@ class CombatService:
         """Особый патрон заменяет звук своего выстрела, в том числе в смешанной очереди."""
         from app.services.weapon_modules import weapon_stat
         from app.services.noise import apply as apply_noise
+        from app.services.character_stealth import shot_sound
         base=max(0,weapon_stat(weapon,'noise',CombatService._template_attributes(weapon).get('noise',weapon.get('noise',0))))
         groups={}
         flash=[r for r in results if r.get('flash_round')]
@@ -7042,6 +7237,7 @@ class CombatService:
         if ordinary:groups[base]=groups.get(base,0)+ordinary
         targets=[]
         for volume,count in groups.items():
+            shot_sound(actor, volume, count)
             targets.extend(apply_noise(location,actor.pos_x,actor.pos_y,actor.floor_level or 0,volume,count=count))
         return max(groups,default=0),targets
 
@@ -7105,8 +7301,9 @@ class CombatService:
         return results
 
     @staticmethod
-    def _grenade_fragment_zone():
+    def _grenade_fragment_zone(*,capture=None):
         roll = random.randint(1, 6)
+        if capture is not None:capture['zone_roll']=roll
         if roll == 1:
             return random.choice(('left_arm', 'right_arm'))
         if roll == 2:
@@ -7189,13 +7386,19 @@ class CombatService:
                 if layer.get('liquid_crystal_first'):consume_liquid_crystal(layer['item'])
         health=None
         if applied>0:
-            health=CombatService._apply_attack_damage(target,applied,zone,
-                {'damage_type':'fragment','armor_piercing':penetration},round_number=round_number,
-                allow_bleeding=additional,trauma_checks=1 if additional else 0,force_trauma=additional,
-                stress_trigger='explosion',**({'limb_hit':limb_hit} if limb_hit else {}))
-            if isinstance(health,dict):applied=(health.get('_attackOutcome') or {}).get('applied_damage',applied)
+            if additional:
+                health=CombatService._apply_attack_damage(target,applied,zone,
+                    {'damage_type':'fragment','armor_piercing':penetration},round_number=round_number,
+                    allow_bleeding=True,trauma_checks=1,force_trauma=True,
+                    stress_trigger='explosion',**({'limb_hit':limb_hit} if limb_hit else {}))
+                if isinstance(health,dict):applied=(health.get('_attackOutcome') or {}).get('applied_damage',applied)
+            else:
+                result=CombatService._apply_general_damage(target,applied,round_number=round_number,
+                    source='explosion',distribute_zones=True)
+                applied=result['damage'];health=target.character.data.get('health')
         return {'damage':applied,'penetrated':penetrated,'penetration':penetration,
-                'armor':armor,'armor_damage':wear,'health':health}
+                'armor':armor,'armor_damage':wear,'health':health,
+                'zone_damage':result.get('zone_damage',[]) if not additional and applied>0 else []}
 
     @staticmethod
     def _explosion_is_indoors(location,objects,x,y,floor_level):
@@ -7219,7 +7422,8 @@ class CombatService:
                 continue
             if not CombatService._is_cover_object(obj):
                 continue
-            if CombatService._line_object_entry(thrower, target, obj) is not None:
+            host = CombatService._door_host_wall(obj, objects) if obj.type == 'door' and (obj.properties or {}).get('is_open') else None
+            if CombatService._line_object_entry(thrower, target, obj, door_host=host) is not None:
                 if obj.type == 'wall' and any(
                     CombatService._line_through_door(thrower, target, door, obj, 1.3)
                     for door in doors
@@ -7276,9 +7480,12 @@ class CombatService:
         return restored
 
     @staticmethod
-    def _apply_general_damage(target, damage, *, round_number=0, source='explosion',cause_stress=True,damage_type='physical'):
+    def _apply_general_damage(target, damage, *, round_number=0, source='explosion',cause_stress=True,damage_type='physical',distribute_zones=False):
         damage = max(0, round(CombatService._coerce_float(damage, 0)))
         data = dict(target.character.data or {})
+        if distribute_zones:
+            from app.services.artifact_special import damage_immunity
+            if damage_immunity(data,damage_type):damage=0
         if CombatService._combat_background_active(target,'Стойкий'):damage*=.9
         damage=incoming_thermal_damage(data,damage,damage_type)
         previous_condition = CombatService._character_condition(data)['state']
@@ -7300,6 +7507,28 @@ class CombatService:
             0,
             CombatService._coerce_float(health.get('current'), maximum) - damage,
         )
+        zone_damage=[]
+        if distribute_zones and damage>0:
+            # Массовый урон распределяется по максимальным ОЗ, а не по остатку:
+            # уже повреждённая конечность не перекладывает свою долю на здоровые.
+            zones=health.get('zones') or {}
+            total=sum(max(0,CombatService._coerce_float(z.get('max'),0)) for z in zones.values())
+            for key,part in zones.items():
+                maximum_zone=max(0,CombatService._coerce_float(part.get('max'),0))
+                share=damage*maximum_zone/total if total else 0
+                if share<=0:continue
+                before=CombatService._coerce_float(part.get('current'),maximum_zone)
+                part['current']=max(0,before-share)
+                previous=max(0,CombatService._coerce_float(part.get('destructionDamage'),maximum_zone-min(maximum_zone,before)))
+                if before>0:previous=min(previous,max(0,maximum_zone-min(maximum_zone,before)))
+                part['destructionDamage']=previous+share
+                zone_damage.append({'zone':key,'damage':share})
+                if before>0 and part['current']<=0:
+                    if key in {'head','chest'}:
+                        apply_effect_to_health(health,{'type':'shock','area':key,'source':'disabled_body_zone'})
+                    elif not CombatService._mutant_pain_profile(data)['immune']:
+                        pain={'leftArm':4,'rightArm':4,'leftLeg':3,'rightLeg':3,'abdomen':3}.get(key,0)
+                        if pain:apply_effect_to_health(health,{'type':'pain','value':pain,'area':key,'source':'disabled_body_zone'},character_data=data)
         meta = health.setdefault('combatMeta', {})
         current_round = max(0, CombatService._coerce_int(round_number, 0))
         if damage > 0:
@@ -7316,6 +7545,9 @@ class CombatService:
             from app.services.character_survival import survive_wound
             survival=survive_wound(data,before_health,'whole_body')
             if survival:
+                if distribute_zones:
+                    for part in health.get('zones',{}).values():
+                        if part.get('max',0)>0:part['current']=max(1,part.get('current',0))
                 sync_health_derived_statuses(health);resulting_condition=CombatService._character_condition(data)
         if resulting_condition['state'] in {'pain_shock', 'critical', 'dead'}:
             CombatService._collapse_character(target, previous_condition)
@@ -7328,6 +7560,7 @@ class CombatService:
         if previous_condition!='dead' and resulting_condition['state']=='dead':CombatService._notify_observed_death(target)
         return {
             'damage': damage,
+            **({'zone_damage':zone_damage} if distribute_zones else {}),
             **({'artifact_reactions':artifact_reactions} if artifact_reactions else {}),
             'tough_nut':survival,
             'health_before_state': previous_condition,
@@ -7364,7 +7597,7 @@ class CombatService:
                 'roll_modifier': -3,
             })
             if exhaustion:
-                health['exhaustion'] = CombatService._coerce_float(health.get('exhaustion'), 0) + exhaustion
+                apply_effect_to_health(health, {'type': 'exhaustion', 'value': exhaustion})
             result.update({'type': 'concussion', 'rounds': rounds, 'exhaustion': exhaustion})
         elif category == 4:
             stage = ('light', 'medium', 'severe', 'extreme')[band]
@@ -7410,6 +7643,8 @@ class CombatService:
         living_before_blast={p.id for p in LocationCharacter.query.filter_by(location_id=location_id).all()
                             if p.character and CombatService._character_condition(p.character.data)['state']!='dead'} if source_actor else set()
         def finish(payload):
+            payload['source_character_id']=profile.get('source_character_id')
+            if source_actor:payload['source_name']=CombatService._display_name(source_actor.character)
             from app.services.character_rules import explosion_occurred
             if not scene_context and (profile.get('blast_base',0)>0 or profile.get('fragment',0)>0 or profile.get('effect')=='flash'):explosion_occurred(location_id)
             payload['noise_targets']=noise.apply(noise_location,epicenter_x,epicenter_y,floor_level,noise_volume,
@@ -7503,7 +7738,7 @@ class CombatService:
                 ray_height=origin_height+(surface_height(location,objects,target.pos_x,target.pos_y,target.floor_level or 0)-origin_height)*t
                 body=next(c for c in people if c.id==body_id)
                 bottom=surface_height(location,objects,bx,by,body_level)
-                top=bottom+{'standing':1.8,'sitting':1.2,'prone':.4}[CombatService._posture_key(body)]
+                top=bottom+POSTURE_BODY_HEIGHTS[CombatService._posture_key(body)]
                 if 0<t<1 and bottom-1e-8<=ray_height<=top and CombatService._segment_distance_to_point(epicenter_x,epicenter_y,target.pos_x,target.pos_y,bx,by)<=CHARACTER_RADIUS:
                     cover={**cover,'protection':100,'grade':'full','live_shield':body_id}
                     break
@@ -7523,7 +7758,8 @@ class CombatService:
             penetration = band['penetration'] if band else profile['penetration']
             if not band and not profile.get('fragment_keeps_penetration'):
                 penetration = max(0, penetration - 5 * distance)
-            fragment_zone = CombatService._grenade_fragment_zone()
+            fragment_roll={}
+            fragment_zone = CombatService._grenade_fragment_zone(capture=fragment_roll)
             fragment=CombatService._explosion_fragment_hit(target,fragment_damage,penetration,fragment_zone,cover,round_number,
                 **({'plate_side':plate_side} if fragment_zone in {'chest','abdomen'} else {}),
                 liquid_crystal_context=crystal_context)
@@ -7535,12 +7771,18 @@ class CombatService:
                 - (1 if posture_at_detonation == 'sitting' else 3 if posture_at_detonation == 'prone' else 0),
             ) if fragment_damage>0 and not cover.get('live_shield') else 0
             extra_results = []
+            fragment_checks=[]
             for _ in range(extra_traumas):
-                extra_damage = sum(random.randint(1, 6) for _ in range(4))
-                extra_zone = CombatService._grenade_fragment_zone()
+                extra_rolls=[random.randint(1, 6) for _ in range(4)]
+                extra_damage = sum(extra_rolls)
+                extra_zone_roll={}
+                extra_zone = CombatService._grenade_fragment_zone(capture=extra_zone_roll)
+                fragment_checks.append({'label':f'Дополнительные осколки {len(fragment_checks)+1}',
+                    'rolls':extra_rolls,'total':extra_damage,'target_zone':extra_zone,**extra_zone_roll})
                 extra=CombatService._explosion_fragment_hit(target,extra_damage,penetration,extra_zone,cover,round_number,
                     additional=True,**({'plate_side':plate_side} if extra_zone in {'chest','abdomen'} else {}),
                     liquid_crystal_context=crystal_context)
+                fragment_checks[-1].update(applied_damage=extra['damage'],traumas=(extra['health'] or {}).get('lastTraumas') or [])
                 if extra['damage']<=0:
                     continue
                 extra_results.append({
@@ -7579,6 +7821,7 @@ class CombatService:
             if background_is(target_data,'Гора'):blast=round(blast*.8)
             blast_result = CombatService._apply_general_damage(
                 target, blast, round_number=round_number, source='blast_wave',
+                distribute_zones=True,
             )
 
             concussion_chance = 0 if wave_blocked else max(0,150*(2 if indoors else 1)-30*distance)
@@ -7595,9 +7838,7 @@ class CombatService:
                     'source': 'grenade_explosion',
                     'roll_modifier': -3,
                 })
-                health['exhaustion'] = CombatService._coerce_float(
-                    health.get('exhaustion'), 0,
-                ) + 1
+                apply_effect_to_health(health, {'type': 'exhaustion', 'value': 1})
                 target.character.data = data
                 flag_modified(target.character, 'data')
 
@@ -7656,10 +7897,14 @@ class CombatService:
                 'blast_armor': round(blast_armor, 2),
                 'blast_armor_damage': blast_armor_damage,
                 'blast_damage': blast_result['damage'],
+                'blast_zone_damage':blast_result.get('zone_damage',[]),
                 'blast_trauma': blast_trauma,
                 'blast_traumas': blast_traumas,
                 'fragment_zone': fragment_zone,
+                'fragment_zone_roll':fragment_roll.get('zone_roll'),
+                'fragment_checks':fragment_checks,
                 'fragment_damage': applied_fragment_damage,
+                'fragment_zone_damage':fragment.get('zone_damage',[]),
                 'fragment_penetration': round(fragment['penetration'], 2),
                 'armor': round(armor, 2),
                 'fragment_armor_damage': fragment_armor_damage,
@@ -7674,6 +7919,7 @@ class CombatService:
                     target.character.data.get('health', {}).get('current')
                     if isinstance(target.character.data, dict) else None
                 ),
+                'health_state':CombatService._character_condition(target.character.data)['state'],
             })
 
         object_results = []
@@ -7730,20 +7976,155 @@ class CombatService:
         })
 
     @staticmethod
+    def _roll_explosive_impact(character,data,location,explosive_details):
+        """Проверка попадания и траектория, без расхода гранаты и применения взрыва."""
+        source=explosive_details['source']
+        location_id=location.id
+        disadvantage=explosive_details['disadvantage']
+        from app.services.brigadier_order import boost_roll
+        rolls,roll,order_bonus=boost_roll(data,[],disadvantage=disadvantage)
+        difficulty=explosive_details['difficulty']
+        success=(roll+order_bonus>=difficulty if source=='hand' else roll==20 or (roll!=1 and roll+order_bonus>=difficulty))
+        failure=0 if success else max(1 if source!='hand' else 0,difficulty-roll-order_bonus)
+        explosive_details.update(rolls=rolls,roll=roll,total=roll+order_bonus,success=success,failure=failure)
+        if not success:
+            impact = explosive_details['impact']
+            scatter_limit = failure
+            if source != 'hand':
+                scatter_limit = min(failure, CombatService._point_distance(
+                    character.pos_x, character.pos_y, impact['x'], impact['y']))
+            x,y=CombatService._scatter_point(explosive_details['impact']['x'],explosive_details['impact']['y'],
+                scatter_limit,location.grid_width,location.grid_height,location=location,floor_level=explosive_details['floor_level'])
+            explosive_details['impact']={'x':x,'y':y}
+        if source=='hand' and roll==1 and background_is(data,'Глаз-Алмаз'):
+            dx=explosive_details['target']['x']-character.pos_x;dy=explosive_details['target']['y']-character.pos_y
+            length=math.hypot(dx,dy)
+            if length<=1e-9:dx,dy,length=character.facing_x or 1,character.facing_y or 0,1
+            explosive_details['impact']={'x':character.pos_x+dx/length,'y':character.pos_y+dy/length}
+            explosive_details['floor_level']=character.floor_level or 0;explosive_details['airburst']=False
+            explosive_details['diamond_fumble']=True;explosive_details['success']=False
+            profile=explosive_details['profile'];profile['fuse']='instant'
+            for key in ('fragment','blast_base','blast_falloff'):
+                if key in profile:profile[key]*=.5
+            if profile.get('radial_damage'):
+                for key in ('fragments','blast'):profile['radial_damage'][key]=[value*.5 for value in profile['radial_damage'][key]]
+            if profile.get('effect') in {'gas','fire','smoke','smoke_growing'} or profile.get('area_effect'):
+                profile['half_duration']=True
+                for key in ('burn_rounds','direct_burn_rounds','incendiary_rounds'):
+                    if profile.get(key):profile[key]=max(1,math.floor(profile[key]/2))
+        if not explosive_details.get('airburst'):
+            from app.services.explosion_geometry import landing_level
+            landed=landing_level(location,LocationObject.query.filter_by(location_id=location_id).all(),
+                explosive_details['impact']['x'],explosive_details['impact']['y'],explosive_details['floor_level'])
+            if landed is not None:explosive_details['floor_level']=landed
+
+    @staticmethod
+    def _apply_explosive_outcome(character,location,state,explosive_details,current_round,thrown_bomb=None):
+        """Последствия окончательного броска после решения о перебросе."""
+        location_id=location.id
+        if explosive_details['source'] == 'hand' and not explosive_details.get('airburst'):
+            from app.services.character_stealth import emit_sound
+            impact = explosive_details['impact']
+            emit_sound(character, 5, landing=(impact['x'], impact['y'], explosive_details['floor_level']))
+        fuse = str(explosive_details['profile'].get('fuse') or 'instant')
+        controlled_item=explosive_details.get('controlled_item')
+        contact=explosive_details['profile'].get('contact_chance')
+        if contact and not explosive_details.get('diamond_fumble'):
+            roll=random.randint(1,100);explosive_details['contact_roll']=roll
+            explosive_details['dud']=roll>contact
+            if roll<=contact:fuse='instant';controlled_item=None
+        if explosive_details.get('dud'):
+            from app.services.improvised_explosives import ground
+            obj=ground(location_id,explosive_details['impact']['x'],explosive_details['impact']['y'],
+                explosive_details['floor_level'],controlled_item or thrown_bomb)
+            explosive_details.update(ground_object_id=obj.id,ground_object_event='created',detonated=False)
+        elif controlled_item and not explosive_details.get('diamond_fumble'):
+            controlled_item['quantity']=1
+            controlled_item['controllerState']['explosive_profiles']=[deepcopy(explosive_details['profile'])]
+            obj=LocationObject(location_id=location_id,name=controlled_item.get('name') or 'Заряд',type='ground_item',
+                tile_x=explosive_details['impact']['x'],tile_y=explosive_details['impact']['y'],properties={
+                    'contents':[controlled_item],'is_ground_item':True,'passable':True,
+                    'level':explosive_details['floor_level'],'floor_level':explosive_details['floor_level'],'interactions':['open_container']})
+            db.session.add(obj);db.session.flush()
+            explosive_details.update(ground_object_id=obj.id,ground_object_event='created',detonated=False)
+        elif fuse == 'instant':
+            explosive_details['explosion'] = CombatService.resolve_explosion(
+                location_id,
+                explosive_details['impact']['x'],
+                explosive_details['impact']['y'],
+                explosive_details['profile'],
+                round_number=current_round,
+                **({'floor_level':explosive_details['floor_level']} if explosive_details['floor_level'] else {}),
+            )
+            area = explosive_details['explosion'].get('area')
+            if isinstance(area, dict):
+                areas = list(state.area_effects or [])
+                areas.append(area)
+                state.area_effects = areas
+            explosive_details['detonated'] = not explosive_details['explosion'].get('awaiting_gm',False)
+        else:
+            event = {
+                'id': uuid.uuid4().hex,
+                'item_name': explosive_details['item_name'],
+                'x': explosive_details['impact']['x'],
+                'y': explosive_details['impact']['y'],
+                **({'floor_level':explosive_details['floor_level']} if explosive_details['floor_level'] else {}),
+                'profile': explosive_details['profile'],
+                'actor_id': character.id,
+                'trigger': 'short_fuse' if fuse == 'turn_end' else 'actor_turn_start',
+                'round': current_round + (1 if fuse == 'round' else 0),
+            }
+            if fuse=='turn_end':
+                from app.services.grenade_reaction import prepare_event
+                prepare_event(state,event)
+            else:
+                # Цели вступают в бой сразу после броска и успевают походить
+                # до следующего хода бросающего, когда истечёт полный запал.
+                from app.services.explosion_choice import candidates
+                event['gm_choices']=candidates(state,event)
+            pending = list(state.pending_explosives or [])
+            pending.append(event)
+            state.pending_explosives = pending
+            explosive_details['pending'] = {
+                'id': event['id'],
+                'trigger': event['trigger'],
+                'round': event['round'],
+            }
+            explosive_details['detonated'] = False
+
+    @staticmethod
     def _activate_explosive_event(state, event, round_number):
         profile = deepcopy(event.get('profile') or {})
         if not profile:
             return None
+        target_ids=None
+        if state.status=='active':
+            from app.services.explosion_choice import candidates
+            excluded=set(event.get('excluded_actor_ids',[]))
+            outsiders=[identity for identity in candidates(state,event) if identity not in excluded]
+            if outsiders:
+                # Старая сохранённая граната или новая цель в радиусе: решение
+                # ГМа не должно превращаться в мгновенный урон без реакции.
+                waiting=deepcopy(event)
+                waiting.update(id=uuid.uuid4().hex,trigger='short_fuse',gm_choices=outsiders,
+                    remaining_actor_ids=list(state.turn_order or []))
+                state.pending_explosives=[*(state.pending_explosives or []),waiting]
+                return {'item_name':event.get('item_name') or profile.get('name'),
+                    'impact':{'x':float(event['x']),'y':float(event['y'])},'detonated':False,
+                    'explosion':{'awaiting_gm':True,'targets':[],'objects':[]}}
+            target_ids=[identity for identity in state.turn_order or [] if identity not in excluded]
         result = CombatService.resolve_explosion(
             state.location_id,
             event.get('x'),
             event.get('y'),
             profile,
             round_number=round_number,
+            **({'target_ids':target_ids} if target_ids is not None else {}),
             **({'floor_level':event['floor_level']} if event.get('floor_level') else {}),
         )
         area = result.get('area')
         if isinstance(area, dict):
+            area['excluded_actor_ids']=list(event.get('excluded_actor_ids',[]))
             areas = list(state.area_effects or [])
             areas.append(area)
             state.area_effects = areas
@@ -7929,8 +8310,9 @@ class CombatService:
         classified_height = math.floor(height)
         attacker_data = target.character.data if target and target.character else {}
         from app.services.artifact_special import prevent_fall
-        if height > 0 and prevent_fall(target, attacker_data):
-            return {'height': height, 'classified_height': classified_height, 'artifact': 'Сфера притяжения',
+        fall_artifact = prevent_fall(target, attacker_data) if height > 0 else None
+        if fall_artifact:
+            return {'height': height, 'classified_height': classified_height, 'artifact': fall_artifact,
                     'difficulty': None, 'roll': None, 'agility_bonus': None, 'total': None, 'success': True,
                     'base_damage': 0, 'unscaled_damage': 0, 'damage_multiplier': 0,
                     'legs': [], 'shock': False, 'fracture_both_legs': False}
@@ -8128,7 +8510,8 @@ class CombatService:
         category = str(
             (template.category if template else None) or weapon.get('category') or ''
         ).strip().lower()
-        return (weapon_index, weapon) if category == 'melee_weapon' else None
+        from app.services.weapon_catalog import is_shooting_knife
+        return (weapon_index, weapon) if category == 'melee_weapon' or is_shooting_knife(weapon) else None
 
     @staticmethod
     def _opportunity_attack_options(loc_char):
@@ -8362,6 +8745,63 @@ class CombatService:
         }
 
     @staticmethod
+    def _attack_context_bonus(data, target_character_id, order):
+        from app.services.brigadier_order import ROLL_BONUS
+        meta = (data.get('health') or {}).get('combatMeta') or {}
+        return int(target_character_id in meta.get('observerTargets', [])) + (ROLL_BONUS if order else 0)
+
+    @staticmethod
+    def _ranged_hit_difficulty(attacker_data, target, weapon, attack_details):
+        from app.services.character_rules import evasion_penalty
+        from app.services.character_traits import selected_weapon_accuracy, target_attack_accuracy
+
+        target_data = target.character.data if target.character and isinstance(target.character.data, dict) else {}
+        difficulty = attack_details['hit_difficulty']
+        target_id = getattr(target, 'character_id', getattr(target.character, 'id', None))
+        difficulty -= forecast_accuracy(attacker_data, target_id)
+        difficulty += evasion_penalty(target_data)
+        difficulty -= selected_weapon_accuracy(attacker_data, weapon, target_data)
+        difficulty -= target_attack_accuracy(attacker_data, target_data)
+        if attack_details.get('fire_mode') == 'area':
+            difficulty += CombatService._shooting_movement_modifiers(
+                target_mode=getattr(target, 'movement_mode_this_turn', None),
+                target_evading=CombatService._movement_evasion_active(target),
+            )['difficulty_penalty']
+            difficulty += CombatService._target_evasion_trait_penalty(target)
+        return difficulty
+
+    @staticmethod
+    def _unconfirmed_shot_difficulty(character, data, attacks, targets):
+        """Actual difficulty of the opening check for each prepared attack, without consuming bonuses."""
+        help_bonus = CombatService._consume_help_advantage(character, 'skills.physical.shooting', consume=False) or {}
+        help_modifier = CombatService._coerce_int(help_bonus.get('roll_bonus'), 0)
+        stress_modifier = CombatService._consume_stress_check_modifier(data, is_attack=True, consume=False)
+        order = ((data.get('health') or {}).get('combatMeta') or {}).get('brigadierOrder')
+        difficulties = []
+        for details in attacks:
+            weapon = data['weapons'][details['weapon_index']]
+            profile, _ = CombatService._ranged_damage_profile(weapon)
+            if CombatService._flash_round_profile(profile):
+                continue
+            area = details.get('fire_mode') == 'area'
+            selected = targets[:1]
+            if area:
+                from app.services.equipment_modifications import rule as modification_rule
+                if modification_rule(weapon, 'buckshot_all_targets') and CombatService._is_buckshot_profile(profile):
+                    selected = targets
+            base = details['hit_difficulty'] - help_modifier
+            if not (area or details.get('must_do_retry')):
+                base = max(1, details['hit_difficulty_without_weapon_jam'] - help_modifier
+                           + details['weapon_jam_accuracy_penalty'])
+            for target in selected:
+                bonus = CombatService._attack_context_bonus(data, target.character_id, order)
+                difficulty = CombatService._ranged_hit_difficulty(
+                    data, target, weapon, {**details, 'hit_difficulty': base - bonus},
+                )
+                difficulties.append(difficulty - stress_modifier)
+        return max(difficulties, default=None)
+
+    @staticmethod
     def _resolve_attack(
         target,
         attacker,
@@ -8381,7 +8821,7 @@ class CombatService:
         if not melee:
             from app.services.body_transport import ensure_firearm_allowed
             ensure_firearm_allowed(attacker)
-        from app.services.character_rules import harm_check,evasion_penalty
+        from app.services.character_rules import harm_check
         permission=harm_check(attacker,target,not melee)
         if permission and not permission['success']:
             return {'hit':False,'damage':0,'target_character_id':target.character_id,'target_name':CombatService._display_name(target.character),
@@ -8395,12 +8835,14 @@ class CombatService:
                 if flash_result is not None:
                     return flash_result
         was_alive=CombatService._character_condition(target_data)['state']!='dead'
-        if getattr(target,'character_id',getattr(getattr(target,'character',None),'id',None)) in ((attacker_data.get('health') or {}).get('combatMeta') or {}).get('observerTargets',[]):
-            attack_details={**attack_details,'hit_difficulty':attack_details.get('hit_difficulty',12)-1}
         from app.services.brigadier_order import consume
         order=consume(attacker_data)
+        context_bonus = CombatService._attack_context_bonus(
+            attacker_data, getattr(target, 'character_id', getattr(getattr(target, 'character', None), 'id', None)), order,
+        )
+        if context_bonus:
+            attack_details = {**attack_details, 'hit_difficulty': attack_details.get('hit_difficulty', 12) - context_bonus}
         if order:
-            attack_details={**attack_details,'hit_difficulty':attack_details.get('hit_difficulty',12)-3}
             if order.get('advantage'):attack_details['melee_advantage' if melee else 'shooting_advantage']=True
         if CombatService._mutant_has_trait(target_data, 'Миролюбивый'):
             target_data.setdefault('health', {}).setdefault('combatMeta', {})[
@@ -8418,6 +8860,11 @@ class CombatService:
         weapons = attacker_data.get('weapons') or []
         weapon_index = CombatService._coerce_int(attack_details.get('weapon_index'), -1)
         weapon = weapons[weapon_index] if 0 <= weapon_index < len(weapons) else {}
+        from app.services.character_stealth import attack_from_surprise
+        surprise_advantage = not (
+            attack_details.get('blind_position') or attack_details.get('automatic_hit')
+            or attack_details.get('automatic_firearm_hit')
+        ) and attack_from_surprise(attacker, target)
         if melee:
             profile = (
                 CombatService._virtual_melee_profile(attack_type, weapon, attacker_data)
@@ -8449,6 +8896,7 @@ class CombatService:
                 12 - skill - CombatService._parse_percent(profile.get('accuracy', 0), 0),
             )
             difficulty-=weapon_accuracy_bonus(attacker_data,weapon,melee=True)
+            from app.services.character_rules import evasion_penalty
             from app.services.character_traits import target_attack_accuracy
             difficulty-=target_attack_accuracy(attacker_data,target_data,ranged=False)
             difficulty+=evasion_penalty(target_data)
@@ -8470,6 +8918,7 @@ class CombatService:
             has_advantage = bool(
                 attack_details.get('melee_advantage')
                 or getattr(target, 'grappled_by_id', None)
+                or surprise_advantage
                 or (
                     not automatic_hit
                     and CombatService._has_roll_advantage(
@@ -8547,11 +8996,9 @@ class CombatService:
                 result['block_arm'] = attack_details.get('block_arm', 'right_arm')
             if not hit:
                 return result
-            zone = (
-                attack_details.get('block_arm', 'right_arm')
-                if partial_block
-                else CombatService._random_hit_zone(random.randint(1, 20), aimed_zone, melee=True)
-            )
+            zone_roll=None if partial_block else random.randint(1,20)
+            zone=attack_details.get('block_arm','right_arm') if partial_block else CombatService._random_hit_zone(zone_roll,aimed_zone,melee=True)
+            if not aimed_zone:result['zone_roll']=zone_roll
             strength_bonus = CombatService._skill_modifier(attacker_data, 'skills.physical.strength')
             if not profile.get('skip_strength_scaling'):
                 from app.services.weapon_grip import pair,melee as melee_weapon
@@ -8567,19 +9014,8 @@ class CombatService:
                 profile = dict(profile_override)
             else:
                 profile, _ = CombatService._ranged_damage_profile(weapon)
-            difficulty = attack_details['hit_difficulty']
-            difficulty -= forecast_accuracy(attacker_data, target_character_id)
-            difficulty+=evasion_penalty(target_data)
-            from app.services.character_traits import selected_weapon_accuracy
-            difficulty-=selected_weapon_accuracy(attacker_data,weapon,target_data)
-            from app.services.character_traits import target_attack_accuracy
-            difficulty-=target_attack_accuracy(attacker_data,target_data)
+            difficulty = CombatService._ranged_hit_difficulty(attacker_data, target, weapon, attack_details)
             if attack_details.get('fire_mode') == 'area':
-                difficulty += CombatService._shooting_movement_modifiers(
-                    target_mode=getattr(target, 'movement_mode_this_turn', None),
-                    target_evading=CombatService._movement_evasion_active(target),
-                )['difficulty_penalty']
-                difficulty += CombatService._target_evasion_trait_penalty(target)
                 if getattr(target, 'location_id', None) is not None:
                     attack_details = dict(attack_details, cover=CombatService._cover_analysis(
                         target.location_id, attacker, target,
@@ -8594,6 +9030,7 @@ class CombatService:
                 or CombatService._has_roll_advantage(
                     attacker_data, 'skills.physical.shooting', consume=True,
                 )
+                or surprise_advantage
             )
             if forced_roll is None and has_advantage != has_disadvantage:
                 rolls.append(random.randint(1, 20))
@@ -8648,7 +9085,10 @@ class CombatService:
                 else CombatService._live_shield_target(target)
             )
             if not hit:
-                if live_shield and aimed_zone == 'head':
+                if attack_details.get('_defer_miss_consequences') and attack_details.get('fire_mode')!='area':
+                    result['_retry_shot']={'details':deepcopy(attack_details),'profile':deepcopy(profile),
+                        'target_character_id':target_character_id,'target_zone':aimed_zone}
+                if live_shield and aimed_zone == 'head' and not attack_details.get('_defer_miss_consequences'):
                     shield_result = CombatService._resolve_attack(
                         live_shield,
                         attacker,
@@ -8668,7 +9108,9 @@ class CombatService:
                         'live_shield_result': shield_result,
                     })
                 return result
-            zone = CombatService._random_hit_zone(random.randint(1, 20), aimed_zone)
+            zone_roll=random.randint(1,20)
+            zone = CombatService._random_hit_zone(zone_roll, aimed_zone)
+            if not aimed_zone:result['zone_roll']=zone_roll
             cover_zone = (
                 ((attack_details.get('cover') or {}).get('zones') or {}).get(zone)
                 if not ignore_cover
@@ -8699,6 +9141,11 @@ class CombatService:
                         'penetrated': penetrated,
                         'damage': cover_damage,
                     }
+                    if cover and cover_damage:
+                        result.update({
+                            'ground_object_id': cover.id,
+                            'ground_object_event': 'deleted' if cover_damage.get('destroyed') else 'updated',
+                        })
                     if not penetrated:
                         result.update({
                             'zone': zone, 'damage': 0, 'combined_damage': 0,
@@ -8766,10 +9213,11 @@ class CombatService:
             result.update(zone=zone,base_damage=0,damage=0,armor_damage=[],
                           bleeding_check=None,bleedings=[],additional_traumas=[],non_damaging_round=True)
             return result
-        prepared_hit = consume_prepared_hit(attacker_data) if melee else None
-        if prepared_hit:
+        prepared_artifact = consume_prepared_hit(attacker_data) if melee else None
+        prepared_hit = None
+        if prepared_artifact:
             flag_modified(attacker.character, 'data')
-            result['artifact_hit'] = prepared_hit
+            prepared_hit, result['artifact_hit'] = prepared_artifact
         if prepared_hit == GRAVITY_HIT:
             zone = 'chest'
             profile = {'damage':100, 'melee_damage_type':'crushing', 'armor_piercing':0, 'weight':profile.get('weight', 0)}
@@ -8825,7 +9273,7 @@ class CombatService:
                 if layer.get('slot') == 'mutant':
                     layer['protection'] = back_protection
         armor_damage = []
-        incendiary_protection = (CombatService._target_elemental_protection(target_data,'thermal',zone,
+        incendiary_protection = (CombatService._target_elemental_protection(armor_target_data,'thermal',zone,
             **({'target':target} if background_is(target_data,'Стойкий') else {}))
             if not melee and profile.get('ammo_variant') == 'incendiary' else None)
         artifact_armor_reduction = artifact_passive_profile(target_data)[
@@ -8952,12 +9400,13 @@ class CombatService:
         attack_outcome = health.pop('_attackOutcome', {})
         if attack_outcome.get('artifact_reactions'):result['artifact_reactions']=attack_outcome['artifact_reactions']
         if attack_outcome.get('stop_layer'):
-            result['stop_layer']=attack_outcome['stop_layer'];final_damage=0;bleeding_result=None
+            result['stop_layer']=attack_outcome['stop_layer']
+            final_damage=0;bleeding_result=None
         if attack_outcome.get('neck_brace'):
             result['neck_brace']=attack_outcome['neck_brace'];final_damage=0;bleeding_result=None
         if limb_hit:result['limb_hit']={key:limb_hit[key] for key in ('roll','label','mechanical')}
         if attack_outcome.get('prosthesis_damage'):result['prosthesis_damage']=attack_outcome['prosthesis_damage']
-        if not (attack_outcome.get('stop_layer') or attack_outcome.get('neck_brace')) and incendiary_protection is not None and incendiary_protection < 50:
+        if not (attack_outcome.get('neck_brace') or attack_outcome.get('stop_layer')) and incendiary_protection is not None and incendiary_protection < 50:
             from app.services.burning import ignite
             ignite(target,3,source='ammunition_incendiary',source_character_id=getattr(attacker,'character_id',None))
             result['ignited_rounds'] = 3
@@ -9030,7 +9479,46 @@ class CombatService:
         return result
 
     @staticmethod
-    def _resolve_cover_attack(location_id, cover, attacker, attack_details):
+    def _continue_blind_cover_shot(location_id, attacker, cover, attack_details, profile, result):
+        from types import SimpleNamespace
+
+        point = attack_details['blind_position']
+        endpoint = SimpleNamespace(pos_x=point['x'], pos_y=point['y'], floor_level=point['level'], posture='standing')
+        distance = math.hypot(attacker.pos_x - point['x'], attacker.pos_y - point['y'])
+        first = attack_details['blind_obstruction']
+        exit_factor = first.get('exit_factor', first['distance_factor'])
+        objects = {obj.id: obj for obj in LocationObject.query.filter_by(location_id=location_id)}
+        pierced = {cover.id}
+        impacts = []
+        result['cover_continuation'] = impacts
+        while True:
+            obstruction = CombatService._cover_analysis(
+                location_id, attacker, endpoint, objects=objects.values(), point_height=1, pierced_object_ids=pierced,
+            )['zones'].get('point')
+            if not obstruction or (obstruction['distance_factor'] - exit_factor) * distance > 3:
+                return False
+            if obstruction.get('terrain'):
+                result['continuation_blocked_by_terrain'] = True
+                return True
+            obj = objects.get(obstruction.get('object_id'))
+            if obj is None:
+                return False
+            protection = obstruction['physical_protection']
+            penetrated = profile['armor_piercing'] >= protection
+            damage = CombatService.apply_cover_damage(obj, profile.get('damage'), profile.get('damage_type') or 'bullet')
+            impacts.append({
+                'object_name': 'Укрытие' if (obj.properties or {}).get('gm_hidden') else obj.name or obj.type,
+                'protection': protection, 'penetrated': penetrated, 'damage': damage,
+                'ground_object_id': obj.id,
+                'ground_object_event': 'deleted' if damage.get('destroyed') else 'updated',
+            })
+            if not penetrated:
+                return True
+            pierced.add(obj.id)
+            profile['armor_piercing'] = max(0, profile['armor_piercing'] - COVER_PENETRATION_LOSS)
+
+    @staticmethod
+    def _resolve_cover_attack(location_id, cover, attacker, attack_details, *, rolls=None, blind_target=None):
         from app.services.body_transport import ensure_firearm_allowed
         ensure_firearm_allowed(attacker)
         attacker_data = attacker.character.data if attacker.character else {}
@@ -9038,9 +9526,10 @@ class CombatService:
         weapon_index = CombatService._coerce_int(attack_details.get('weapon_index'), -1)
         weapon = weapons[weapon_index] if 0 <= weapon_index < len(weapons) else {}
         profile, _ = CombatService._ranged_damage_profile(weapon)
-        attack_roll = random.randint(1, 20)
+        rolls = rolls or [random.randint(1, 20)]
+        attack_roll = min(rolls)
         result = {
-            'roll': attack_roll, 'rolls': [attack_roll], 'difficulty': None,
+            'roll': attack_roll, 'rolls': rolls, 'difficulty': None,
             'hit': True, 'automatic_cover_hit': True,
             'mode': attack_details.get('fire_mode'),
             'target_object_id': cover.id,
@@ -9059,30 +9548,41 @@ class CombatService:
             'cover_penetrated': penetrated,
             'cover_protection': cover_profile['physical_protection'],
             'cover_damage': cover_damage,
+            'ground_object_id': cover.id,
+            'ground_object_event': 'deleted' if cover_damage.get('destroyed') else 'updated',
             'damage': 0,
         })
         if not penetrated:
             return result
-        behind = CombatService._characters_behind_cover(location_id, attacker, cover)
+        blind = bool(attack_details.get('blind_position'))
+        continued_profile = dict(profile)
+        loss = 0 if cover.type == 'window' else COVER_PENETRATION_LOSS
+        continued_profile['armor_piercing'] = max(0, penetration - loss)
+        if blind and CombatService._continue_blind_cover_shot(
+            location_id, attacker, cover, attack_details, continued_profile, result,
+        ):
+            return result
+        behind = ([blind_target] if blind_target else []) if blind else CombatService._characters_behind_cover(location_id, attacker, cover)
         if not behind:
             return result
         target = behind[0]
-        continued_profile = dict(profile)
-        continued_profile['armor_piercing'] = max(0, penetration - COVER_PENETRATION_LOSS)
         continued_details = dict(attack_details)
         continued_details['target_character_id'] = target.character_id
-        continued_details['cover'] = None
+        if not blind:
+            continued_details['cover'] = CombatService._cover_analysis(
+                location_id, attacker, target, pierced_object_id=cover.id,
+            )
         target_distance = max(
             abs(attacker.pos_x - target.pos_x), abs(attacker.pos_y - target.pos_y)
         )
         continued_details['target_distance'] = target_distance
-        continued_details['automatic_firearm_hit'] = True
+        continued_details['automatic_firearm_hit'] = not blind
         target_result = CombatService._resolve_attack(
             target, attacker, continued_details,
             forced_roll=attack_roll,
             profile_override=continued_profile,
             profile_adjusted=True,
-            ignore_cover=True,
+            **({'ignore_cover': True} if blind else {}),
         )
         result.update({
             'target_behind_cover_id': target.character_id,
@@ -9122,9 +9622,9 @@ class CombatService:
         volley_size=max(1,requested_shots//max(1,CombatService._coerce_int(attack_details.get('volley_count'),1)))
         post_used=set()
         for index in range(requested_shots):
-            if not targets:
+            if not targets and not attack_details.get('blind_position'):
                 break
-            target = targets[index % len(targets)]
+            target = targets[index % len(targets)] if targets else None
             shot_details = dict(attack_details)
             shot_details['post_bonus_available']=post_bonus and index//volley_size not in post_used
             jam_effects = (
@@ -9186,13 +9686,32 @@ class CombatService:
                 + machine_gun_penalty
                 + burst_followup_penalty,
             )
-            result = CombatService._resolve_attack(
-                target,
-                attacker,
-                shot_details,
-                aimed_zone=aimed_zone,
-                forced_roll=shared_roll if share_hit_roll else None,
-            )
+            obstruction = attack_details.get('blind_obstruction') or {}
+            cover = db.session.get(LocationObject, obstruction['object_id']) if obstruction.get('object_id') else None
+            if cover is not None and cover not in db.session.deleted:
+                rolls = [random.randint(1, 20), random.randint(1, 20)]
+                result = CombatService._resolve_cover_attack(cover.location_id, cover, attacker, shot_details,
+                    rolls=rolls, blind_target=target if attack_details['blind_distance_beyond'] <= 3 else None)
+                result['disadvantage'] = True
+            elif obstruction.get('terrain'):
+                rolls = [random.randint(1, 20), random.randint(1, 20)]
+                result = {'roll':min(rolls), 'rolls':rolls, 'disadvantage':True, 'hit':False,
+                          'damage':0, 'blocked_by_terrain':True, 'mode':shot_details['fire_mode']}
+            elif target:
+                result = CombatService._resolve_attack(
+                    target,
+                    attacker,
+                    shot_details,
+                    aimed_zone=aimed_zone,
+                    forced_roll=shared_roll if share_hit_roll else None,
+                )
+            else:
+                rolls = [shared_roll] if share_hit_roll and shared_roll is not None else [
+                    random.randint(1, 20), random.randint(1, 20),
+                ]
+                roll = min(rolls)
+                result = {'roll':roll, 'rolls':rolls, 'total':roll, 'disadvantage':True, 'hit':False,
+                          'damage':0, 'mode':shot_details['fire_mode'], 'target_name':'Выбранное место'}
             result['shot_number'] = index + 1
             if result.get('post_bonus_hit'):post_used.add(index//volley_size)
             if index == 0 and share_hit_roll:
@@ -9236,6 +9755,11 @@ class CombatService:
         results = attack.get('results')
         if not isinstance(results, list) or not results:
             return None
+
+        def cover_protection_text(protection, damage):
+            before = round(CombatService._coerce_float(protection, 0))
+            after = round(CombatService._coerce_float(damage.get('physical_protection'), before))
+            return f'{after}%' if before == after else f'{before}% → {after}%'
 
         zone_labels = {
             'head': 'голова',
@@ -9337,6 +9861,12 @@ class CombatService:
             )
             if not hit_result.get('hit'):
                 lines.append(f"{prefix} — промах.")
+                accidental=hit_result.get('accidental_shot')
+                if accidental:
+                    label=f"к6 {accidental['roll']}" if accidental.get('roll') is not None else 'Живой щит'
+                    outcome=accidental.get('result') or {}
+                    lines.append(f"   {label}: случайное попадание — {accidental['target_name']}, урон {outcome.get('damage',0)}."
+                        if accidental.get('target_name') else f"   {label}: обычный промах.")
                 counterattack = hit_result.get('counterattack_result')
                 if isinstance(counterattack, dict):
                     counter_rolls = counterattack.get('rolls') or [counterattack.get('roll')]
@@ -9355,16 +9885,10 @@ class CombatService:
                 cover_impact = hit_result.get('cover_hit')
                 if isinstance(cover_impact, dict):
                     cover_state = cover_impact.get('damage') or {}
-                    protection_before = round(CombatService._coerce_float(
-                        cover_impact.get('protection'), 0
-                    ))
-                    protection_after = round(CombatService._coerce_float(
-                        cover_state.get('physical_protection'), protection_before
-                    ))
                     lines.append(
                         f"   Пуля попала в {cover_impact.get('object_name') or 'укрытие'}: "
                         f"без проверки; "
-                        f"защита {protection_before}% → {protection_after}%, ОЗ "
+                        f"защита {cover_protection_text(cover_impact.get('protection'), cover_state)}, ОЗ "
                         f"{cover_state.get('hp', '—')}/{cover_state.get('max_hp', '—')}."
                     )
                 continue
@@ -9380,12 +9904,6 @@ class CombatService:
 
             if hit_result.get('cover_hit') is True:
                 cover_state = hit_result.get('cover_damage') or {}
-                protection_before = round(CombatService._coerce_float(
-                    hit_result.get('cover_protection'), 0
-                ))
-                protection_after = round(CombatService._coerce_float(
-                    cover_state.get('physical_protection'), protection_before
-                ))
                 cover_prefix = (
                     f"{index}. {target_name}: без проверки"
                     if hit_result.get('automatic_cover_hit')
@@ -9393,7 +9911,7 @@ class CombatService:
                 )
                 lines.append(
                     f"{cover_prefix} — попадание по укрытию; защита "
-                    f"{protection_before}% → {protection_after}%, ОЗ "
+                    f"{cover_protection_text(hit_result.get('cover_protection'), cover_state)}, ОЗ "
                     f"{cover_state.get('hp', '—')}/{cover_state.get('max_hp', '—')}; "
                     f"пробитие: {'да' if hit_result.get('cover_penetrated') else 'нет'}."
                 )
@@ -9439,7 +9957,8 @@ class CombatService:
                 f"защита {armor}%, пробитие {penetration}%."
             )
             if hit_result.get('stop_layer'):
-                lines.append('   Стоп-слой поглотил попадание; забрало разрушено.')
+                layer = hit_result['stop_layer']
+                lines.append(f"   Стоп-слой заблокировал {layer.get('blocked_damage', 0):g} урона: шлем {layer['stage_before']} → {layer['stage_after']}, защита забрала утрачена до ремонта.")
             if hit_result.get('neck_brace'):
                 lines.append('   Фиксатор шеи заблокировал заброневой урон; перезарядка через 10 игровых минут.')
             pepper = hit_result.get('pepper_head_hit')
@@ -9459,15 +9978,9 @@ class CombatService:
             cover_impact = hit_result.get('cover_hit')
             if isinstance(cover_impact, dict):
                 cover_state = cover_impact.get('damage') or {}
-                protection_before = round(CombatService._coerce_float(
-                    cover_impact.get('protection'), 0
-                ))
-                protection_after = round(CombatService._coerce_float(
-                    cover_state.get('physical_protection'), protection_before
-                ))
                 lines.append(
                     f"   Укрытие {cover_impact.get('object_name') or ''}: защита "
-                    f"{protection_before}% → {protection_after}%, ОЗ "
+                    f"{cover_protection_text(cover_impact.get('protection'), cover_state)}, ОЗ "
                     f"{cover_state.get('hp', '—')}/{cover_state.get('max_hp', '—')}; "
                     f"пробитие: {'да' if cover_impact.get('penetrated') else 'нет'}."
                 )
@@ -9728,6 +10241,8 @@ class CombatService:
                 )
             elif explosion.get('awaiting_gm'):
                 target_lines.append('Ожидается решение ГМа об участниках взрыва.')
+            elif details.get('awaiting_retry'):
+                target_lines.append('Взрыв ожидает решения о «Должен это сделать».')
             elif details.get('detonated') is False:
                 target_lines.append('Бомба не взорвалась и осталась целой на земле.' if details.get('dud') else '3 секунды: реакция в ход каждого затронутого персонажа.' if (details.get('pending') or {}).get('trigger')=='short_fuse'
                     else 'Взрыв в начале следующего хода метающего.')
@@ -9979,7 +10494,7 @@ class CombatService:
         }
 
     @staticmethod
-    def _resolve_bleeding_check(loc_char):
+    def _resolve_bleeding_check(loc_char, *, stabilized=False):
         if not loc_char or not getattr(loc_char, 'character', None):
             return None
         character = loc_char.character
@@ -9989,7 +10504,9 @@ class CombatService:
             return None
 
         active_effects = normalize_effect_list(health.get('effects') or [])
-        if any(effect.get('type') == 'blood_loss_freeze' and effect.get('active', True) for effect in active_effects):
+        if stabilized or any(effect.get('type') == 'blood_loss_freeze' and effect.get('active', True)
+                and (effect.get('remaining') is None or CombatService._coerce_float(effect['remaining'],0)>0)
+                for effect in active_effects):
             return None
 
         sync_health_derived_statuses(health)
@@ -10017,6 +10534,7 @@ class CombatService:
         meta = health.setdefault('combatMeta', {})
         meta['bleedingCheck'] = {
             'roll': roll,
+            'rolls':_rolls,
             'bonus': will_bonus,
             'total': total,
             'difficulty': difficulty,
@@ -10174,7 +10692,7 @@ class CombatService:
         if meta.get('observedDeathNotified') or CombatService._is_mutant_character(data):return
         meta['observedDeathNotified']=True;flag_modified(target.character,'data')
         for observer in CombatService._unique_location_characters(LocationCharacter.query.filter_by(location_id=target.location_id).all()):
-            if observer.id==target.id or not observer.character:continue
+            if observer.id==target.id or not observer.character or not CombatService._participates_in_combat_context(observer):continue
             observed=observer.character.data or {}
             amount=int(background_is(observed,'Математик'))+trait_count(observed,'Поставлю за них свечку')
             if not amount or CombatService._character_condition(observed)['state']!='active' or facial_profile(observed)['eyes']==2:continue
@@ -10370,6 +10888,10 @@ class CombatService:
         try:
             height = float(raw_height)
             if math.isfinite(height) and height >= 0:
+                if properties.get('tilt_x') or properties.get('tilt_z'):
+                    from app.services.location_navigation import tilted_structure_size
+                    width, depth = CombatService._object_dimensions(obj, axis_aligned=False, tilt=False)
+                    return tilted_structure_size(width, depth, height, properties)[2]
                 return height
         except (TypeError, ValueError):
             pass
@@ -10389,7 +10911,7 @@ class CombatService:
         return 1.5
 
     @staticmethod
-    def _object_dimensions(obj, axis_aligned=True):
+    def _object_dimensions(obj, axis_aligned=True, *, tilt=True):
         if isinstance(obj, dict):
             obj_type = obj.get('type') or obj.get('object_type') or ''
             properties = obj.get('properties') or {}
@@ -10418,6 +10940,10 @@ class CombatService:
             depth = float(dimensions.get('depth', properties.get('depth', fallback['depth'])))
         except (TypeError, ValueError):
             depth = fallback['depth']
+
+        if tilt and (properties.get('tilt_x') or properties.get('tilt_z')):
+            from app.services.location_navigation import number, tilted_structure_size
+            width, depth, _ = tilted_structure_size(width, depth, number(dimensions.get('height'), 1), properties)
 
         rotation = 0.0
         try:
@@ -10503,6 +11029,25 @@ class CombatService:
         return away <= (wall_depth + door_depth) / 2 + 0.12 and abs(along) <= (wall_width + door_width) / 2
 
     @staticmethod
+    def _door_host_wall(door, objects):
+        from app.services.location_navigation import pose
+        x, z, _, _, _ = pose(door)
+        width, _ = CombatService._object_dimensions(door, axis_aligned=False)
+        best, best_score = None, -math.inf
+        for wall in objects:
+            if not CombatService._door_is_in_wall(door, wall):
+                continue
+            wx, wz, _, _, angle = pose(wall)
+            wall_width, _ = CombatService._object_dimensions(wall, axis_aligned=False)
+            dx, dz = x - wx, z - wz
+            along = dx * math.cos(angle) - dz * math.sin(angle)
+            away = abs(dx * math.sin(angle) + dz * math.cos(angle))
+            score = min(wall_width / 2, along + width / 2) - max(-wall_width / 2, along - width / 2) - away
+            if score > best_score:
+                best, best_score = wall, score
+        return best
+
+    @staticmethod
     def _line_through_door(shooter, target, door, wall, ray_height=None):
         if not CombatService._door_is_in_wall(door, wall):
             return False
@@ -10530,6 +11075,11 @@ class CombatService:
         door_width = float((door_props.get('dimensions') or {}).get('width', 0.9))
         door_height = float((door_props.get('dimensions') or {}).get('height', 2))
         opening_bottom = float(door_props.get('elevation', 0) or 0) - float(wall_props.get('elevation', 0) or 0)
+        from app.services.location_navigation import opening_has_infill
+        if door.type == 'window' and opening_has_infill(door):
+            door_width -= 2 * WINDOW_FRAME_WIDTH
+            door_height -= 2 * WINDOW_FRAME_WIDTH
+            opening_bottom += WINDOW_FRAME_WIDTH
         return abs(along) <= door_width / 2 and (
             ray_height is None or opening_bottom <= ray_height <= opening_bottom + door_height
         )
@@ -10574,6 +11124,9 @@ class CombatService:
         category = properties.get('traversal_category','auto')
         if not isinstance(category,str):
             category='auto'
+        # Older portable workbenches were saved as blocked regardless of height.
+        if category == 'blocked' and properties.get('portable_station') and .5 <= height < 2:
+            category = 'auto'
         if category in {'passable','low','high','blocked'}:
             return {'blocked':category=='blocked','climb_cost':{'low':5,'high':12}.get(category,0)}
         if properties.get('passable') is True:
@@ -10866,7 +11419,7 @@ class CombatService:
         radiation = CombatService._coerce_float(profile.get('radiation'), 0) * fraction
         if radiation:
             radiation_result = CombatService._apply_incoming_radiation(
-                data, radiation, binary=False,target=loc_char,
+                data, radiation, binary=False, target=loc_char, apply_weather=False,
             )
             health = data.setdefault('health', {})
             result['radiation'] = radiation_result
@@ -11099,7 +11652,7 @@ class CombatService:
     def _movement_wall_geometry(location, objects):
         from dataclasses import replace
         from app.services.location_navigation import level_of,ground,STOREY_HEIGHT
-        from app.services.movement_geometry import WallGeometry, wall_boxes, tree_trunk_box
+        from app.services.movement_geometry import WallGeometry, open_door_leaf_box, wall_boxes, tree_trunk_box
         entries = [(o, o) for o in objects]
         for y, row in enumerate(getattr(location, 'tiles_data', None) or []):
             if not isinstance(row, list):
@@ -11111,9 +11664,21 @@ class CombatService:
                     if isinstance(obj, dict):
                         entries.append((obj, CombatService._embedded_movement_object(obj,x,y)))
         doors = [o for _, o in entries if o.type == 'door' and (o.properties or {}).get('is_open')]
+        host_walls = [o for _, o in entries if o.type == 'wall']
         boxes, handled, climbs, portals = [], set(), [], []
         for original, wall in entries:
             if wall.type in {'stairs','ladder','hatch','floor_opening'}:
+                continue
+            if wall.type == 'door' and (wall.properties or {}).get('is_open'):
+                handled.add(id(original))
+                if wall.properties.get('passable') or wall.properties.get('traversal_category') == 'passable':
+                    continue
+                size = CombatService._object_dimensions(wall, axis_aligned=False)
+                bottom = ground(location,wall.tile_x,wall.tile_y) + level_of(wall)*STOREY_HEIGHT + float(wall.properties.get('elevation',0) or 0)
+                leaf = open_door_leaf_box(wall, size, CombatService._object_height(wall), bottom,
+                                          CombatService._door_host_wall(wall, host_walls))
+                if leaf:
+                    boxes.append(leaf)
                 continue
             profile = CombatService._object_movement_profile(wall)
             if profile['blocked'] or profile['climb_cost']:
@@ -11701,8 +12266,11 @@ class CombatService:
         from app.services.character_rules import allied_ids
         from app.services.character_jump import balance_state
         from app.services.belt_attachments import belt_visuals
+        from app.services.character_appearance import held_grenade_visuals
+        from app.services.held_items import hand_layout, layout_snapshot
         from app.services.weapon_grip import hands as grip_hands,secondary_index
         from app.services.portable_lights import ready_sources,illumination,equipped_device_visuals
+        from app.services.pda_usage import using_pda
         character = loc_char.character
         profile = CombatService._combat_profile(loc_char)
         posture = CombatService._posture_key(loc_char)
@@ -11717,6 +12285,10 @@ class CombatService:
             )
         data = character.data if character and isinstance(character.data, dict) else {}
         portable_sources = ready_sources(loc_char, objects=scene_objects, jammers=jammers)
+        hand_entries = hand_layout(data, loc_char)
+        stowable = [entry['sides'] for entry in hand_entries if entry['kind'] != 'weapon']
+        equipped_devices = {} if loc_char.gm_hidden else equipped_device_visuals(data, portable_sources, actor=loc_char,
+                                                                                  objects=scene_objects, jammers=jammers)
         secondary_weapon = secondary_index(loc_char)
         held_weapon = loc_char.drawn_weapon_index if combat_state and combat_state.status == 'active' else data.get('activeWeaponIndex')
         weapons = data.get('weapons') if isinstance(data.get('weapons'), list) else []
@@ -11760,6 +12332,9 @@ class CombatService:
             must_do_retry = deepcopy(must_do_retry)
             must_do_retry.pop('attack_details', None)
             must_do_retry.pop('medical_retry', None)
+            must_do_retry.pop('explosive_retry', None)
+            must_do_retry.pop('failed_results', None)
+            must_do_retry.pop('retry_shots', None)
         is_mutant = CombatService._is_mutant_character(data)
         if is_mutant:
             must_do_retry = None
@@ -11781,10 +12356,21 @@ class CombatService:
         stress_effects = [
             effect for effect in normalize_effect_list(health.get('effects') or [])
             if effect.get('active', True) and effect.get('type') in {'stress_effect', 'stress_stupor', 'phobia'}
+            and (not effect.get('gmPending') or condition['state']=='active')
         ]
         from app.services.sniper_trauma import choices as sniper_choices
         from app.services.sniper_position import status as sniper_position
         combat_meta = health.get('combatMeta') or {}
+        gunpoint = combat_meta.get('gunpoint')
+        if isinstance(gunpoint, dict):
+            gunpoint_target = db.session.get(LocationCharacter, CombatService._coerce_int(
+                gunpoint.get('target_location_character_id'), 0,
+            ))
+            gunpoint = {**gunpoint, 'can_shoot': CombatService._gunpoint_can_shoot(
+                loc_char, gunpoint_target, combat_state, gunpoint,
+            )}
+        else:
+            gunpoint = None
         in_turn_order = combat_state is None or (
             combat_state.status == 'active' and loc_char.id in (combat_state.turn_order or [])
         )
@@ -11812,8 +12398,11 @@ class CombatService:
             'jump_preview': None if is_mutant else CombatService._jump_profile(data, loc_char.movement_mode_this_turn or 'walk', loc_char.action_points_current or 0),
             'unstable_jump': deepcopy(balance_state(loc_char)),
             'mutant_type': CombatService._mutant_profile_name(data) if is_mutant else '',
+            'mutant_variant': CombatService._mutant_variant_name(data) if is_mutant else '',
             'is_npc': is_npc(data),
             'gm_hidden': bool(loc_char.gm_hidden),
+            'stealth': {'total':loc_char.stealth['total'], 'enhanced':loc_char.stealth['enhanced']}
+                       if loc_char.stealth else None,
             'camouflaged': bool(is_mutant and combat_state and combat_state.status == 'active'
                                and CombatService._mutant_camouflage_active(data, combat_state.round_number)),
             'owner_id': character.owner_id if character else None,
@@ -11844,12 +12433,12 @@ class CombatService:
             'help_advantage': help_advantage if isinstance(help_advantage, dict) else None,
             'must_do_retry': must_do_retry if isinstance(must_do_retry, dict) else None,
             'must_do_usage': must_do_usage,
-            'gunpoint': (
-                deepcopy(health.get('combatMeta', {}).get('gunpoint'))
-                if isinstance(health.get('combatMeta'), dict)
-                and isinstance(health.get('combatMeta', {}).get('gunpoint'), dict)
-                else None
+            'gunpoint': gunpoint,
+            'bleeding_pressure': manual_bleeding_pressure(health) or (
+                {'area': combat_meta['manualBleedingPressure'].get('area')}
+                if isinstance(combat_meta.get('manualBleedingPressure'), dict) else None
             ),
+            'bleeding_pressure_areas': manual_pressure_areas(health),
             'active_anomaly': (
                 deepcopy(health.get('combatMeta', {}).get('activeAnomaly'))
                 if isinstance(health.get('combatMeta'), dict)
@@ -11895,12 +12484,20 @@ class CombatService:
             'weapon_ergonomics': weapon_ergonomics,
             'drawn_weapon_index': loc_char.drawn_weapon_index,
             'weapon_grip_hands': grip_hands(data),
+            'hand_layout': None if loc_char.gm_hidden else layout_snapshot(data, loc_char),
+            'hands_revision': character.revision if character else None,
+            'hands_stow_action_points': len(stowable),
+            'hands_stow_by_side': {side: sum(side in slots for slots in stowable) for side in ('left', 'right')},
             'secondary_weapon_index': secondary_weapon,
             'portable_lights': portable_sources,
-            'equipped_devices': equipped_device_visuals(data, portable_sources) if not loc_char.gm_hidden else {},
+            'equipped_devices': equipped_devices,
+            'pda_using': using_pda(loc_char, objects=scene_objects, jammers=jammers),
             'belt_visual': belt_visuals(data, (held_weapon, secondary_weapon)) if not loc_char.gm_hidden else None,
+            'held_grenade_visuals': {} if loc_char.gm_hidden else held_grenade_visuals(hand_entries),
             'artifact_daylight_vision': has_daylight_vision(data),
-            'portable_illumination': illumination(loc_char,actors=light_actors,objects=scene_objects,jammers=jammers),
+            'portable_illumination': illumination(loc_char, actors=light_actors, objects=scene_objects, jammers=jammers,
+                                                  nvg=any(equipped_devices.get(key) for key in ('pnv1p', 'sidr', 'supernova')),
+                                                  combat_state=combat_state),
             'aimed_target_character_id': loc_char.aimed_target_character_id,
             'aimed_weapon_index': loc_char.aimed_weapon_index,
             'aim_accuracy_bonus': max(0, CombatService._coerce_int(loc_char.aim_accuracy_bonus, 0)),
@@ -11986,8 +12583,8 @@ class CombatService:
             and state.current_location_character_id != actor.id
         ):
             raise PermissionDenied("It is not this character's turn")
-        if not CombatService._is_adjacent(actor, target):
-            raise ValidationError("Цель должна находиться на соседней клетке")
+        if not CombatService._can_reach_interaction(actor, target):
+            raise ValidationError("Подойдите к персонажу на расстояние до 2 м")
         condition = CombatService._location_character_condition(target)
         if condition['state'] == 'active':
             raise ValidationError("Only an incapacitated character can be searched or examined")
@@ -12448,17 +13045,26 @@ class CombatService:
         return best
 
     @staticmethod
-    def _integrated_helmet_from_armor(armor, template):
+    def _integrated_helmet_from_armor(armor, template, existing=None):
         attributes = {**(template.attributes or {}), **CombatService._item_attributes(armor)} if template else CombatService._item_attributes(armor)
         profile = CombatService._integrated_helmet_profile(armor)
         if not profile and not attributes.get('integrated_helmet'):
             return None
         profile = profile or {}
+        saved = armor.get('integratedHelmetState')
+        if (isinstance(existing, dict) and existing.get('integratedWithArmor')
+                and existing.get('sourceArmorTemplateId') == armor.get('templateId')):
+            saved = existing
         return {
+            **CombatService._integrated_helmet_state(saved),
+            'id': f"integrated-helmet:{armor.get('id') or armor.get('templateId') or 'armor'}",
             'templateId': f"integrated:{armor.get('templateId') or 'armor'}",
             'category': 'helmet',
             'integratedWithArmor': True,
             'sourceArmorTemplateId': armor.get('templateId'),
+            'itemClass': armor.get('itemClass', template.item_class if template else attributes.get('item_class')),
+            'attributes': {'integrated_visor': True, 'modification_category': 'Шлема с забралом',
+                           'protection_zones': ['crown', 'back', 'ears', 'face']},
             'name': attributes.get('integrated_helmet_name') or f"{armor.get('name')} · встроенный шлем",
             'material': armor.get('material'),
             'protection': {
@@ -12477,9 +13083,16 @@ class CombatService:
             'accuracyPenalty': profile.get('accuracy_penalty', 0),
             'ergonomicsPenalty': 0,
             'charismaBonus': -profile.get('charisma_penalty', 0),
-            'modifications': [],
-            'installedModules': [],
         }
+
+    @staticmethod
+    def _integrated_helmet_state(helmet):
+        if not isinstance(helmet, dict):
+            helmet = {}
+        keys = ('modifications', 'installedModules', 'unlockedModificationSlots',
+                'faceProtectionLost', 'visorModifications', 'neckBraceState')
+        return {'modifications': [], 'installedModules': [],
+                **{key: deepcopy(helmet[key]) for key in keys if key in helmet}}
 
     @staticmethod
     def _initialize_armor_condition(item, attributes):
@@ -12531,6 +13144,7 @@ class CombatService:
         ):
             helmet_attributes = CombatService._template_attributes(helmet)
             if helmet_attributes:
+                from app.services.helmet_compatibility import visor_stat
                 CombatService._initialize_armor_condition(helmet, helmet_attributes)
                 for field, attribute in (
                     ('accuracyPenalty', 'accuracy_penalty'), ('ergonomicsPenalty', 'ergonomics_penalty'),
@@ -12538,6 +13152,8 @@ class CombatService:
                 ):
                     if helmet.get(field) is None and attribute in helmet_attributes:
                         helmet[field] = helmet_attributes[attribute]
+                    if field in {'accuracyPenalty', 'charismaBonus'} and field in helmet:
+                        helmet[field] = visor_stat(helmet[field])
 
         armor = equipment.get('armor')
         if not isinstance(armor, dict) or not (armor.get('templateId') or armor.get('category') == 'armor'):
@@ -12549,8 +13165,9 @@ class CombatService:
         CombatService._initialize_armor_condition(armor, attributes)
         CombatService._initialize_armor_slots(armor, attributes)
         if not helmet or (isinstance(helmet, dict) and helmet.get('integratedWithArmor')):
-            integrated = CombatService._integrated_helmet_from_armor(armor, template)
+            integrated = CombatService._integrated_helmet_from_armor(armor, template, helmet)
             if integrated:
+                armor.pop('integratedHelmetState', None)
                 equipment['helmet'] = integrated
 
     @staticmethod
@@ -12571,6 +13188,12 @@ class CombatService:
         equipped.setdefault('protection', deepcopy(attributes.get('protection') or {}))
         equipped.setdefault('durability', attributes.get('max_durability', 0))
         equipped.setdefault('maxDurability', attributes.get('max_durability', equipped.get('durability', 0)))
+        if slot == 'gasMask':
+            # Пустое значение от старой выдачи не означает повреждение; числовой 0 сохраняем.
+            if equipped.get('maxDurability') is None:
+                equipped['maxDurability'] = attributes.get('max_durability', 0)
+            if equipped.get('durability') is None:
+                equipped['durability'] = equipped['maxDurability']
         equipped.setdefault('installedModules', [])
         equipped.setdefault('modifications', [])
         if slot in {'armor', 'helmet'}:
@@ -12597,23 +13220,24 @@ class CombatService:
     def _helmet_blocks_gas_mask(item, template=None):
         if not isinstance(item, dict):
             return False
-        from app.services.helmet_compatibility import has_open_helmet_shell
+        from app.services.helmet_compatibility import has_open_helmet_shell, is_gas_mask_helmet
 
         attributes = dict(template.attributes or {}) if template else {}
         attributes.update(
             item.get('attributes') if isinstance(item.get('attributes'), dict) else {}
         )
         modules = item.get('installedModules') if isinstance(item.get('installedModules'), list) else []
-        name = str((template.name if template else None) or item.get('name') or '').lower()
         return bool(
             item.get('integratedWithArmor')
-            or (attributes.get('integrated_visor') and not has_open_helmet_shell(item, template.name if template else None))
-            or attributes.get('requires_filter')
+            or (attributes.get('integrated_visor') and (
+                attributes.get('helmet_kind') == 'visor'
+                or not has_open_helmet_shell(item, template.name if template else None)
+            ))
+            or is_gas_mask_helmet(item, template)
             or any(
                 isinstance(module, dict) and module.get('slotType') == 'visor' and not module.get('protectionDisabled') and not module.get('stopLayerBroken')
                 for module in modules
             )
-            or 'противогазо-шлем' in name
         )
 
     @staticmethod
@@ -12648,6 +13272,7 @@ class CombatService:
         if operation == 'equip':
             from app.services.cosmetic_masks import cosmetic_mask_name
             from app.services.equipment_passives import validate_glasses
+            from app.services.portable_lights import validate_worn_headlamp
 
             expected_category = {'armor': 'armor', 'helmet': 'helmet', 'gasMask': 'gas_mask', 'mask': 'mask'}[slot]
             category = str(item.get('category') or '').lower()
@@ -12657,13 +13282,15 @@ class CombatService:
                 raise ValidationError('The selected item does not fit this equipment slot')
             proposed = {**character_data, 'equipment': {**equipment, slot: item}}
             validate_glasses(proposed)
-            if slot == 'armor' and CombatService._integrated_helmet_from_armor(item, template):
+            integrated_helmet = CombatService._integrated_helmet_from_armor(item, template) if slot == 'armor' else None
+            if integrated_helmet:
                 current_helmet = equipment.get('helmet')
                 if isinstance(current_helmet, dict) and current_helmet.get('templateId'):
                     raise ValidationError('Сначала снимите надетый шлем. У этой брони есть встроенный шлем.')
                 current_mask = equipment.get('gasMask')
                 if isinstance(current_mask, dict) and current_mask.get('templateId'):
                     raise ValidationError('Сначала снимите противогаз. У этой брони есть встроенный шлем.')
+                proposed['equipment']['helmet'] = integrated_helmet
             elif slot == 'helmet':
                 current_mask = equipment.get('gasMask')
                 if (
@@ -12690,6 +13317,8 @@ class CombatService:
                     )
                 ):
                     raise ValidationError('This gas mask cannot be worn with the current helmet')
+            if slot == 'helmet' or integrated_helmet:
+                validate_worn_headlamp(character_data, proposed)
         is_exoskeleton = slot == 'armor' and CombatService._is_exoskeleton_item(item, template)
         if is_exoskeleton and preconfigured:
             # Генерация персонажа задаёт уже надетое снаряжение, а не игровое действие.
@@ -12744,11 +13373,14 @@ class CombatService:
         equipment = character_data.setdefault('equipment', {})
         slot = details['slot']
         if details['operation'] == 'equip':
+            source_quantity = CombatService._coerce_int(details['item'].get('quantity'), 1)
             item = CombatService._take_inventory_item(
                 character_data,
                 details['item_path'],
                 1,
             )
+            if source_quantity > 1:
+                item['id'] = f'item_{uuid.uuid4().hex}'
             equipped = CombatService._prepare_equipped_item(
                 item,
                 slot,
@@ -12761,12 +13393,13 @@ class CombatService:
                     details.get('template'),
                 )
                 if integrated:
+                    equipped.pop('integratedHelmetState', None)
                     equipment['helmet'] = integrated
         else:
             equipped = equipment.pop(slot)
             if slot == 'armor' and isinstance(equipment.get('helmet'), dict):
                 if equipment['helmet'].get('integratedWithArmor'):
-                    equipment.pop('helmet', None)
+                    equipped['integratedHelmetState'] = CombatService._integrated_helmet_state(equipment.pop('helmet'))
             from app.services.inventory import store_removed_equipment
             removed = deepcopy(equipped)
             template = details.get('template')
@@ -12933,6 +13566,7 @@ class CombatService:
 
         return {
             'location_id': location.id,
+            'complete_scene': True,
             'status': state.status,
             'round_number': state.round_number,
             'turn_index': state.turn_index,
@@ -13119,7 +13753,8 @@ class CombatService:
                     pepper_meta.pop(key, None)
             from app.services.character_traits import carried_weapons
             from app.services.portable_lights import start_battle
-            if start_battle(character_data):flag_modified(loc_char.character,'data')
+            if loc_char.id in selected_location_ids and start_battle(character_data):
+                flag_modified(loc_char.character, 'data')
             weapons = carried_weapons(character_data)
             changed_weapons = False
             for weapon in weapons:
@@ -13280,6 +13915,7 @@ class CombatService:
         ).first()
         if not current_character:
             raise NotFoundError("Current character not found")
+        CombatService._require_retry_decision(current_character)
         if not _continue_pending and not CombatService._can_end_turn_for_character(current_character, user_id, is_gm=is_gm):
             raise PermissionDenied("You do not control this character")
         if not _continue_pending and state.reaction_return_location_character_id is None:
@@ -13375,6 +14011,11 @@ class CombatService:
         detonations = CombatService._process_pending_explosives(
             state, phase='turn_end', actor_id=current_character.id,
         )
+        turn_health = ((current_character.character.data or {}).get('health') or {}) if current_character.character else {}
+        bleeding_stabilized_for_turn = any(effect.get('type') == 'blood_loss_freeze'
+            and effect.get('active', True)
+            and (effect.get('remaining') is None or CombatService._coerce_float(effect['remaining'],0)>0)
+            for effect in turn_health.get('effects') or [])
         CombatService._tick_character_effects(current_character, phase='turn_end')
         CombatService._apply_periodic_health_effects(current_character, phase='turn_end')
         current_data = current_character.character.data if current_character.character else {}
@@ -13395,7 +14036,7 @@ class CombatService:
         psi_crisis = CombatService._resolve_psi_crisis(current_character.character.data,current_character,round_number=ending_round)
         if psi_crisis:
             flag_modified(current_character.character,'data')
-        CombatService._resolve_bleeding_check(current_character)
+        bleeding_result=CombatService._resolve_bleeding_check(current_character, stabilized=bleeding_stabilized_for_turn)
         pain_shock_check = CombatService._resolve_pain_shock_check(
             current_character,
             ending_round,
@@ -13442,15 +14083,18 @@ class CombatService:
         CombatService._sync_location_effects_from_character(current_character)
 
         if next_index == 0:
+            from app.services.character_roles import world_time_character_query
+            active_character_ids = {character.id for character in world_time_character_query(location.lobby_id).all()}
+            participant_ids = set(state.turn_order or [])
             round_characters = CombatService._unique_location_characters(
-                LocationCharacter.query.filter_by(location_id=location_id).all()
+                [placed for placed in LocationCharacter.query.filter_by(location_id=location_id).all()
+                 if placed.id in participant_ids or placed.character_id in active_character_ids]
             )
             area_updates = CombatService._advance_area_effects(state)
             for round_character in round_characters:
                 CombatService._apply_periodic_health_effects(round_character,phase='round_end')
                 CombatService._sync_location_effects_from_character(round_character)
             CombatService._apply_end_of_round_pain_recovery(round_characters)
-            participant_ids = set(state.turn_order or [])
             psy_recovery = CombatService._apply_end_of_round_psi_recovery(
                 [item for item in round_characters if item.id in participant_ids],
             )
@@ -13476,6 +14120,7 @@ class CombatService:
             psy_recovery = []
         state.turn_index = next_index
         state.current_location_character_id = next_character_id
+        CombatService._release_invalid_gunpoints(location_id, state=state)
         detonations.extend(CombatService._process_pending_explosives(state,phase='actor_turn_start',actor_id=next_character_id))
         psi_start = CombatService._resolve_psi_turn_start(next_character,state.round_number)
         CombatService._prepare_character_for_turn(next_character)
@@ -13543,6 +14188,7 @@ class CombatService:
         payload['radiation'] = radiation_result
         payload['anomaly'] = anomaly_result
         payload['pain_shock_check'] = pain_shock_check
+        payload['bleeding_check'] = bleeding_result
         payload['detonations'] = detonations
         payload['area_updates'] = area_updates
         payload['psy_end_turn'] = psy_end_turn
@@ -13584,6 +14230,9 @@ class CombatService:
         participant.strenuous_movement_blocked_until_round = 0
         participant.drawn_weapon_index = CombatService._persistent_weapon_index(participant)
         CombatService._clear_aim(participant)
+        from app.services.portable_lights import start_battle
+        if start_battle(participant.character.data):
+            flag_modified(participant.character, 'data')
         # Place the newcomer at the start; their first turn begins next round.
         turn_order.insert(0, participant_id)
         state.turn_order = turn_order
@@ -14008,7 +14657,7 @@ class CombatService:
         character.free_actions_current -= free_actions
         character.movement_points_current -= movement_points
         CombatService._clear_aim(character)
-        character.last_action = db.func.now()
+        character.last_action = datetime.now(timezone.utc)
         db.session.commit()
         serialized = CombatService._serialize_character(
             character,
@@ -14045,7 +14694,7 @@ class CombatService:
         character.action_points_current = max(0, character.action_points_current + action_points)
         character.movement_points_current = max(0, character.movement_points_current + movement_points)
         CombatService._release_invalid_grapples(location_id)
-        character.last_action = db.func.now()
+        character.last_action = datetime.now(timezone.utc)
         db.session.commit()
         return CombatService._serialize_character(character, current_turn_id=state.current_location_character_id)
 
@@ -14068,11 +14717,11 @@ class CombatService:
         if not target or target.location_id != location.id:
             CombatService._clear_gunpoint(character)
             raise ValidationError('The gunpoint target is no longer in this location')
-        if state.current_location_character_id != target.id:
-            raise ValidationError('This reaction is available only during the target turn')
-        if not CombatService._is_adjacent(character, target):
-            CombatService._clear_gunpoint(character)
-            raise ValidationError('The target is no longer adjacent')
+        if not CombatService._gunpoint_can_shoot(character, target, state, gunpoint):
+            if not CombatService._is_adjacent(character, target):
+                CombatService._clear_gunpoint(character)
+                raise ValidationError('The target is no longer adjacent')
+            raise ValidationError('Реакция доступна после действия цели. По цели без сознания можно стрелять в свой ход')
         if character.action_points_current < 1:
             raise ValidationError('Not enough action points')
 
@@ -14108,7 +14757,7 @@ class CombatService:
             'action_points': 1,
             'target_character_id': target.character_id,
             'target_zone': target_zone,
-            'target_distance': CombatService._character_distance(character,target),
+            'target_distance': min(1, CombatService._character_distance(character,target)),
             'hit_difficulty': 1,
             'automatic_firearm_hit': True,
             'shooting_disadvantage': False,
@@ -14148,7 +14797,7 @@ class CombatService:
         character.action_points_current -= 1
         character.character.data = data
         flag_modified(character.character, 'data')
-        character.last_action = db.func.now()
+        character.last_action = datetime.now(timezone.utc)
         CombatService._release_invalid_gunpoints(location.id)
         attack_details['noise'],attack_details['noise_targets']=CombatService._apply_fired_noise(location,character,weapon,[result],1)
         db.session.commit()
@@ -14217,8 +14866,14 @@ class CombatService:
         jump_origin=None,
         target_floor_level=None,
         automatic_aim=None,
+        shot_warning_threshold=None,
     ):
         deferred_request = snapshot_action_arguments(locals())
+        deferred_request.pop('shot_warning_threshold', None)
+        if shot_warning_threshold is not None and (
+            type(shot_warning_threshold) is not int or not 15 <= shot_warning_threshold <= 20
+        ):
+            raise ValidationError('Порог предупреждения должен быть целым числом от 15 до 20')
         from app.services.character_jump import balance_state
         location = CombatService._get_location(location_id)
         is_gm = CombatService._ensure_access(location, user_id)
@@ -14232,6 +14887,26 @@ class CombatService:
             raise NotFoundError("Character not found")
 
         character._trap_end_turn=False
+        if action_key in {'stealth_hide', 'stealth_enhance', 'stealth_search', 'stealth_speak', 'stealth_shout'}:
+            from app.services.character_stealth import operate
+            action = action_key.removeprefix('stealth_')
+            details = operate(location, user_id, character.id, action, sense=attribute_choice or 'visual')
+            return {'action':action_key, 'narrative_action':details,
+                    'character':CombatService._serialize_character(character, combat_state=state),
+                    'state':CombatService.get_state(location_id,user_id)}
+        if action_key in {'attack', 'aim', 'explosive_attack'}:
+            from app.services.character_stealth import hidden_from
+            additional = target_character_ids if isinstance(target_character_ids, (list, tuple)) else []
+            selected = tuple(identity for identity in (target_character_id, *additional)
+                             if type(identity) is int)
+            if selected and any(hidden_from(target, character) for target in LocationCharacter.query.filter(
+                LocationCharacter.location_id == location_id, LocationCharacter.character_id.in_(selected),
+            )):
+                raise ValidationError('Персонаж не обнаружен. Выберите видимую цель или стреляйте неприцельно по месту.')
+        if action_key=='must_do_it':
+            # Два окна не могут принять одно сохранённое решение дважды.
+            db.session.query(LobbyCharacter).filter_by(id=character.character_id).populate_existing().with_for_update().one()
+        CombatService._require_retry_decision(character,action_key)
         if action_key in {'scout_location','brigadier_refusal'}:
             if not CombatService._can_end_turn_for_character(character,user_id,is_gm=is_gm):raise PermissionDenied('Вы не управляете персонажем')
             CombatService.ensure_character_can_act(character)
@@ -14303,7 +14978,7 @@ class CombatService:
             from app.services.character_jump import prepare_jump,execute_jump,recover_balance
             details = (execute_jump(location,character,prepare_jump(location,character,target_x,target_y),0)
                 if action_key=='jump' else recover_balance(location,character,0))
-            character.last_action = db.func.now()
+            character.last_action = datetime.now(timezone.utc)
             db.session.commit()
             return {'character':CombatService._serialize_character(character),
                     'state':CombatService.get_state(location_id,user_id),'action':action_key,'jump':details}
@@ -14316,13 +14991,13 @@ class CombatService:
             from app.services.thrown_items import prepare as prepare_throw, execute as execute_throw, target_on_tile
             data = character.character.data if character.character and isinstance(character.character.data, dict) else {}
             plan = prepare_throw(location, character, data, item_path, item_id, target_x, target_y,
-                target_floor_level, attack_type)
+                target_floor_level)
             if target_on_tile(character, plan['target_x'], plan['target_y'], plan['floor_level']):
                 raise ValidationError('Для броска в персонажа начните бой')
             details = execute_throw(location, character, data, plan, 0)
             character.character.data = data
             flag_modified(character.character, 'data')
-            character.last_action = db.func.now()
+            character.last_action = datetime.now(timezone.utc)
             db.session.commit()
             return {'action': action_key, 'thrown_item': details,
                 'character': CombatService._serialize_character(character),
@@ -14334,6 +15009,16 @@ class CombatService:
             details=service(character,service_plan(character,weapon_index,item_path,equipment_slot,equipment_operation))
             details['action_points']=0;db.session.commit()
             return {'action':action_key,'narrative_action':details,'character':CombatService._serialize_character(character),'state':CombatService.get_state(location_id,user_id)}
+        if (not state or state.status != 'active') and action_key == 'bleeding_pressure':
+            if not CombatService._can_end_turn_for_character(character, user_id, is_gm=is_gm):
+                raise PermissionDenied('Вы не управляете этим персонажем')
+            CombatService.ensure_character_can_act(character)
+            data = character.character.data or {}
+            plan = CombatService._plan_bleeding_pressure(character, data, attribute_choice, payment, False)
+            result = CombatService._apply_bleeding_pressure(character, data, plan)
+            character.last_action = datetime.now(timezone.utc)
+            db.session.commit()
+            return {'action': action_key, 'narrative_action': result, 'state': CombatService.get_state(location_id, user_id)}
         if not state or state.status != 'active':
             raise ValidationError("Combat is not active")
 
@@ -14482,7 +15167,7 @@ class CombatService:
         if action_key=='throw_item':
             from app.services.thrown_items import prepare as prepare_throw
             thrown_details=prepare_throw(location,character,data,item_path,item_id,target_x,target_y,
-                target_floor_level,attack_type)
+                target_floor_level)
             special_action_cost=thrown_details['action_points']
         if action_key=='brigadier_order':
             from app.services.brigadier_order import prepare
@@ -14886,9 +15571,7 @@ class CombatService:
                 1,
                 base_difficulty - agility_bonus - melee_bonus + weapon_modifier-2*trait_count(data,'Живой щит'),
             )
-            from app.services.brigadier_order import boost_roll
-            _rolls,roll,order_bonus=boost_roll(data,[])
-            success = roll == 20 or (roll != 1 and roll+order_bonus >= difficulty)
+            unconscious = bool(CombatService._location_character_condition(target).get('unconscious'))
             special_action_cost = 3 if target_zone == 'head' else 2
             gunpoint_details = {
                 'target_location_character_id': target.id,
@@ -14898,9 +15581,9 @@ class CombatService:
                 'weapon_index': gunpoint_weapon_index,
                 'weapon_name': gunpoint_weapon.get('name'),
                 'round': current_round,
-                'roll': roll,
-                'difficulty': difficulty,
-                'success': success,
+                'target_last_action': CombatService._gunpoint_action_time(target),
+                'automatic': unconscious,
+                'difficulty': None if unconscious else difficulty,
                 'agility_bonus': agility_bonus,
                 'melee_bonus': melee_bonus,
                 'weapon_difficulty_modifier': weapon_modifier,
@@ -15050,6 +15733,15 @@ class CombatService:
                     )
 
             explosive_profile = CombatService._explosive_profile(explosive_item)
+            if source == 'hand' and explosive_item:
+                attributes = CombatService._template_attributes(explosive_item)
+                key = (explosive_profile or {}).get('key')
+                declared_key = attributes.get('explosive_key')
+                if (key in LAUNCHER_GRENADE_KEYS
+                        or (isinstance(declared_key, str) and declared_key in LAUNCHER_GRENADE_KEYS)
+                        or attributes.get('caliber') or explosive_item.get('caliber')
+                        or str(explosive_item.get('subcategory') or '').strip().casefold().startswith('подствольн')):
+                    raise ValidationError('Этот выстрел нельзя метнуть вручную')
             if not explosive_profile:
                 raise ValidationError("This explosive does not have a damage profile yet")
             controlled_explosive=(explosive_item.get('controllerState') or {}).get('kind') in {'remote_detonator','timer'}
@@ -15182,6 +15874,12 @@ class CombatService:
             if controlled_explosive:
                 explosive_details['controlled_item']=deepcopy(explosive_item)
                 explosive_details['airburst']=False
+        elif action_key == 'filter_recharge':
+            from app.services.equipment_care import plan_filter_recharge
+            filter_recharge_plan = plan_filter_recharge(data, item_path, attribute_choice, character.character.lobby_id)
+        elif action_key == 'bleeding_pressure':
+            pressure_plan = CombatService._plan_bleeding_pressure(character, data, attribute_choice, payment, True)
+            special_action_cost = pressure_plan['action_points']
         elif action_key=='prosthesis':
             from app.services.prostheses import plan
             equipment_action_details=plan(data,equipment_operation,equipment_slot,item_path)
@@ -15222,9 +15920,11 @@ class CombatService:
         elif action_key=='prepare_water':
             from app.services.burning import water_item
             from app.services.inventory_access import calculate_inventory_access
+            from app.services.held_items import switch_cost, validate_take
             water,_=water_item(data,item_path)
-            if not CombatService._has_usable_free_hand(character):raise ValidationError('Нет свободной руки для воды')
-            special_action_cost=max(1,int(calculate_inventory_access(data,item_path,water)['retrieval_action_points']))
+            water_hands = validate_take(data, character)
+            special_action_cost=max(1,int(calculate_inventory_access(data,item_path,water)['retrieval_action_points'])) + switch_cost(
+                data, water.get('id'), sides=water_hands, actor=character)
         elif action_key=='pour_water':
             from app.services.burning import water_item
             held=combat_meta.get('heldWaterItem') or {}
@@ -15284,7 +15984,12 @@ class CombatService:
                     'created_round': current_round,
                 }
             usage_profile = CombatService._must_do_usage_profile(data, state)
-            if usage_profile['remaining'] <= 0:
+            declined=isinstance(attribute_choice,dict) and attribute_choice.get('decline') is True
+            if retry.get('awaiting_decision') and (not isinstance(attribute_choice,dict) or attribute_choice.get('retry_id')!=retry.get('id')):
+                raise ConflictError('Решение о перебросе устарело; обновите состояние боя')
+            if declined and not retry.get('awaiting_decision'):
+                raise ValidationError('Нет ожидающего решения о перебросе')
+            if usage_profile['remaining'] <= 0 and not declined:
                 raise ValidationError(
                     "The Must Do It limit for this ten-minute interval has been reached"
                 )
@@ -15294,9 +15999,19 @@ class CombatService:
                 'will_bonus': usage_profile['will_bonus'],
                 'use_limit': usage_profile['limit'],
                 'uses_before': usage_profile['used'],
+                'declined':declined,
             }
             must_do_details.pop('attack_details', None)
-            if retry.get('kind') == 'attack':
+            must_do_details.pop('explosive_retry', None)
+            must_do_details.pop('failed_results', None)
+            must_do_details.pop('retry_shots', None)
+            if retry.get('kind')=='explosive':
+                stored=retry.get('explosive_retry') or {}
+                explosive_details=deepcopy(stored.get('failed' if declined else 'base'))
+                if not isinstance(explosive_details,dict):
+                    raise ValidationError('Бросок гранаты больше недоступен')
+                explosive_details['resume_failure']=True
+            elif retry.get('kind') == 'attack':
                 stored_attack = retry.get('attack_details')
                 if not isinstance(stored_attack, dict):
                     raise ValidationError("The failed attack can no longer be repeated")
@@ -15334,6 +16049,7 @@ class CombatService:
                 'current_minute': current_minute,
             }
         if action_key == 'recover_from_shock':
+            CombatService._discard_pending_stress(data)
             health = data.setdefault('health', {})
             pain_level = max(0, CombatService._coerce_int(health.get('painLevel'), 0))
             if pain_level >= 10:
@@ -15910,7 +16626,8 @@ class CombatService:
                 draw_grip=None
             else:
                 from app.services.weapon_grip import draw_plan
-                draw_grip=draw_plan(data,weapons[weapon_index],attribute_choice,extra_occupied=bool(character.grapple_target_id))
+                draw_grip=draw_plan(data,weapons[weapon_index],attribute_choice,
+                    extra_occupied=bool(character.grapple_target_id),replace_held=True)
                 if draw_grip:deferred_request['attribute_choice']='both_hands' if draw_grip['hands']==2 else draw_grip['hand']+'_hand'
             ergonomics_profile = CombatService._weapon_ergonomics_profile(
                 character,
@@ -15918,6 +16635,10 @@ class CombatService:
                 weapon_index,
             )
             draw_cost = ergonomics_profile['draw_action_points']
+            if draw_grip:
+                from app.services.held_items import SIDES, switch_cost
+                draw_sides = (draw_grip['hand'],) if draw_grip['hands'] == 1 else SIDES
+                draw_cost += switch_cost(data, sides=draw_sides, actor=character)
             special_action_cost = draw_cost
             draw_details = {
                 'weapon_index': weapon_index,
@@ -16150,6 +16871,9 @@ class CombatService:
                 if not target or target.id == character.id:
                     raise ValidationError("Target character not found")
                 melee_targets = [target]
+            from app.services.character_stealth import hidden_from
+            if any(hidden_from(target, character) for target in melee_targets):
+                raise ValidationError('Персонаж не обнаружен')
             weapon_index = CombatService._coerce_int(weapon_index, -1)
             weapon = {}
             if attack_type_key == 'unarmed':
@@ -16415,7 +17139,17 @@ class CombatService:
                 combat_meta, current_round, weapon_index, weapon, shots,data,
             )
             target_object = None
-            if target_x is not None or target_y is not None:
+            blind_position = None
+            if attribute_choice == 'blind_position' and not paired_fire:
+                if (fire_mode != 'unaimed' or target_character_id or target_object_id
+                        or type(target_x) is not int or type(target_y) is not int
+                        or not 0 <= target_x < location.grid_width or not 0 <= target_y < location.grid_height):
+                    raise ValidationError('Укажите клетку для неприцельного выстрела')
+                level = character.floor_level or 0 if target_floor_level is None else target_floor_level
+                if type(level) is not int:
+                    raise ValidationError('Укажите этаж выстрела')
+                blind_position = {'x':target_x, 'y':target_y, 'level':level}
+            elif target_x is not None or target_y is not None:
                 raise ValidationError('Для стрельбы по скрытой цели выберите укрытие, а не запомненную клетку')
             if fire_mode == 'suppression':
                 target_object = LocationObject.query.filter_by(
@@ -16434,6 +17168,9 @@ class CombatService:
                 ).all()
                 if len(targets) != len(target_character_ids):
                     raise ValidationError("Area fire target not found")
+                from app.services.character_stealth import hidden_from
+                if any(hidden_from(target, character) for target in targets):
+                    raise ValidationError('Одна из выбранных целей не обнаружена')
                 area_center_x = CombatService._coerce_int(area_center_x, -1)
                 area_center_y = CombatService._coerce_int(area_center_y, -1)
                 if not (
@@ -16449,7 +17186,7 @@ class CombatService:
                 if any(not CombatService._cover_analysis(location_id, character, target)['targetable']
                        for target in targets):
                     raise ValidationError('Одна из целей полностью закрыта укрытием и не видна стрелку')
-            elif not target_character_id:
+            elif not target_character_id and not blind_position:
                 target_object = LocationObject.query.filter_by(
                     id=target_object_id,
                     location_id=location_id,
@@ -16478,6 +17215,9 @@ class CombatService:
                 ).first()
                 if not range_target or range_target.id == character.id:
                     raise ValidationError("Target character not found")
+                from app.services.character_stealth import hidden_from
+                if hidden_from(range_target, character):
+                    raise ValidationError('Персонаж не обнаружен. Можно неприцельно выстрелить по месту.')
             target_distance = (
                 CombatService._character_distance(character,range_target)
                 if range_target
@@ -16489,7 +17229,10 @@ class CombatService:
                     if target_object else None
                 )
             )
-            if fire_mode == 'area':
+            if blind_position:
+                facing_target_x, facing_target_y = target_x, target_y
+                target_distance = math.hypot(character.pos_x - target_x, character.pos_y - target_y)
+            elif fire_mode == 'area':
                 facing_target_x, facing_target_y = area_center_x, area_center_y
             elif target_object:
                 facing_target_x, facing_target_y = target_object.tile_x, target_object.tile_y
@@ -16686,6 +17429,9 @@ class CombatService:
                 weapon_accuracy+=worn_rule(data,'supported_accuracy')
             attack_details['weapon_accuracy']=weapon_accuracy
             attack_details['module_conditional_accuracy']=module_accuracy
+            if blind_position:
+                attack_details['blind_position'] = blind_position
+                attack_details['shooting_disadvantage'] = attack_details['base_shooting_disadvantage'] = True
             hit_difficulty = 12 - shooting_bonus - weapon_accuracy
             weather=weather_at(location,character)
             hit_difficulty-=weather['accuracy']
@@ -16761,15 +17507,9 @@ class CombatService:
                 hit_difficulty += cover_analysis.get('accuracy_penalty', 0)
                 if range_target.grapple_live_shield and range_target.grapple_target_id:
                     live_shield = CombatService._live_shield_target(range_target)
-                    live_shield_zones = [
-                        zone for zone in HIT_ZONES if zone != 'head'
-                    ]
                     cover_analysis.update({
                         'grade': 'three_quarters',
-                        'blocked_zones': list(dict.fromkeys(
-                            list(cover_analysis.get('blocked_zones') or [])
-                            + live_shield_zones
-                        )),
+                        'blocked_zones': CombatService._aimed_blocked_zones(range_target, cover_analysis),
                         'accuracy_penalty': 0,
                         'disadvantage': False,
                         'targetable': True,
@@ -16832,6 +17572,22 @@ class CombatService:
                 attack_details=prepare_firearm(weapon_index,shot_count,action_points,volley_count,target_character_ids,area_center_x,area_center_y)
             single_fire=fire_mode in {'unaimed','rapid','aimed'}
 
+        if shot_warning_threshold is not None:
+            difficulty = None
+            if action_key == 'attack' and fire_mode and not attack_details.get('direct_cover_attack') and fire_mode != 'suppression':
+                target_ids = target_character_ids if fire_mode == 'area' else [target_character_id]
+                targets = [LocationCharacter.query.filter_by(location_id=location_id, character_id=target_id).first()
+                           for target_id in (target_ids or [])]
+                difficulty = CombatService._unconfirmed_shot_difficulty(
+                    character, data, prepared_attacks or [attack_details], [target for target in targets if target],
+                )
+            elif explosive_details and explosive_details['source'] in {'weapon', 'underbarrel'}:
+                from app.services.brigadier_order import ROLL_BONUS
+                order = combat_meta.get('brigadierOrder')
+                difficulty = explosive_details['difficulty'] - (ROLL_BONUS if order else 0)
+            if difficulty is not None and difficulty >= shot_warning_threshold:
+                raise ShotDifficultyWarning(difficulty)
+
         if action_key == 'convert_free_action_to_movement':
             gain = max(0, DEFAULT_CONVERSION_BASE - CombatService._movement_penalty(character))
             if character.free_actions_current >= 1:
@@ -16880,7 +17636,7 @@ class CombatService:
                 combat_meta.pop('completedPendingActionId', None)
                 character.character.data = data
                 flag_modified(character.character, 'data')
-                character.last_action = db.func.now()
+                character.last_action = datetime.now(timezone.utc)
                 db.session.commit()
                 if CombatService._has_free_actions_or_movement(character):
                     combat_payload = CombatService._serialize_state(location, state)
@@ -16937,10 +17693,15 @@ class CombatService:
                     from app.services.weapon_grip import take_secondary
                     take_secondary(character,weapon_index)
                 else:
-                    CombatService._set_active_weapon(character, weapon_index)
                     if draw_details.get('grip'):
-                        meta=character.character.data.setdefault('health',{}).setdefault('combatMeta',{})
-                        meta.update(weaponGripHands=draw_details['grip']['hands'],weaponPrimaryHand=draw_details['grip']['hand'])
+                        from app.services.held_items import draw_weapon
+                        side = draw_details['grip']['hand']
+                        sides = (side,) if draw_details['grip']['hands'] == 1 else (side, 'left' if side == 'right' else 'right')
+                        draw_weapon(data, weapon_index, sides, [character], actor=character)
+                        character.character.data = data
+                        flag_modified(character.character, 'data')
+                    else:
+                        CombatService._set_active_weapon(character, weapon_index)
                 data = character.character.data
                 health=data.setdefault('health',{})
                 combat_meta=health.setdefault('combatMeta',{})
@@ -16964,6 +17725,12 @@ class CombatService:
                 character.character.data = data
                 flag_modified(character.character, 'data')
             if action_key == 'mutant_jump' and mutant_action_details:
+                if CombatService._mutant_profile_name(data) in {'Жмурка', 'Матерая Жмурка'}:
+                    origin = CombatService.physical_position(character)
+                    mutant_action_details['origin'] = {
+                        'x': character.pos_x, 'y': character.pos_y,
+                        'height': origin['height'], 'level': origin['floor_level'],
+                    }
                 character.pos_x = mutant_action_details['target_x']
                 character.pos_y = mutant_action_details['target_y']
                 character.cover_object_id = None
@@ -17194,7 +17961,8 @@ class CombatService:
                             ignore_live_shield=True,
                         )
                     else:
-                        zone = CombatService._random_hit_zone(random.randint(1, 20))
+                        zone_roll=random.randint(1,20)
+                        zone = CombatService._random_hit_zone(zone_roll)
                         target_data = (
                             target.character.data
                             if target.character and isinstance(target.character.data, dict)
@@ -17217,6 +17985,7 @@ class CombatService:
                         )
                         attack_result.update({
                             'zone': zone,
+                            'zone_roll':zone_roll,
                             'base_damage': base_damage,
                             'damage': final_damage,
                             'protection': protection,
@@ -17435,6 +18204,14 @@ class CombatService:
                 character.character.data = data
                 flag_modified(character.character, 'data')
             if action_key == 'place_gunpoint' and gunpoint_details:
+                difficulty = gunpoint_details['difficulty']
+                roll = None
+                success = gunpoint_details['automatic']
+                if not success:
+                    from app.services.brigadier_order import boost_roll
+                    _, roll, order_bonus = boost_roll(data, [])
+                    success = roll == 20 or (roll != 1 and roll + order_bonus >= difficulty)
+                gunpoint_details.update(roll=roll, success=success)
                 combat_meta.pop('gunpoint', None)
                 if gunpoint_details['success']:
                     combat_meta.pop('gunpointFailedRound', None)
@@ -17447,6 +18224,7 @@ class CombatService:
                             'target_zone',
                             'weapon_index',
                             'weapon_name',
+                            'target_last_action',
                             'round',
                         )
                     }
@@ -17493,6 +18271,7 @@ class CombatService:
                         roll_bonus=CombatService._coerce_int((help_bonus or {}).get('roll_bonus'),0),
                         weather=weather_at(location,character),
                         jammed_by=for_actor(character),
+                        actor=character,
                     )
                     if help_bonus:
                         narrative_action_details['help'] = help_bonus
@@ -17521,20 +18300,23 @@ class CombatService:
                     flag_modified(character.character, 'data')
             if action_key == 'must_do_it' and must_do_details:
                 usage_profile = CombatService._must_do_usage_profile(data, state)
-                usage_profile['usage']['used'] = usage_profile['used'] + 1
-                CombatService.apply_stress_trigger(
-                    character, 1, trigger='must_do_it', check_manifestation=False,
-                )
-                must_do_details['uses_used'] = usage_profile['used'] + 1
+                spent=0 if must_do_details.get('declined') else 1
+                usage_profile['usage']['used'] = usage_profile['used'] + spent
+                if spent:
+                    CombatService.apply_stress_trigger(
+                        character, 1, trigger='must_do_it', check_manifestation=False,
+                    )
+                must_do_details['uses_used'] = usage_profile['used'] + spent
                 must_do_details['uses_remaining'] = max(
-                    0, usage_profile['limit'] - usage_profile['used'] - 1,
+                    0, usage_profile['limit'] - usage_profile['used'] - spent,
                 )
                 combat_meta.pop('mustDoRetry', None)
-                if must_do_details.get('kind') != 'attack':
+                if must_do_details.get('kind') not in {'attack','explosive'}:
                     check = CombatService._narrative_skill_check(
                         data, must_do_details['skill_path'],
                         darkness=CombatService._is_dark_at_character(location, character),
                         weather=weather_at(location,character),
+                        actor=character,
                     )
                     check['difficulty'] = CombatService._coerce_int(
                         must_do_details['difficulty'], 1,
@@ -17691,6 +18473,14 @@ class CombatService:
             from app.services.artifact_special import execute as execute_artifact
             narrative_action_details=execute_artifact(character,data,attribute_choice,user_id,state)
             character.character.data=data;flag_modified(character.character,'data')
+        if action_key == 'filter_recharge':
+            from app.services.equipment_care import apply_filter_recharge
+            charges, outcome = apply_filter_recharge(data, filter_recharge_plan)
+            narrative_action_details = {'name': outcome, 'charges': charges, 'action_points': action['action_points']}
+            character.character.data = data
+            flag_modified(character.character, 'data')
+        if action_key == 'bleeding_pressure':
+            narrative_action_details = CombatService._apply_bleeding_pressure(character, data, pressure_plan)
         if action_key=='pda_access':
             from app.services.pda_access import execute as execute_access
             narrative_action_details=execute_access(character,data,attribute_choice,user_id,state)
@@ -17705,9 +18495,12 @@ class CombatService:
             character.character.data=data;flag_modified(character.character,'data')
         if action_key=='prepare_water':
             from app.services.burning import water_item
+            from app.services.held_items import stow_for_switch, stow_weapons
             water,litres=water_item(data,item_path)
             water.setdefault('id',uuid.uuid4().hex)
-            combat_meta['heldWaterItem']={'id':water['id'],'path':list(item_path),'litres':litres,'name':water.get('name','Вода')}
+            stow_for_switch(data, water['id'], sides=water_hands, actor=character)
+            stow_weapons(data, [character], sides=water_hands, actor=character)
+            combat_meta['heldWaterItem']={'id':water['id'],'path':list(item_path),'litres':litres,'name':water.get('name','Вода'),'hand':water_hands[0]}
             character.character.data=data;flag_modified(character.character,'data')
             narrative_action_details={'name':f'Вода взята в руку: {litres:g} л','action_points':special_action_cost,'roll_required':False}
         elif action_key=='pour_water':
@@ -17738,159 +18531,116 @@ class CombatService:
             flag_modified(character.character,'data')
             CombatService._sync_location_effects_from_character(character)
         if explosive_details:
-            combat_meta.pop('grenadirMustExplode',None)
-            explosive_details['profile']['source_character_id']=character.character_id
-            source = explosive_details['source']
-            # Броски выполняются только после полной оплаты, в том числе многоходовой.
-            if source=='hand' and explosive_details['fuse_mode']=='delay':
-                check=CombatService._narrative_skill_check(data,'skills.other.tactics',
-                    advantage=CombatService._consume_help_advantage(character,'skills.other.tactics'))
-                check.update(difficulty=13,success=check['total']>=13)
-                CombatService._apply_stress_check_consequences(data,'skills.other.tactics',check['success'])
-                original=explosive_details['profile'].get('fuse','instant')
-                if check['success']:
-                    explosive_details['profile']['fuse']={'round':'turn_end','turn_end':'instant'}.get(original,original)
-                explosive_details['delay_check']=check
-                explosive_details['original_fuse']=original
-                explosive_details['delay_attempted']=True
-            disadvantage=explosive_details['disadvantage']
-            from app.services.brigadier_order import boost_roll
-            rolls,roll,order_bonus=boost_roll(data,[],disadvantage=disadvantage)
-            difficulty=explosive_details['difficulty']
-            success=(roll+order_bonus>=difficulty if source=='hand' else roll==20 or (roll!=1 and roll+order_bonus>=difficulty))
-            failure=0 if success else max(1 if source!='hand' else 0,difficulty-roll-order_bonus)
-            explosive_details.update(rolls=rolls,roll=roll,success=success,failure=failure)
-            if not success:
-                impact = explosive_details['impact']
-                scatter_limit = failure
-                if source != 'hand':
-                    scatter_limit = min(failure, CombatService._point_distance(
-                        character.pos_x, character.pos_y, impact['x'], impact['y']))
-                x,y=CombatService._scatter_point(explosive_details['impact']['x'],explosive_details['impact']['y'],
-                    scatter_limit,location.grid_width,location.grid_height,location=location,floor_level=explosive_details['floor_level'])
-                explosive_details['impact']={'x':x,'y':y}
-            if source=='hand' and roll==1 and background_is(data,'Глаз-Алмаз'):
-                dx=explosive_details['target']['x']-character.pos_x;dy=explosive_details['target']['y']-character.pos_y
-                length=math.hypot(dx,dy)
-                if length<=1e-9:dx,dy,length=character.facing_x or 1,character.facing_y or 0,1
-                explosive_details['impact']={'x':character.pos_x+dx/length,'y':character.pos_y+dy/length}
-                explosive_details['floor_level']=character.floor_level or 0;explosive_details['airburst']=False
-                explosive_details['diamond_fumble']=True;explosive_details['success']=False
-                profile=explosive_details['profile'];profile['fuse']='instant'
-                for key in ('fragment','blast_base','blast_falloff'):
-                    if key in profile:profile[key]*=.5
-                if profile.get('radial_damage'):
-                    for key in ('fragments','blast'):profile['radial_damage'][key]=[value*.5 for value in profile['radial_damage'][key]]
-                if profile.get('effect') in {'gas','fire','smoke','smoke_growing'} or profile.get('area_effect'):
-                    profile['half_duration']=True
-                    for key in ('burn_rounds','direct_burn_rounds','incendiary_rounds'):
-                        if profile.get(key):profile[key]=max(1,math.floor(profile[key]/2))
-            if not explosive_details.get('airburst'):
-                from app.services.explosion_geometry import landing_level
-                landed=landing_level(location,LocationObject.query.filter_by(location_id=location_id).all(),
-                    explosive_details['impact']['x'],explosive_details['impact']['y'],explosive_details['floor_level'])
-                if landed is not None:explosive_details['floor_level']=landed
-            if source == 'weapon':
-                explosive_details['shots_fired_this_round'] = CombatService._record_weapon_shots(
-                    combat_meta,
-                    current_round,
-                    explosive_details['weapon_index'],
-                    1,
-                )
-            thrown_bomb=None
-            if source=='hand' and explosive_details['profile'].get('contact_chance'):
-                thrown_bomb=deepcopy(CombatService._inventory_item_at_path(data,item_path))
-            if source == 'hand':
-                CombatService._take_inventory_item(data, item_path, 1)
-            elif source == 'underbarrel':
-                explosive_module['loaded'] = False
-                explosive_module['loadedGrenade'] = None
+            if not explosive_details.get("resume_failure"):
+                combat_meta.pop('grenadirMustExplode',None)
+                explosive_details['profile']['source_character_id']=character.character_id
+                source = explosive_details['source']
+                # Броски выполняются только после полной оплаты, в том числе многоходовой.
+                if source=='hand' and explosive_details['fuse_mode']=='delay':
+                    check=CombatService._narrative_skill_check(data,'skills.other.tactics',
+                        advantage=CombatService._consume_help_advantage(character,'skills.other.tactics'))
+                    check.update(difficulty=13,success=check['total']>=13)
+                    CombatService._apply_stress_check_consequences(data,'skills.other.tactics',check['success'])
+                    original=explosive_details['profile'].get('fuse','instant')
+                    if check['success']:
+                        explosive_details['profile']['fuse']={'round':'turn_end','turn_end':'instant'}.get(original,original)
+                    explosive_details['delay_check']=check
+                    explosive_details['original_fuse']=original
+                    explosive_details['delay_attempted']=True
+                retry_base=deepcopy(explosive_details)
+                CombatService._roll_explosive_impact(character,data,location,explosive_details)
+                if source == 'weapon':
+                    explosive_details['shots_fired_this_round'] = CombatService._record_weapon_shots(
+                        combat_meta,
+                        current_round,
+                        explosive_details['weapon_index'],
+                        1,
+                    )
+                thrown_bomb=None
+                if source=='hand' and explosive_details['profile'].get('contact_chance'):
+                    thrown_bomb=deepcopy(CombatService._inventory_item_at_path(data,item_path))
+                if source == 'hand':
+                    CombatService._take_inventory_item(data, item_path, 1)
+                    from app.services.character_stealth import emit_sound
+                    emit_sound(character, 4, activity_bonus=2)
+                elif source == 'underbarrel':
+                    explosive_module['loaded'] = False
+                    explosive_module['loadedGrenade'] = None
+                else:
+                    CombatService._consume_weapon_ammo(explosive_weapon, 1)
+                    explosive_details['weapon_wear'] = CombatService._weapon_use_wear(
+                        explosive_weapon,
+                        fire_mode='unaimed' if explosive_details['fire_mode'] == 'unaimed' else 'aimed',
+                        shot_count=1,
+                        ammo_profile=explosive_details['profile'],
+                    )
+                    explosive_details['weapon_jam'] = CombatService._roll_character_weapon_jam(
+                        data,explosive_weapon,
+                        explosive_details.get('roll'),
+                    )
+                usage=CombatService._must_do_usage_profile(data,state)
+                if not explosive_details['success'] and usage['remaining']>0 and not CombatService._is_mutant_character(data):
+                    combat_meta['mustDoRetry']={'id':uuid.uuid4().hex,'kind':'explosive',
+                        'name':'Повторить бросок: '+explosive_details['item_name'],'awaiting_decision':True,
+                        'created_round':current_round,'difficulty':explosive_details['difficulty'],
+                        'uses_remaining':usage['remaining'],'use_limit':usage['limit'],
+                        'explosive_retry':{'base':retry_base,'failed':deepcopy(explosive_details),'thrown_bomb':thrown_bomb}}
+                    explosive_details.update(awaiting_retry=True,detonated=False)
+                else:
+                    CombatService._apply_explosive_outcome(character,location,state,explosive_details,current_round,thrown_bomb)
+                explosive_details['action_points'] = special_action_cost
+                if source in {'weapon','underbarrel'}:
+                    from app.services.character_stealth import shot_sound
+                    from app.services.noise import apply as apply_noise
+
+                    volume = CombatService._coerce_float(CombatService._template_attributes(explosive_weapon).get(
+                        'noise', explosive_weapon.get('noise', 0)), 0)
+                    shot_sound(character, volume)
+                    explosive_details['noise_targets'] = apply_noise(
+                        location, character.pos_x, character.pos_y, character.floor_level or 0, volume,
+                    )
+                latest=character.character.data
+                if latest is not data and isinstance(latest,dict) and isinstance(latest.get('health'),dict):data['health']=latest['health']
+                character.character.data = data
+                flag_modified(character.character, 'data')
+                CombatService._clear_aim(character)
             else:
-                CombatService._consume_weapon_ammo(explosive_weapon, 1)
-                explosive_details['weapon_wear'] = CombatService._weapon_use_wear(
-                    explosive_weapon,
-                    fire_mode='unaimed' if explosive_details['fire_mode'] == 'unaimed' else 'aimed',
-                    shot_count=1,
-                    ammo_profile=explosive_details['profile'],
-                )
-                explosive_details['weapon_jam'] = CombatService._roll_character_weapon_jam(
-                    data,explosive_weapon,
-                    explosive_details.get('roll'),
-                )
-            fuse = str(explosive_details['profile'].get('fuse') or 'instant')
-            controlled_item=explosive_details.get('controlled_item')
-            contact=explosive_details['profile'].get('contact_chance')
-            if contact and not explosive_details.get('diamond_fumble'):
-                roll=random.randint(1,100);explosive_details['contact_roll']=roll
-                explosive_details['dud']=roll>contact
-                if roll<=contact:fuse='instant';controlled_item=None
-            if explosive_details.get('dud'):
-                from app.services.improvised_explosives import ground
-                obj=ground(location_id,explosive_details['impact']['x'],explosive_details['impact']['y'],
-                    explosive_details['floor_level'],controlled_item or thrown_bomb)
-                explosive_details.update(ground_object_id=obj.id,ground_object_event='created',detonated=False)
-            elif controlled_item and not explosive_details.get('diamond_fumble'):
-                controlled_item['quantity']=1
-                controlled_item['controllerState']['explosive_profiles']=[deepcopy(explosive_details['profile'])]
-                obj=LocationObject(location_id=location_id,name=controlled_item.get('name') or 'Заряд',type='ground_item',
-                    tile_x=explosive_details['impact']['x'],tile_y=explosive_details['impact']['y'],properties={
-                        'contents':[controlled_item],'is_ground_item':True,'passable':True,
-                        'level':explosive_details['floor_level'],'floor_level':explosive_details['floor_level'],'interactions':['open_container']})
-                db.session.add(obj);db.session.flush()
-                explosive_details.update(ground_object_id=obj.id,ground_object_event='created',detonated=False)
-            elif fuse == 'instant':
-                explosive_details['explosion'] = CombatService.resolve_explosion(
-                    location_id,
-                    explosive_details['impact']['x'],
-                    explosive_details['impact']['y'],
-                    explosive_details['profile'],
-                    round_number=current_round,
-                    **({'floor_level':explosive_details['floor_level']} if explosive_details['floor_level'] else {}),
-                )
-                area = explosive_details['explosion'].get('area')
-                if isinstance(area, dict):
-                    areas = list(state.area_effects or [])
-                    areas.append(area)
-                    state.area_effects = areas
-                explosive_details['detonated'] = not explosive_details['explosion'].get('awaiting_gm',False)
-            else:
-                event = {
-                    'id': uuid.uuid4().hex,
-                    'item_name': explosive_details['item_name'],
-                    'x': explosive_details['impact']['x'],
-                    'y': explosive_details['impact']['y'],
-                    **({'floor_level':explosive_details['floor_level']} if explosive_details['floor_level'] else {}),
-                    'profile': explosive_details['profile'],
-                    'actor_id': character.id,
-                    'trigger': 'short_fuse' if fuse == 'turn_end' else 'actor_turn_start',
-                    'round': current_round + (1 if fuse == 'round' else 0),
-                }
-                if fuse=='turn_end':
-                    from app.services.grenade_reaction import prepare_event
-                    prepare_event(state,event)
-                pending = list(state.pending_explosives or [])
-                pending.append(event)
-                state.pending_explosives = pending
-                explosive_details['pending'] = {
-                    'id': event['id'],
-                    'trigger': event['trigger'],
-                    'round': event['round'],
-                }
-                explosive_details['detonated'] = False
-            explosive_details['action_points'] = special_action_cost
-            if source in {'weapon','underbarrel'}:
-                from app.services.noise import apply as apply_noise
-                explosive_details['noise_targets']=apply_noise(location,character.pos_x,character.pos_y,character.floor_level or 0,
-                    CombatService._template_attributes(explosive_weapon).get('noise',explosive_weapon.get('noise',0)))
-            latest=character.character.data
-            if latest is not data and isinstance(latest,dict) and isinstance(latest.get('health'),dict):data['health']=latest['health']
-            character.character.data = data
-            flag_modified(character.character, 'data')
-            CombatService._clear_aim(character)
+                if not must_do_details.get('declined'):
+                    CombatService._roll_explosive_impact(character,data,location,explosive_details)
+                    if explosive_details['source']=='weapon':
+                        weapons=data.get('weapons') or []
+                        index=explosive_details.get('weapon_index',-1)
+                        original_jam=(retry.get('explosive_retry',{}).get('failed') or {}).get('weapon_jam') or {}
+                        replaced=[original_jam] if original_jam.get('id') else []
+                        if 0<=index<len(weapons):
+                            explosive_details['weapon_jam']=CombatService._replace_must_do_weapon_jams(
+                                weapons[index],replaced,explosive_details['roll'],character_data=data)
+                    must_do_details['check']={'roll':explosive_details['roll'],'rolls':explosive_details['rolls'],
+                        'total':explosive_details['total'],'difficulty':explosive_details['difficulty'],
+                        'success':explosive_details['success']}
+                    if not explosive_details['success']:
+                        must_do_details['stress_manifestation']=CombatService.apply_stress_trigger(
+                            character,0,trigger='must_do_it_failure',force_manifest=True)
+                CombatService._apply_explosive_outcome(character,location,state,explosive_details,current_round,
+                    retry.get('explosive_retry',{}).get('thrown_bomb'))
+                character.character.data=data
+                flag_modified(character.character,'data')
 
         def resolve_prepared_attack(attack_details):
             resolved_hits=[]
-            if action_key == 'attack':
+            if not attack_details.get('melee'):
+                attack_details['_defer_miss_consequences']=True
+            if action_key=='must_do_it' and must_do_details.get('declined'):
+                from app.services.missed_shots import resolve
+                resolved_hits=deepcopy(retry.get('failed_results') or [])
+                resolve(character,attack_details,resolved_hits,retry.get('retry_shots'))
+                attack_details['results']=resolved_hits
+                attack_details['damage_total']=sum(hit.get('combined_damage',hit.get('damage',0)) for hit in resolved_hits)
+                return attack_details
+            if action_key=='must_do_it' and retry.get('retry_shots'):
+                from app.services.missed_shots import reroll
+                return reroll(character,attack_details,retry,must_do_details)
+            if action_key == 'attack' and not prepared_attacks:
                 # A retry belongs only to the most recent failed check. A new
                 # attack replaces the previous opportunity even when it hits.
                 combat_meta.pop('mustDoRetry', None)
@@ -18036,6 +18786,25 @@ class CombatService:
                         attack_details['weapon_jams'] = cover_jams
                         attack_details['weapon_jam'] = cover_jams[-1] if cover_jams else None
                         attack_details['stopped_by_jam'] = len(resolved_hits) < requested_shots
+                elif attack_details.get('blind_position'):
+                    point = attack_details['blind_position']
+                    from types import SimpleNamespace
+                    endpoint = SimpleNamespace(pos_x=point['x'], pos_y=point['y'], floor_level=point['level'], posture='standing')
+                    obstruction = CombatService._cover_analysis(location_id, character, endpoint,
+                                                               point_height=1)['zones'].get('point')
+                    if obstruction and (obstruction.get('object_id') or obstruction.get('terrain')):
+                        attack_details['blind_obstruction'] = obstruction
+                        attack_details['blind_distance_beyond'] = math.hypot(character.pos_x-point['x'], character.pos_y-point['y']) * (
+                            1 - obstruction.get('exit_factor', obstruction['distance_factor'])
+                        )
+                    actors = CombatService._unique_location_characters(LocationCharacter.query.filter_by(
+                        location_id=location_id, floor_level=point['level'],
+                    ).order_by(LocationCharacter.id).all())
+                    target = next((candidate for candidate in actors if candidate.id != character.id
+                                   and math.floor(candidate.pos_x) == point['x']
+                                   and math.floor(candidate.pos_y) == point['y']), None)
+                    if target:
+                        targets = [target]
                 elif fire_mode == 'area':
                     targets = [
                         LocationCharacter.query.filter_by(
@@ -18146,6 +18915,13 @@ class CombatService:
                             single_fire and attack_details['shot_count'] > 1
                         ),
                     ))
+            retry_shots=[]
+            for index,hit in enumerate(resolved_hits):
+                saved=hit.pop('_retry_shot',None)
+                if saved is not None:
+                    saved['shot_number']=hit.get('shot_number',index+1)
+                    saved['jam']=deepcopy(hit.get('weapon_jam_after_shot') or {})
+                    retry_shots.append(saved)
             attack_details['results'] = resolved_hits
             attack_details['hits'] = sum(1 for item in resolved_hits if item.get('hit'))
             if fire_mode and not attack_details.get('must_do_retry'):
@@ -18169,13 +18945,15 @@ class CombatService:
                 item.get('combined_damage', item.get('damage', 0))
                 for item in resolved_hits
             )
+            blind_without_target = attack_details.get('blind_position') and not any(
+                item.get('target_character_id') for item in resolved_hits
+            )
             if (
                 action_key == 'attack'
                 and not CombatService._is_mutant_character(data)
                 and resolved_hits
-                and not any(
-                item.get('hit') for item in resolved_hits
-                )
+                and not blind_without_target
+                and (retry_shots or not any(item.get('hit') for item in resolved_hits))
             ):
                 retryable_attack = bool(
                     (
@@ -18220,6 +18998,10 @@ class CombatService:
                     ))
                     combat_meta['mustDoRetry'] = {
                         'kind': 'attack',
+                        'id':uuid.uuid4().hex,
+                        'awaiting_decision':not attack_details.get('melee') and usage_profile['remaining']>0,
+                        'failed_results':deepcopy([hit for hit in resolved_hits if not hit.get('hit')]),
+                        'retry_shots':retry_shots,
                         'name': (
                             f"Повторить атаку по {target_names}"
                             if target_names else 'Повторить атаку'
@@ -18232,6 +19014,12 @@ class CombatService:
                         'uses_remaining': usage_profile['remaining'],
                         'attack_details': retry_attack_details,
                     }
+                    attack_details['awaiting_retry']=combat_meta['mustDoRetry']['awaiting_decision']
+            if (not blind_without_target and not attack_details.get('melee')
+                    and not (combat_meta.get('mustDoRetry') or {}).get('awaiting_decision')):
+                from app.services.missed_shots import resolve
+                resolve(character,attack_details,resolved_hits,retry_shots)
+                attack_details['damage_total']=sum(hit.get('combined_damage',hit.get('damage',0)) for hit in resolved_hits)
             if action_key == 'attack':
                 character.character.data = data
                 flag_modified(character.character, 'data')
@@ -18348,12 +19136,24 @@ class CombatService:
         secondary_explosions=[]
         if attack_details:
             if prepared_attacks:
-                resolved=[resolve_prepared_attack(details) for details in prepared_attacks]
+                combat_meta.pop('mustDoRetry',None)
+                resolved=[];failed_attacks=[];previous_retry_id=None
+                for details in prepared_attacks:
+                    resolved.append(resolve_prepared_attack(details))
+                    candidate=combat_meta.get('mustDoRetry') or {}
+                    if candidate.get('awaiting_decision') and candidate.get('id')!=previous_retry_id:
+                        failed_attacks.append(deepcopy(candidate));previous_retry_id=candidate['id']
+                if failed_attacks:
+                    combined=failed_attacks[0]
+                    combined['retry_shots']=[shot for attempt in failed_attacks for shot in attempt.get('retry_shots',[])]
+                    combined['failed_results']=[hit for attempt in failed_attacks for hit in attempt.get('failed_results',[])]
+                    combat_meta['mustDoRetry']=combined
                 results=[{**hit,'weapon_index':details['weapon_index']} for details in resolved for hit in details.get('results') or []]
                 attack_details={**resolved[0],'paired_fire':True,'paired_attacks':resolved,'results':results,
                     'action_points':special_action_cost,'hits':sum(bool(hit.get('hit')) for hit in results),
                     'shot_count':sum(details.get('shot_count',0) for details in resolved),
                     'damage_total':sum(details.get('damage_total',0) for details in resolved)}
+                attack_details['awaiting_retry']=bool((combat_meta.get('mustDoRetry') or {}).get('awaiting_decision'))
             else:attack_details=resolve_prepared_attack(attack_details)
 
         if character.cover_object_id and character.cover_object_id!=(combat_meta.get('sniperOldCover') or {}).get('id'):
@@ -18378,7 +19178,14 @@ class CombatService:
         if attack_details:
             from app.services.improvised_explosives import resolve_pending
             secondary_explosions=resolve_pending(attack_details,current_round)
-        character.last_action = db.func.now()
+            if any(shot.get('ground_object_event') == 'deleted' for shot in attack_details.get('results') or ()):
+                from app.services.character_stealth import refresh_geometry
+                refresh_geometry(location_id)
+        if action_key in {'change_posture', 'change_facing', 'jump', 'mutant_jump', 'escape_anomaly'}:
+            from app.services.character_stealth import check_after_motion
+            check_after_motion(character, moved=action_key in {'jump', 'mutant_jump', 'escape_anomaly'},
+                               previous_posture=(posture_details or {}).get('from'))
+        character.last_action = datetime.now(timezone.utc)
         db.session.commit()
         if getattr(character,'_trap_end_turn',False) and state.current_location_character_id==character.id:
             CombatService.end_turn(location_id,user_id,location_character_id=character.id)
@@ -18562,7 +19369,7 @@ class CombatService:
                 anomalies = CombatService._anomalies_at_tile(location,character.pos_x,character.pos_y,floor_level=character.floor_level)
                 if anomalies:
                     CombatService._enter_anomaly(character,anomalies[0],max(1,state.round_number or 1),previous_position=previous_position)
-            character.last_action = db.func.now()
+            character.last_action = datetime.now(timezone.utc)
             CombatService._apply_periodic_health_effects(character,phase='movement_end')
             CombatService._sync_location_effects_from_character(character)
             CombatService._release_invalid_gunpoints(location_id)
@@ -18627,7 +19434,7 @@ class CombatService:
                     location, character, previous_position,
                 )
             CombatService._clear_aim(character)
-            character.last_action = db.func.now()
+            character.last_action = datetime.now(timezone.utc)
             CombatService._apply_periodic_health_effects(character, phase='movement_end')
             CombatService._sync_location_effects_from_character(character)
             CombatService._release_invalid_gunpoints(location_id)
@@ -18898,6 +19705,7 @@ class CombatService:
         if state and state.status=='active':
             record_approach(character,path,cost,mode=movement_mode,climb_payment=climb_payment)
         previous_x, previous_y = character.pos_x, character.pos_y
+        previous_floor = character.floor_level or 0
         transported_plan = move_plan(character, path)
         from app.services.pda_access import check_route as check_pda_route
         check_pda_route(character,path)
@@ -18976,17 +19784,25 @@ class CombatService:
             location_id, character, path_tiles, state,
         )
         CombatService._refresh_ugly_appearance_penalties(location_id)
-        character.last_action = db.func.now()
+        character.last_action = datetime.now(timezone.utc)
         CombatService._apply_periodic_health_effects(character, phase='movement_end')
         CombatService._sync_location_effects_from_character(character)
-        CombatService._release_invalid_gunpoints(location_id)
+        CombatService._release_invalid_gunpoints(
+            location_id, state=state, movement=(character.id, previous_x, previous_y, previous_floor),
+        )
         from app.services.traps import after_move
         after_move(character,path,state)
+        from app.services.character_stealth import check_after_motion, movement_sound
+        check_after_motion(character, moved=True, surfaces=path.get('surfaces') or (),
+                           origin=(previous_x, previous_y, previous_floor))
+        if len(path_tiles) > 1:
+            movement_sound(character, character._movement_mode, path.get('surfaces') or ())
         db.session.commit()
 
         state_payload = (
             CombatService._serialize_state(location, state) if state else
-            CombatService._movement_idle_snapshot(location_id, user_id, anomaly_changed or transported_body)
+            CombatService._movement_idle_snapshot(location_id, user_id, anomaly_changed or transported_body
+                                                   or getattr(character, '_stealth_changed', False))
         )
         if getattr(character,'_trap_end_turn',False) and state and state.status=='active' and state.current_location_character_id==character.id:
             state_payload=CombatService.end_turn(location_id,user_id,location_character_id=character.id)
@@ -19019,6 +19835,7 @@ class CombatService:
 
         from app.services.sniper_trauma import require_resolved
         require_resolved(state)
+        participants = set(state.turn_order or [])
         state.status = 'idle'
         from app.services.sniper_position import expire as expire_sniper_position
         expire_sniper_position(location_id,state)
@@ -19035,10 +19852,13 @@ class CombatService:
         elsewhere = {placed.character_id for placed, _ in CombatService.active_combat_placements(
             {item.character_id for item in loc_chars}, exclude_location_id=location_id,
         )}
+        from app.services.portable_lights import advance as advance_portable_lights, used_in_battle
         for loc_char in loc_chars:
-            from app.services.portable_lights import advance as advance_portable_lights
             shared_battle = loc_char.character_id in elsewhere
-            if not shared_battle and advance_portable_lights(loc_char.character.data or {},battle_end=True):flag_modified(loc_char.character,'data')
+            data = loc_char.character.data or {}
+            if (not shared_battle and (loc_char.id in participants or used_in_battle(data))
+                    and advance_portable_lights(data, battle_end=True)):
+                flag_modified(loc_char.character, 'data')
             loc_char.initiative_roll = None
             cancel_actor_actions(loc_char)
             loc_char.initiative_total = None

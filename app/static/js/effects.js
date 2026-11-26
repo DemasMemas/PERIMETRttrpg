@@ -6,6 +6,7 @@ const EFFECT_TYPE_META = {
     custom: { label: 'Пользовательский эффект', group: 'status' },
     heal: { label: 'Лечение', group: 'medical' },
     regeneration: { label: 'Регенерация', group: 'medical' },
+    inhibitor: {label:'Ожидание Ингибитора',group:'medical'},
     temporary_exhaustion: {label:'Временное истощение',group:'medical'},
     temporary_hp_max: {label:'Временный максимум ОЗ',group:'medical'},
     sleep_support: {label:'Поддержка без сна',group:'medical'},
@@ -62,6 +63,7 @@ const EFFECT_TYPE_META = {
     next_rest_healing: { label: 'Лечение на следующем отдыхе', group: 'medical' },
     untreated_wound: { label: 'Необработанная рана', group: 'injury' },
     tourniquet: { label: 'Наложен жгут', group: 'medical' },
+    necrosis: { label: 'Некроз', group: 'injury' },
     blood_loss_freeze: { label: 'Стабилизация кровопотери', group: 'medical' },
     bleeding_prevention: { label: 'Блок новых кровотечений', group: 'medical' },
     infection_growth_block: { label: 'Блок нарастания заражения', group: 'medical' },
@@ -161,7 +163,7 @@ const TYPE_ALIASES = {
 };
 
 [
-    'radiation_treatment', 'blood_recovery', 'periodic_adjustment', 'delayed_adjustment',
+    'radiation_treatment', 'blood_recovery', 'periodic_adjustment', 'delayed_adjustment', 'inhibitor',
     'deferred_adjustment', 'delayed_treatment', 'next_rest_healing', 'untreated_wound',
     'tourniquet', 'blood_loss_freeze', 'bleeding_prevention', 'infection_growth_block',
     'analgesia', 'stimulant_crash', 'radiation_filter', 'temperature_control',
@@ -353,8 +355,9 @@ export function activeTourniquetAreas(effects = []) {
     ).map(tourniquetArea).filter(Boolean));
 }
 
-export function bleedingIsSuppressed(effect, tourniquets) {
+export function bleedingIsSuppressed(effect, tourniquets, pressureArea = null) {
     const area = tourniquetArea(effect);
+    if (effect.type?.startsWith('bleeding_external_') && area && area === pressureArea) return true;
     if (getBleedingRule(effect.type) && ['leftarm', 'rightarm', 'leftleg', 'rightleg'].includes(area)) {
         return tourniquets.has(area);
     }
@@ -374,7 +377,8 @@ function getBleedingState(health = {}) {
 
     effects.forEach((effect) => {
         const rule = getBleedingRule(effect.type);
-        if (!rule || effect.active === false || effect.closed || bleedingIsSuppressed(effect, tourniquets)) return;
+        if (!rule || effect.active === false || effect.closed
+            || bleedingIsSuppressed(effect, tourniquets, combatMeta.manualBleedingPressure?.area)) return;
         const stacks = Math.max(1, toInt(effect.stacks, 1));
         const baseSeverity = Math.max(1, toInt(effect.value, rule.severity || 1));
         const resolvedSeverity = Math.max(rule.severity || 1, baseSeverity) * stacks;
@@ -604,8 +608,8 @@ function upsertStatusEffect(health, effect) {
 }
 
 function adjustHealthField(health, field, delta, min = 0, max = null) {
-    const current = toInt(health[field], 0);
-    health[field] = clamp(current + delta, min, max);
+    const current = Number(health[field]);
+    health[field] = clamp((Number.isFinite(current) ? current : field === 'temperature' ? 36 : 0) + delta, min, max);
 }
 
 function distributeZoneHealing(health, amount) {
@@ -779,7 +783,7 @@ export function tickEffect(effect, phase = 'turn_end') {
 }
 
 export function advanceTimedEffects(health = {}, effectsInput = [], elapsedSeconds = 0, includeTurnEffects = false) {
-    const unitSeconds = { second: 1, minute: 60, movement: 600, hour: 3600 };
+    const unitSeconds = { second: 1, minute: 60, movement: 600, hour: 3600, day:86400 };
     const survivors = [];
     const activated = [];
     const curedFractureAreas = new Set();
@@ -787,7 +791,7 @@ export function advanceTimedEffects(health = {}, effectsInput = [], elapsedSecon
         if (!entry?.field) return;
         const min = entry.min ?? 0;
         const max = entry.max ?? null;
-        let value = Number(health[entry.field] || 0) + Number(entry.delta || 0);
+        let value = Number(health[entry.field] ?? (entry.field === 'temperature' ? 36 : 0)) + Number(entry.delta || 0);
         if (min !== null) value = Math.max(Number(min), value);
         if (max !== null) value = Math.min(Number(max), value);
         health[entry.field] = value;
@@ -839,6 +843,7 @@ export function advanceTimedEffects(health = {}, effectsInput = [], elapsedSecon
                 time_elapsed: 'minute',
                 movement_end: 'movement',
                 hour_start: 'hour',
+                day_start: 'day',
             }[effect.tick] || '';
         }
         if (includeTurnEffects && !unit && effect.tick === 'turn_end') {
@@ -899,6 +904,7 @@ export function advanceTimedEffects(health = {}, effectsInput = [], elapsedSecon
                     time_elapsed: 'minute',
                     movement_end: 'movement',
                     hour_start: 'hour',
+                    day_start: 'day',
                 }[tick] || '';
             }
             if (!unitSeconds[unit]) return true;
@@ -958,12 +964,30 @@ export function applyPeriodicEffectsToHealth(healthInput = {}, effectsInput = []
     effects.forEach((rawEffect) => {
         const effect = normalizeEffect(rawEffect);
         if (!effect.active) return;
-        if (effect.tick && effect.tick !== 'manual' && effect.tick !== phase) return;
+        if (effect.tick === 'manual' || effect.tick && effect.tick !== phase) return;
+        if (effect.remaining != null && Number(effect.remaining) <= 0) return;
 
-        const magnitude = Math.abs(toInt(effect.value, 0));
+        const magnitude = Math.abs(Number(effect.value) || 0);
         if (effect.type === 'regeneration') {
             healHealthAndZones(health, magnitude);
             applied.push({ type: 'regeneration', delta: magnitude });
+        } else if (effect.type === 'radiation_treatment') {
+            adjustHealthField(health, 'radiation', -magnitude, 0, null);
+            applied.push({type:effect.type,delta:-magnitude});
+        } else if (effect.type === 'analgesia' && !effect.blocks_new_pain) {
+            adjustHealthField(health, 'painLevel', -magnitude, 0, 10);
+            applied.push({type:effect.type,delta:-magnitude});
+        } else if (effect.type === 'blood_recovery') {
+            const stages = ['normal','light','medium','severe','critical'];
+            const index = Math.max(0, stages.indexOf(health.blood || health.bloodStage || 'normal'));
+            health.blood = health.bloodStage = stages[Math.max(0,index-Math.max(1,Math.trunc(magnitude)))];
+            applied.push({type:effect.type,delta:-Math.max(1,Math.trunc(magnitude))});
+        } else if (effect.type === 'periodic_adjustment') {
+            for (const change of effect.adjustments || []) {
+                if (!change?.field) continue;
+                adjustHealthField(health,change.field,Number(change.delta)||0,change.min ?? 0,change.max ?? null);
+                applied.push({type:effect.type,field:change.field,delta:Number(change.delta)||0});
+            }
         }
     });
     syncHealthDerivedStatuses(health);
@@ -975,11 +999,14 @@ export function effectSummary(effect, { includeTiming = true } = {}) {
     const name = !normalized.name || normalized.name === normalized.type
         ? getEffectMeta(normalized.type).label : normalized.name;
     const parts = [name];
+    if (normalized.type === 'analgesia' && !normalized.blocks_new_pain && normalized.value) {
+        parts.push(`${painReliefLabel(normalized.value)} ${(periodicEffectCaptions[normalized.tick] || 'при каждом срабатывании').toLocaleLowerCase('ru')}`);
+    }
     const bleedingRule = getBleedingRule(normalized.type);
     if (bleedingRule) parts.push(`тяжесть ${Math.max(bleedingRule.severity, Number(normalized.value) || 0) * Math.max(1, Number(normalized.stacks) || 1)}`);
     const valueInName = new RegExp(`(^|[^\\d])${String(Math.abs(normalized.value)).replace('.', '\\.')}([^\\d]|$)`).test(name);
     if (normalized.value && !valueInName && !bleedingRule && !normalized.adjustments?.length
-        && !normalized.blocks_new_pain) {
+        && !normalized.blocks_new_pain && normalized.type !== 'analgesia') {
         if (['blindness','deafness'].includes(normalized.type)) parts.push(`${normalized.value} очков`);
         else parts.push(`${normalized.value > 0 ? '+' : ''}${normalized.value}`);
     }
@@ -1030,11 +1057,25 @@ function painReliefLabel(delta) {
     return `Снижение боли на ${levels} ${unit}`;
 }
 
+export function delayedPainRelief(effect) {
+    if (effect?.type !== 'delayed_treatment') return null;
+    const initial = effect.adjustments?.find(change => change.field === 'painLevel' && Number(change.delta) < 0);
+    const continuation = (effect.activate_effects || effect.activateEffects || []).find(next =>
+        next?.type === 'periodic_adjustment' && next.tick === effect.tick && next.remaining > 0
+        && next.adjustments?.length === 1 && next.adjustments[0].field === 'painLevel'
+        && Number(next.adjustments[0].delta) === Number(initial?.delta));
+    return continuation ? {value:-Number(initial.delta), remaining:Number(continuation.remaining) + 1,
+        tick:continuation.tick, continuation} : null;
+}
+
 export function effectConsequenceEntries(effect, depth = 0) {
     const labels = {exhaustion:'Истощение',painLevel:'Боль',stress:'Стресс',radiation:'Радиация',
         intoxication:'Опьянение',current:'ОЗ',max:'Максимум ОЗ',infection:'Заражение',temperature:'Температура'};
     const entries = [];
+    if (effect.type === 'inhibitor') entries.push({caption:'При срабатывании',
+        text:'Отменяет действие препаратов и их отложенные последствия; останавливает кровотечения, снимает истощение и погружает в сон на 1 час'});
     const nextEffects = effect.activate_effects || effect.activateEffects || [];
+    const repeatedPain = delayedPainRelief(effect);
     const analgesia = depth < 2 && nextEffects.find(next => next?.type === 'analgesia' && !next.blocks_new_pain
         && effect.adjustments?.some(change => change.field === 'painLevel' && Number(change.delta) === -Number(next.value)));
     const periodic = effect.type === 'periodic_adjustment';
@@ -1044,6 +1085,11 @@ export function effectConsequenceEntries(effect, depth = 0) {
         for (const change of changes || []) {
             const delta = Number(change.delta);
             if (labels[change.field] && Number.isFinite(delta) && delta !== 0) {
+                if (changes === effect.adjustments && change.field === 'painLevel' && repeatedPain) {
+                    const duration = effectDurationLabel(repeatedPain).replace(/^остал(?:ось|ся) /, '');
+                    entries.push({caption, text:`${painReliefLabel(delta)} в конце каждого хода · всего ${duration}`});
+                    continue;
+                }
                 const duration = changes === effect.adjustments && change.field === 'painLevel' && analgesia
                     ? effectDurationLabel(analgesia) : '';
                 const text = periodic && changes === effect.adjustments && change.field === 'painLevel' && delta < 0
@@ -1061,7 +1107,7 @@ export function effectConsequenceEntries(effect, depth = 0) {
         entries.push({caption:'После окончания', text:`${stats[next.stat]} ${Number(next.value)>0?'+':''}${next.value} · ${effectDurationLabel(next)}`});
     }
     if (depth < 2) for (const next of nextEffects) {
-        if (!next || next === analgesia || typeof next !== 'object') continue;
+        if (!next || next === analgesia || next === repeatedPain?.continuation || typeof next !== 'object') continue;
         const caption = 'После задержки';
         const children = effectConsequenceEntries(next, depth + 1);
         const duration = effectDurationLabel(next).replace(/^остал(?:ось|ся) /, '');

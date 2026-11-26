@@ -1,29 +1,36 @@
 import { renderTradeEditor, renderProfessionalRepairEditor, renderProfessionalModificationEditor, tradeResultNotice } from './characterTrade.js';
 import { radiationTooltipLine } from './radiationReadings.js';
+import { ASSET_RADIATION, assetRadiationShape, assetRadiationCells, locationAssetRadiation } from './locationRadiation.js';
 import { renderMerchantEditor } from './merchantEditor.js';
-import { terrainLineHit, terrainOpeningAt } from './terrainLineOfSight.js';
+import { createTerrainLineCache, terrainLineHit, terrainOpeningAt } from './terrainLineOfSight.js';
 import { closeMapEditorQuickMenu } from './mapEditorQuickMenu.js';
 import { createPortableLightRenderer } from './portableLights.js';
 import { createLocationWeather } from './locationWeather.js';
 import { hearingModifier } from './hearingRules.js';
 import { buildMovementSurfaceCosts, ordinaryHeightTransitionAllowed } from './movementSurfaceCosts.js';
-import { syncWorldNumber } from './worldNumericInputs.js';
+import { bindRepeatedStep, syncNumericInput, syncWorldNumber } from './worldNumericInputs.js';
 import { setLocalMapSceneContext } from './mapSceneContext.js';
 import { combatMenuPresentation } from './combatMenuPresentation.js';
+import { renderScoutingResult } from './traitActions.js';
 import { copy, equal, objectChanges, createLocationEditorHistory } from './locationEditorHistory.js';
 import { captureLocationClipboard, planLocationPaste, freshClipboardBuildingId } from './locationClipboard.js';
-import { createWaterProfileLayer, connectedWaterCells, normalizeWaterProfile } from './waterProfiles.js';
+import { createWaterProfileLayer, connectedWaterCells, normalizeWaterProfile, WATER_CONTEXT_RADIUS } from './waterProfiles.js';
 // static/js/locationScene.js
 import * as THREE from 'three';
 import { createVerticalAccessModel } from './locationVerticalAccess.js';
 import { damagedOpening, damagedWall, openingFracturePlan, createOpeningFractures,
-    createBrokenWallGeometry, createWallDebris } from './locationBuildingDamage.js';
+    createBrokenWallGeometry, createBreachWallParts, createSlabBreachRim, createCollapseDebris, createWallDebris, floorSpallGeometry, SURFACE_STATES } from './locationBuildingDamage.js';
 import { createBasementCutaway, cutawayContains } from './locationBasementCutaway.js';
 import { applyVegetationTint, createHouseholdModel, releaseHouseholdRendererResources } from './locationHouseholdModels.js';
-import { createLocationShadowCache, createLocationShadowPass } from './locationShadowCache.js';
+import { fitLocationSunShadow, createLocationBuildingShadowBatches, createLocationShadowCache, createLocationShadowPass } from './locationShadowCache.js';
 import { createLocationStoreyFade } from './locationStoreyFade.js';
-import { createLocationRenderBatches } from './locationRenderBatches.js';
+import { cacheLocationSolidTransforms, createLocationRenderBatches } from './locationRenderBatches.js';
 import { createLocationContactShadows } from './locationContactShadows.js';
+import { createLocationPropOcclusion } from './locationPropOcclusion.js';
+import { createLocationCharacterCulling } from './locationCharacterCulling.js';
+import { createLocationCharacterLod } from './locationCharacterLod.js';
+import { createCharacterVariantTraversal } from './characterVariantTraversal.js';
+import { characterTorsoGearGroups } from './characterVest.js';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { CSS2DRenderer, CSS2DObject } from 'three/addons/renderers/CSS2DRenderer.js';
 import {
@@ -36,55 +43,68 @@ import { getUserColor, getUserColorHex } from './colors.js';
 import { Server } from './api.js';
 import { createDeferredActionResumer, notifyCombatAttack, willFailureMessage } from './deferredCombatActions.js';
 import { createAnomalyEffect, animateAnomalyEffects, createAnomalyRenderBatches } from './anomalies.js';
-import { createCharacterLabelOcclusion, createLabelOcclusionIndex } from './locationLabelOcclusion.js';
-import { createMutantModel } from './mutantModels.js';
+import { createLabelOcclusionIndex } from './locationLabelOcclusion.js';
+import { createMutantModel, playMutantAction, setMutantCollapsed, updateMutantAnimation } from './mutantModels.js';
 import { anomalyCoversTile } from './locationAnomalyArea.js';
 import { sculptHeightChanges } from './locationSculpt.js';
 import { createLocationSculptPreview } from './locationSculptPreview.js';
 import { createFpsCounter } from './fpsCounter.js';
+import { mountLocationGraphicsSettings } from './locationGraphicsSettings.js';
+import { createFrameHover } from './frameHover.js';
+import { createRenderFrameDiagnostics } from './renderFrameDiagnostics.js';
 import { horizontalCameraAxes, isTypingTarget } from './cameraPan.js';
 import { createWaterMaterial, WATER_PROFILE_COLOR_GLSL } from './waterSurface.js';
 import { createTerrainMaterialLayer } from './terrainMaterialLayer.js';
 import { TERRAIN_MATERIALS, terrainLabel } from './terrainMaterialCatalog.js';
 import {
     buildFloorGridData, buildFogSurfaceData, buildSmoothTerrainData, buildTerrainGridData, buildTerrainSurfaceData,
-    createTerrainSurfaceHeightSampler, hasLocalTerrainRelief, isSmoothTerrainTile, loadLocalTerrainRelief, terrainFoundationHeight,
+    createTerrainSurfaceHeightSampler, createTerrainTileSlots, hasLocalTerrainRelief, isSmoothTerrainTile,
+    loadLocalTerrainRelief, terrainFoundationHeight,
     waterSurfaceAdjustments,
 } from './locationTerrain.js';
 import { createLocationLightingEchoTracker, DEFAULT_LOCATION_LIGHTING, resolveLocationLighting,
     resolveLocationVisualPreset } from './locationLighting.js';
 import { findLocationAsset } from './locationAssetCatalog.js';
+import { combatActionIcon } from './combatActionIcons.js';
+import { shootingWarningThreshold } from './shootingWarning.js';
 import { placementForLocationAsset, visualAssetForLocationObject, locationObjectLabel,
-    vegetationColorValues } from './locationAssetVariants.js';
+    vegetationColorValues, locationSurfaceOptions, selectedLocationSurface, finishedLocationSurface,
+    locationSurfaceMaterialId, locationSurfaceTint } from './locationAssetVariants.js';
 import {
-    alignLocationPbrFloorUvs, applyLocationPbrMaterial, releaseLocationPbrMaterial, releaseLocationPbrTextures,
+    alignLocationPbrFloorUvs, alignLocationPbrRoofUvs, alignLocationPbrWallUvs, applyLocationPbrMaterial,
+    applyLocationSurfaceWear, applyLocationSRGBOutput, releaseLocationPbrMaterial, releaseLocationPbrTextures,
     tileLocationPbrBoxUvs,
 } from './locationPbrMaterials.js';
+import { planInteriorFinishes, splitInteriorFinishGeometry } from './locationInteriorFinishes.js';
 import {
     anchoredResizeCenter, bearingFromDelta, bearingToObjectRotation, cameraYawStepDegrees,
     clampAssetElevation, objectRotationToBearing, normalizedBearing,
     projectedAxisDrag, rotatePointAround, volumeResize,
 } from './locationAssetTransforms.js';
 import { installSecondaryClick } from './locationEditorPointer.js';
-import { floorSlabParts, storeyPlan, stairStepPlan, doorOnWall, doorFrameStyle, doorTrimLayout, floorEntrancePoint, floorFitPlan, floorVisualPose,
+import { floorSlabParts, storeyPlan, stairStepPlan, doorOnWall, doorFrameStyle, doorTrimLayout, openDoorLeafPose, openingHasInfill, openingHostWall, floorEntrancePoint, floorFitPlan, floorVisualPose,
     houseWallWear, nextStoreyFloors, STOREY_HEIGHT, structureBuildingId, structureLevel,
-    structureLevelOffset, structurePose,
+    structureLevelOffset, structurePose, upperRoofFootprints, surfaceHasBreach, surfaceBreachVariant, slabWithBreach,
+    slabBreachOutline, slabPartPolygon, floorBreachSize, floorPartContains, wallBreachBounds, wallBreachPolygons, tiltedStructureSize,
     wallVisualPlan } from './locationArchitecture.js';
+import { hasFurnitureSupport } from './locationFurnitureGenerator.js';
 import { applyInteriorFloorShade, createRoofVisual, roofOpacityForCamera, roofPlans } from './locationRoof.js';
 import { generatedFloorBlueprint, houseBuildingId, houseFootprint, planResidentialHouse, planBuildingShell, shellBodyRects,
     restorableGeneratedFloor } from './locationHouseGenerator.js';
-import { createSavedRoofGeometry, planEditableRoofs, rebuildRoofSection, roofBodiesFromRects,
+import { createCorrugatedRoofGeometry, createSavedRoofGeometry, planEditableRoofs, rebuildRoofSection,
+    roofBodiesFromRects, roofSectionPanels, roofSectionWithBreach, roofSolid, roofHeight,
     validateRoofBodies, wallRoofProperties, planRoofJoints, wallRoofMeshGeometry, roofBodyDefaults, roofSectionProperties, roofRect,
-    roofWallBasisObject, transformedRoofAnchor } from './locationRoofSections.js';
+    roofWallBasisObject, transformedRoofAnchor, isInteriorPartition } from './locationRoofSections.js';
 import { createLocationTerrainPixels, getGrassGroundImages, loadGrassGroundPixels,
     updateLocationTerrainPixels } from './locationTerrainTexture.js';
+import { prepareLocationTerrainPixelImage } from './locationTerrainPixelWork.js';
 import { computeDarknessFactors, lightPathOpen, paintDarkTiles } from './locationDarkness.js';
 import { createLocationDirectionalLightField } from './locationStaticLightField.js';
 import { applySurfaceDarkness, writeDarknessPixels } from './locationDarknessSurface.js';
 import { applySurfacePattern, getSurfaceTexture, releaseSurfaceTextures } from './locationTerrainDetail.js';
 import { createGrassDetailGroup } from './locationGrassDetail.js';
 import { addNaturalGrassInstances, disposeNaturalGrassInstances, loadNaturalGrassAssets, updateNaturalGrassInstances,
-    naturalGrassPlacements } from './locationNaturalGrass.js';
+    naturalGrassPlacements, updateNaturalGrassDistance } from './locationNaturalGrass.js';
 import { smoothWaterNormals } from './waterGeometryUtils.js';
 import { buildRoundedWaterData, classifyWaterRegions, waterExposedSideMask,
     SHALLOW_WATER_OFFSET, waterLevelForTile, waterSideCornerDrops } from './locationWaterEdge.js';
@@ -96,17 +116,19 @@ import {
 } from './locationSimpleModels.js';
 import {
     clearUnusedLocationModels, cloneSkeletons, isSharedLocationModelGeometry, mountLocationModel, releaseLocationModel,
+    whenLocationModelReady,
 } from './locationModelAssets.js';
 import {
     animateCharacterAppearanceIdle, applyCharacterAppearanceModel, HUMAN_APPEARANCE_ASSET,
-    HUMAN_APPEARANCE_DIMENSIONS, normalizeCharacterAppearance, preloadCharacterCollapse,
+    HUMAN_APPEARANCE_DIMENSIONS, normalizeCharacterAppearance, PDA_SCREEN_COLOR, preloadCharacterCollapse,
 } from './characterAppearance.js';
 import { createTerrainClimbMotion, terrainClimbRoot, TERRAIN_CLIMB_MS } from './characterLedgeClimb.js';
 import { createCrowIdle } from './crowIdle.js';
 import { createCrowFlight } from './crowFlight.js';
 import { animateFireObjectModels, createFireObjectModel, fireLightSource, getFireLightSources, isFireObject } from './locationFire.js';
 import { createElectricFixtureModel, electricFixtureLightSource, isElectricFixture } from './locationFixtures.js';
-import { createGroundItemVisual, isGroundItem } from './locationGroundItems.js';
+import { createGroundItemVisual, isGroundItem, layGroundEquipment } from './locationGroundItems.js';
+import { createGrenadeModel, grenadeModel } from './characterGrenades.js';
 import { getAnomalyLightSources } from './locationAnomalyLight.js';
 import { MAX_ANOMALY_RENDER_LIGHTS, selectAnomalyRenderLights } from './locationAnomalyRenderLights.js';
 import { copySceneProfileReport, createPointerProfile, createSceneProfiler } from './sceneProfiler.js';
@@ -256,6 +278,10 @@ function bindAwarenessMode(form, getCharacterId) {
 let scene, camera, renderer, labelRenderer, labelScene, controls;
 let currentLocationId = null;
 let currentLocationData = null;
+let radiationIndex = null;
+let radiationOverlay = null;
+let showRadiationSources = false;
+let radiationDraft = null;
 let trueSightObserverCharacterId = null;
 let trueSightRefreshTimer = null;
 let trueSightVersion = 0;
@@ -263,9 +289,12 @@ let scoutedCharacters = new Set();
 let scoutObserverId = null;
 let cancelScoutPointSelection = null;
 let locationLabelOcclusionCache = null;
+let locationPropOcclusion = null;
+let locationLabelModelRevision = 0;
 let anomalyRenderBatches = null;
 let locationAmbientLight = null;
 let locationDirectionalLight = null;
+let sunProjectionData = null, sunProjectionVersion = -1;
 let locationShadowCache = null;
 let locationShadowPass = null;
 let locationRenderBatches = null;
@@ -306,6 +335,15 @@ let anomalyRenderSources = [];
 let anomalyRenderPool = [];
 let lastAnomalyLightUpdateAt = -Infinity;
 let locationProfiler = null;
+let locationFrameDiagnostics = null;
+let locationGraphicsSettings = null;
+let locationCreatureRoster = null;
+let locationGrassDistance = 0;
+let cancelLocationHover = null;
+let recheckLocationHover = null;
+let locationHoverNeedsCheck = false;
+let locationCharacterCulling = null;
+let locationCharacterLod = null;
 let locationContactShadows = null;
 let locationLoadTrace = null;
 let locationPointerProfile = null;
@@ -325,6 +363,8 @@ let editorRotateAngle = 0;
 let editorRotateHotkeyPending = false;
 let editorHotkeyRotationQueue = Promise.resolve();
 let editorHeldRotation = null;
+let editorHeldScale = null;
+let editorScaleSave = Promise.resolve();
 let editorGroupRotatePivot = null;
 let editorGroupRotateStartBearing = null;
 let editorGroupRotateWithPivot = false;
@@ -481,13 +521,24 @@ const tileInstanceTransform = new THREE.Object3D();
 let objectMeshes = [];
 let anomalyEffectMeshes = [];
 let combatAreaMeshes = [];
+const pendingGrenadeMeshes = new Map();
 const crystalCloudMeshes = new Map();
 let locationObjectMeshes = [];
+const STATION_REACH = 3;
+const WORKBENCH_KINDS = {
+    'самогонный аппарат': 'recipe-m40',
+    'печь': 'recipe-m41',
+    'станок оружейника': 'recipe-m42',
+    'станок бронника': 'recipe-m43',
+    'смесительный станок': 'recipe-m44',
+    'станок электрика': 'recipe-m45',
+};
 const perchedCrowIdles = new Map();
 let roofMeshes = [];
-let locationRoofsVisible = true;
+let locationRoofMode = 'auto';
 let locationViewLevel = 0;
 let locationBuildingViews = new Map();
+let locationBuildingFloorFootprints = new Map();
 let locationBuildingViewsDirty = true;
 let groundPlaneMesh;
 let terrainFoundationY = 0;
@@ -566,7 +617,7 @@ function updateLocationSculpt(now = performance.now(), final = false) {
         updateHighlight(x,z,getTileHeight(x,z));
         const info=document.getElementById('location-tile-info');
         if(info){
-            info.innerHTML=`<b>(${x}, ${z})</b><br>Ландшафт: ${terrainLabel(tile.terrain)}<br>Высота: <span data-sculpt-height>${Number(getTileHeight(x,z).toFixed(3))}</span><br>Радиация: ${tile.radiation ?? 0}<br>`;
+            info.innerHTML=`<b>(${x}, ${z})</b><br>Ландшафт: ${terrainLabel(tile.terrain)}<br>Высота: <span data-sculpt-height>${Number(getTileHeight(x,z).toFixed(3))}</span><br>${locationTileRadiationLine(tile.radiation,x,z)}`;
             info.style.display='block';
         }
     }
@@ -651,6 +702,7 @@ let aimedZoneMenu = null;
 let aimedZoneMenuResolve = null;
 let movementPreviewGhost = null;
 let movementPreviewSkeletons = [];
+let dragPreviewMaterial = null;
 let movementPreviewLine = null;
 let movementPreviewHint = null;
 let movementPreviewCharacterId = null;
@@ -779,14 +831,17 @@ export function beginStationPlacement(selection) {
     const coverKey=selection.coverKey||selection.object?.properties?.crafted_cover;
     if(combatState?.status==='active'&&!coverKey&&!selection.trapKey)throw new Error('Размещение устройств доступно вне боя');
     if(combatState?.status==='active'&&!isCurrentCombatTurnForCharacter(selection.characterId))throw new Error('Сейчас не ход этого персонажа');
-    const asset=selection.trapKey?{id:'placed_trap',dimensions:[.65,.65,.08],properties:{trap_kind:selection.trapKind}}:findLocationAsset(selection.object?.properties?.visual_asset||selection.assetId);
-    if(!asset)throw new Error('Не найден вид устройства');
+    const asset=selection.object ? null : selection.trapKey
+        ? {id:'placed_trap',dimensions:[.65,.65,.08],properties:{trap_kind:selection.trapKind}}
+        : findLocationAsset(selection.assetId);
+    if(!selection.object&&!asset)throw new Error('Не найден вид устройства');
     clearStationPlacement();clearPendingCombatAction();hideStructureInteraction();
     closeMapEditorQuickMenu();
     window.stopMapRotationHold?.();
-    const placement=placementForLocationAsset(asset);
-    const ghost=createLocationObjectMesh({type:placement.type,tile_x:0,tile_y:0,
-        properties:{...placement.properties,visual_asset:placement.visualAsset,dimensions:{width:asset.dimensions[0],depth:asset.dimensions[1],height:asset.dimensions[2]}}},true);
+    const placement=asset && placementForLocationAsset(asset);
+    const previewObject=selection.object || {type:placement.type,
+        properties:{...placement.properties,visual_asset:placement.visualAsset,dimensions:{width:asset.dimensions[0],depth:asset.dimensions[1],height:asset.dimensions[2]}}};
+    const ghost=createLocationObjectMesh({...previewObject,tile_x:0,tile_y:0},true);
     ghost.traverse(child=>{if(child.isMesh){child.castShadow=false;const clone=mat=>{const copy=mat.clone();copy.transparent=true;copy.opacity=.45;copy.depthWrite=false;return copy;};
         if(child.material)child.material=Array.isArray(child.material)?child.material.map(clone):clone(child.material);}});
     ghost.visible=false;scene.add(ghost);
@@ -827,6 +882,10 @@ function updateStationPreview(clientX,clientY) {
     const state=pendingStationPlacement;if(!state||state.busy||state.request)return;
     const point=localMapToolPoint(clientX,clientY);
     state.point=point&&point.floor_level===state.actorLevel?point:null;
+    const actor = getLocationCharacterById(state.characterId);
+    state.tooFar = !state.coverKey && !state.trapKey && !!state.point && actor
+        && Math.hypot(point.x - actor.posX - .5, point.z - actor.posY - .5) > STATION_REACH + 1e-7;
+    if (state.tooFar) state.point = null;
     if(state.trapKey&&state.point){state.point.x=Math.floor(state.point.x)+.5;state.point.z=Math.floor(state.point.z)+.5;}
     if(state.coverKey==='recipe-m18'){
         const anchor=curtainAnchorAtScreen(clientX,clientY,state.actorLevel);
@@ -847,7 +906,8 @@ function updateStationPreview(clientX,clientY) {
 async function commitStationPlacement(clientX,clientY) {
     const state=pendingStationPlacement;if(!state||state.busy)return;
     updateStationPreview(clientX,clientY);
-    if(!state.point){showNotification('Выберите поверхность на этаже персонажа','system');return;}
+    if(!state.point){showNotification(state.tooFar ? 'Устройство можно разместить в пределах 3 м от персонажа'
+        : 'Выберите поверхность на этаже персонажа','system');return;}
     state.busy=true;
     state.request ||= {operation:state.object?'move':'place',operation_id:crypto.randomUUID(),character_id:state.characterId,
         character_revision:state.revision,item_path:state.itemPath,item_id:state.itemId,
@@ -927,6 +987,7 @@ const ANOMALY_VISUAL_BY_KEY = {
     varevo: 'acid', soda: 'acid', ezhinoe_oblako: 'acid', rzhavchina: 'acid', mogilshchik: 'acid', chuma: 'acid', myshelovka: 'acid', gniloy_razlom: 'acid',
     ekho: 'psi', mirazh: 'psi', starshina: 'psi', tuman_poteryannykh: 'psi', tma: 'psi', piyavka: 'psi', kolodets: 'psi', mozgotrobilka: 'psi',
 };
+const WINDOW_FRAME_WIDTH = .07;
 const COVER_CLASS_DEFAULTS = {
     conditional: { label: 'Условное', maxHp: 200, protection: 0 },
     flimsy: { label: 'Хлипкое', maxHp: 1000, protection: 5 },
@@ -1074,15 +1135,47 @@ function createTransparentClone(source, opacity = 0.35) {
     return clone;
 }
 
-function ensureMovementPreviewGhost(source) {
-    if (movementPreviewGhost) return movementPreviewGhost;
-    const ghost = createTransparentClone(source, 0.32);
-    movementPreviewSkeletons = cloneSkeletons(source, ghost);
-    ghost.traverse(child => {
-        child.castShadow = false;
-        child.receiveShadow = false;
-        child.raycast = () => {};
+function createDragPreviewGhost(source) {
+    dragPreviewMaterial ??= new THREE.MeshBasicMaterial({
+        color: 0xa7c3d0, transparent: true, opacity: 0.38, depthWrite: false,
     });
+    const ghost = new THREE.Group();
+    source.updateMatrixWorld(true);
+    const worldToRoot = source.matrixWorld.clone().invert();
+    source.traverseVisible(child => {
+        if (!child.isMesh || child.userData.pickOnly) return;
+        const mesh = child.isSkinnedMesh ? new THREE.SkinnedMesh(child.geometry, dragPreviewMaterial)
+            : new THREE.Mesh(child.geometry, dragPreviewMaterial);
+        mesh.matrixAutoUpdate = false;
+        mesh.matrix.multiplyMatrices(worldToRoot, child.matrixWorld);
+        if (child.isSkinnedMesh) {
+            // В detached-режиме Three.js вычисляет обратную матрицу из bindMatrix.
+            // Компенсируем её в локальной матрице, сохраняя привязку общего скелета к оригиналу.
+            mesh.bindMode = THREE.DetachedBindMode;
+            mesh.skeleton = child.skeleton;
+            mesh.bindMatrix.copy(child.bindMatrix);
+            mesh.matrix.multiply(child.bindMatrixInverse).multiply(child.bindMatrix);
+            mesh.frustumCulled = false;
+        }
+        mesh.raycast = () => {};
+        ghost.add(mesh);
+    });
+    ghost.rotation.copy(source.rotation);
+    ghost.scale.copy(source.scale);
+    return ghost;
+}
+
+function ensureMovementPreviewGhost(source, simpleDrag = false) {
+    if (movementPreviewGhost) return movementPreviewGhost;
+    const ghost = simpleDrag ? createDragPreviewGhost(source) : createTransparentClone(source, 0.32);
+    if (!simpleDrag) {
+        movementPreviewSkeletons = cloneSkeletons(source, ghost);
+        ghost.traverse(child => {
+            child.castShadow = false;
+            child.receiveShadow = false;
+            child.raycast = () => {};
+        });
+    }
     scene.add(ghost);
     movementPreviewGhost = ghost;
     return ghost;
@@ -1131,10 +1224,11 @@ function ensureMovementPreviewHint() {
 function clearMovementPreview() {
     if (movementPreviewRefreshFrame !== null) cancelAnimationFrame(movementPreviewRefreshFrame);
     movementPreviewRefreshFrame = null;
+    navigationPointer = null;
     if (movementPreviewGhost) {
         scene?.remove(movementPreviewGhost);
         movementPreviewGhost.traverse((child) => {
-            if (child.isMesh && child.material) {
+            if (child.isMesh && child.material && child.material !== dragPreviewMaterial) {
                 if (Array.isArray(child.material)) {
                     child.material.forEach((material) => material.dispose());
                 } else {
@@ -1170,12 +1264,7 @@ function invalidateMovementMapCache() {
         navigationPreviewQueued = null;
     }
     if (movementPreviewLine?.userData) movementPreviewLine.userData.targetKey = null;
-    if (movementPreviewCharacterId && navigationPointer && movementPreviewRefreshFrame === null) {
-        movementPreviewRefreshFrame = requestAnimationFrame(() => {
-            movementPreviewRefreshFrame = null;
-            if (movementPreviewCharacterId && navigationPointer) updateMovementPreview(navigationPointer.x,navigationPointer.y);
-        });
-    }
+    scheduleMovementPreview();
     locationObjectPickCache = { key: null, result: null };
 }
 
@@ -1272,6 +1361,7 @@ function combatCloudGeometry(area,height) {
 }
 
 function syncCombatAreaVisuals(state) {
+    syncPendingGrenadeVisuals(state);
     combatAreaMeshes.forEach((mesh) => {
         scene?.remove(mesh);
         disposeObject(mesh);
@@ -1310,28 +1400,50 @@ function syncCombatAreaVisuals(state) {
         combatAreaMeshes.push(mesh);
     });
 
-    if (state.status !== 'active') return;
-    (state.pending_explosives || []).forEach((event) => {
-        const marker = new THREE.Mesh(
-            new THREE.RingGeometry(0.18, 0.28, 32),
-            new THREE.MeshBasicMaterial({
-                color: 0xffb02e,
-                transparent: true,
-                opacity: 0.85,
-                depthWrite: false,
-                side: THREE.DoubleSide,
-            }),
-        );
-        marker.rotation.x = -Math.PI / 2;
-        marker.userData.grenadeEventId = event.id;
-        marker.position.set(
-            Number(event.x) + 0.5,
-            combatEffectSurfaceHeight(event) + 0.08,
-            Number(event.y) + 0.5,
-        );
-        scene.add(marker);
-        combatAreaMeshes.push(marker);
-    });
+}
+
+function syncPendingGrenadeVisuals(state) {
+    const events = scene && state?.status === 'active' ? state.pending_explosives || [] : [];
+    const active = new Set();
+    for (const event of events) {
+        const key = grenadeModel({ name: event.item_name, attributes: { explosive_key: event.profile?.key } }) || 'rgd5';
+        let marker = pendingGrenadeMeshes.get(event.id);
+        if (!marker || marker.userData.grenadeModel !== key) {
+            if (marker) {
+                marker.removeFromParent();
+                disposeObject(marker);
+            }
+            marker = new THREE.Group();
+            const ring = new THREE.Mesh(
+                new THREE.RingGeometry(0.18, 0.28, 32),
+                new THREE.MeshBasicMaterial({
+                    color: 0xffb02e,
+                    transparent: true,
+                    opacity: 0.85,
+                    depthWrite: false,
+                    side: THREE.DoubleSide,
+                }),
+            );
+            ring.name = 'pending_grenade_ring';
+            ring.rotation.x = -Math.PI / 2;
+            ring.position.y = 0.075;
+            marker.add(layGroundEquipment(createGrenadeModel(key)), ring);
+            marker.userData.grenadeEventId = event.id;
+            marker.userData.grenadeModel = key;
+            pendingGrenadeMeshes.set(event.id, marker);
+            scene.add(marker);
+        }
+        active.add(event.id);
+        marker.userData.floorLevel = Number(event.floor_level) || 0;
+        marker.position.set(Number(event.x) + .5, combatEffectSurfaceHeight(event) + .005, Number(event.y) + .5);
+        marker.visible = locationLevelVisible(marker.userData.floorLevel, null, marker.position.x, marker.position.z);
+    }
+    for (const [id, marker] of pendingGrenadeMeshes) {
+        if (active.has(id)) continue;
+        marker.removeFromParent();
+        disposeObject(marker);
+        pendingGrenadeMeshes.delete(id);
+    }
 }
 
 function isCurrentCombatTurnForCharacter(characterId) {
@@ -1379,19 +1491,18 @@ function formatMovementNumber(value) {
 }
 
 function getMovementPointerPoint(clientX, clientY, entry) {
-    navigationPointer = {x:clientX,y:clientY};
     movementTargetLevel = entry.floorLevel || 0;
     const point = getPointerWorldPoint(clientX, clientY, entry.model.position.y);
     const roots = locationObjectMeshes.filter(m => m.visible
         && ['floor','stairs','ladder','hatch','floor_opening'].includes(m.userData.locationObject?.type));
     const terrainHit = raycaster.intersectObjects(tileCubes, false)[0];
-    const hits = raycaster.intersectObjects(roots, true).filter(h=>h.object.visible
-        && !locationHitOccludedByTerrain(h, terrainHit));
-    if (hits.length) {
-        let root = hits[0].object;
+    const floorHit = raycaster.intersectObjects(roots, true).find(hit => hit.object.visible);
+    // После сортировки луча поверхность земли перекрывает все попадания за ней.
+    if (floorHit && !locationHitOccludedByTerrain(floorHit, terrainHit)) {
+        let root = floorHit.object;
         while (root.parent && !root.userData.locationObject) root = root.parent;
         movementTargetLevel = structureLevel(root.userData.locationObject);
-        return hits[0].point;
+        return floorHit.point;
     }
     if (terrainHit) {
         movementTargetLevel = 0;
@@ -1441,7 +1552,7 @@ function sendQueuedNavigationPreview() {
         navigationPreviewRequests.delete(key);
         if (id === currentLocationId && version === movementMapVersion && movementPreviewCharacterId && navigationPointer) {
             if (movementPreviewLine?.userData) movementPreviewLine.userData.targetKey = null;
-            updateMovementPreview(navigationPointer.x,navigationPointer.y);
+            scheduleMovementPreview();
         }
         sendQueuedNavigationPreview();
     });
@@ -1739,10 +1850,19 @@ function chooseTraversalPayment(route,movementType='walk') {
     });
 }
 
+function scheduleMovementPreview() {
+    if (!movementPreviewCharacterId || !navigationPointer || movementPreviewRefreshFrame !== null) return;
+    movementPreviewRefreshFrame = requestAnimationFrame(() => {
+        movementPreviewRefreshFrame = null;
+        if (navigationPointer) updateMovementPreview(navigationPointer.x, navigationPointer.y);
+    });
+}
+
 function updateMovementPreview(clientX, clientY) {
     if (!movementPreviewCharacterId || !armedMoveCharacterId) return;
     const entry = characterModels.get(movementPreviewCharacterId);
     if (!entry) return;
+    navigationPointer = { x: clientX, y: clientY };
 
     ensureMovementPreviewGhost(entry.model);
 
@@ -1868,7 +1988,10 @@ function updateAttackPreview(clientX, clientY) {
             updateJumpPreview(clientX,clientY,actorEntry);
             return;
         }
-        const point = ['explosive_attack','flamethrower_fire','throw_item','redirect_grenade'].includes(pendingCombatAction.actionKey)?localMapToolPoint(clientX,clientY):getPointerWorldPoint(clientX, clientY, actorEntry.model.position.y);
+        const blindPosition = pendingCombatAction.attributeChoice === 'blind_position';
+        const point = blindPosition ? blindPointAtScreen(clientX, clientY)
+            : ['explosive_attack','flamethrower_fire','throw_item','redirect_grenade'].includes(pendingCombatAction.actionKey)
+                ? localMapToolPoint(clientX, clientY) : getPointerWorldPoint(clientX, clientY, actorEntry.model.position.y);
         if (!point) {
             clearAttackPreview();
             return;
@@ -2012,6 +2135,7 @@ function commitMovementPreview(clientX, clientY) {
     if (!movementPreviewCharacterId) return false;
     const entry = characterModels.get(movementPreviewCharacterId);
     if (!entry) return false;
+    navigationPointer = { x: clientX, y: clientY };
     const point = getMovementPointerPoint(clientX, clientY, entry);
     if (!point) return false;
 
@@ -2148,6 +2272,7 @@ async function autoEndBlockedCombatTurn() {
         || !window.isGM
         || combatState?.status !== 'active'
         || !current
+        || current.must_do_retry?.awaiting_decision
         || canTakeCombatTurn(current)
     ) {
         return;
@@ -2475,20 +2600,82 @@ async function applyQuickMedicalConsumable(characterId, entry, targetCharacterId
     });
 }
 
+function addBleedingPressureChoices(container, actor) {
+    if (!canActWithCombatCharacter(actor) || !actor.condition?.can_act) return;
+    const hold = actor.bleeding_pressure;
+    const areas = actor.bleeding_pressure_areas || [];
+    if (!hold && !areas.length) return;
+    const combat = combatState?.status === 'active';
+    const ownTurn = !combat || combatState.current_location_character_id === actor.location_character_id;
+    const labels = {head: 'Голова', leftarm: 'Левая рука', rightarm: 'Правая рука', leftleg: 'Левая нога', rightleg: 'Правая нога'};
+    const section = document.createElement('section');
+    section.className = 'medical-bleeding-pressure';
+    const control = (area, payment, caption, available) =>
+        `<button type="button" class="btn btn-sm btn-secondary" data-bleeding-area="${area}" data-bleeding-payment="${payment}" ${available ? '' : 'disabled'}>${caption}</button>`;
+    section.innerHTML = hold
+        ? `<strong>Перекрыто рукой · ${labels[hold.area] || 'Кровотечение'}</strong>
+           ${control('release', 'none', 'Освободить руку', ownTurn)}`
+        : `<strong>Перекрыть кровотечение рукой</strong>
+           ${areas.filter(area => Object.hasOwn(labels, area)).map(area => `<div class="medical-bleeding-row">
+               <span>${labels[area]}</span>
+               ${combat ? control(area, 'free', '1 СД', ownTurn && actor.free_actions_current > 0)
+                   + control(area, 'action', '1 ОД', ownTurn && actor.action_points_current > 0)
+                   : control(area, 'none', 'Перекрыть', true)}
+           </div>`).join('')}`;
+    section.querySelectorAll('[data-bleeding-area]').forEach(button => {
+        button.onclick = async () => {
+            button.disabled = true;
+            try {
+                const result = await Server.performLocationCombatAction(window.currentLobbyId, getCurrentLocationId(), {
+                    location_character_id: actor.location_character_id, action_key: 'bleeding_pressure',
+                    attribute_choice: button.dataset.bleedingArea, payment: button.dataset.bleedingPayment,
+                });
+                if (result.state) setCombatState(result.state);
+                closeMedicalConsumableMenu();
+                showNotification(result.narrative_action.name, 'success');
+            } catch (error) {
+                showNotification(error.message || 'Не удалось перекрыть кровотечение', 'system');
+                button.disabled = false;
+            }
+        };
+    });
+    container.prepend(section);
+}
+
 export async function showMedicalConsumableMenu(characterId, forcedTargetCharacterId = null, actorLocationCharacterIdHint = null) {
     ensureMedicalConsumableMenu();
-    medicalConsumableMenuState = { characterId };
+    const menuState = { characterId };
+    medicalConsumableMenuState = menuState;
 
     const [character,freshState] = await Promise.all([
         Server.getCharacter(characterId).catch(() => null),
         Server.getLocationCombatState(window.currentLobbyId,getCurrentLocationId()).catch(() => null),
     ]);
+    if (medicalConsumableMenuState !== menuState) return;
     if(freshState)setCombatState(freshState);
     const actorLocationCharacterId = actorLocationCharacterIdHint
         || findCombatCharacterByCharacterId(characterId)?.location_character_id
         || pendingStructureAction?.actorLocationCharacterId;
     const characterData = character?.data || null;
     const consumables = characterData ? getMedicalConsumableEntries(characterData) : [];
+    let patientData = characterData;
+    const treatingOther = forcedTargetCharacterId && Number(forcedTargetCharacterId) !== Number(characterId);
+    if (treatingOther) {
+        patientData = (await Server.inspectLocationCharacter(window.currentLobbyId, getCurrentLocationId(),
+            forcedTargetCharacterId, actorLocationCharacterId).catch(() => null))?.target_data || null;
+    }
+    const { getMedicalConsumableMenuGroups } = await import('./characterSheet.js');
+    let groups;
+    try {
+        groups = await getMedicalConsumableMenuGroups(consumables, patientData, freshState?.status === 'active');
+    } catch (_) {
+        // При недоступном каталоге остаются категории и профили сохранённых предметов.
+        const { medicalConsumableProfile, buildMedicalConsumableGroups } = await import('./medicalConsumables.js');
+        groups = buildMedicalConsumableGroups(consumables.map(entry => ({ ...entry,
+            medicalProfile: medicalConsumableProfile(entry.item), availableUses: 1,
+        })), null);
+    }
+    if (medicalConsumableMenuState !== menuState) return;
 
     medicalConsumableMenu.innerHTML = `
         <div class="medical-menu-drag-handle" style="display:flex; justify-content:space-between; align-items:center; gap:10px; padding:12px 14px; border-bottom:1px solid rgba(255,255,255,0.08); cursor:move; user-select:none; touch-action:none;">
@@ -2496,7 +2683,7 @@ export async function showMedicalConsumableMenu(characterId, forcedTargetCharact
             <button type="button" class="medical-close-btn" style="width:32px; height:32px; border-radius:999px; border:0; background:rgba(255,255,255,0.08); color:#fff; cursor:pointer; font-size:18px; line-height:1;">×</button>
         </div>
         <div style="padding:10px 14px; border-bottom:1px solid rgba(255,255,255,0.06); opacity:0.8; font-size:13px;">
-            Быстрый список предметов для применения в бою и вне боя.
+            Пациент: ${escapeHtml(treatingOther ? patientData?.basic?.name || 'другой персонаж' : characterData?.basic?.name || character?.name || 'вы')}. Раскройте нужную категорию.
         </div>
         <div class="medical-menu-body" style="flex:1 1 auto; min-height:0; padding:12px 14px; overflow-y:auto; overscroll-behavior:contain; scrollbar-gutter:stable;"></div>
     `;
@@ -2507,96 +2694,118 @@ export async function showMedicalConsumableMenu(characterId, forcedTargetCharact
     } else if (!consumables.length) {
         body.innerHTML = '<div style="opacity:0.75;">В инвентаре нет расходников</div>';
     } else {
-        consumables.forEach((entry) => {
-            const item = entry.item || {};
-            const row = document.createElement('button');
-            row.type = 'button';
-            row.style.cssText = `
-                width:100%;
-                display:flex;
-                justify-content:space-between;
-                align-items:center;
-                gap:12px;
-                padding:10px 12px;
-                margin-bottom:8px;
-                border-radius:12px;
-                border:1px solid rgba(255,255,255,0.10);
-                background:rgba(255,255,255,0.04);
-                color:#fff;
-                cursor:pointer;
-                text-align:left;
-            `;
-            row.innerHTML = `
-                <div style="min-width:0;">
-                    <div style="font-weight:700; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${item.name || 'Расходник'}</div>
-                    <div style="opacity:0.72; font-size:12px;">${entry.rootLabel || 'Инвентарь'}${item.quantity > 1 ? ` · ${item.quantity} шт.` : ''}</div>
-                </div>
-                <div style="flex:0 0 auto; padding:6px 10px; border-radius:999px; background:rgba(108,176,111,0.18); color:#d8ffd8; font-weight:700;">Использовать</div>
-            `;
-            row.onclick = async (event) => {
-                event.stopPropagation();
-                try {
-                    const direct = item.attributes?.consumable?.direct || {};
-                    const needsTarget = direct.target_required
-                        || direct.application_form === 'injectable'
-                        || direct.requires_injury
-                        || direct.wound_treatment
-                        || direct.requires_infusion_tool;
-                    if (needsTarget && !forcedTargetCharacterId) {
-                        const choice = document.createElement('div');
-                        choice.style.cssText = 'display:flex;gap:8px;margin:-2px 0 10px;';
-                        choice.innerHTML = `
-                            <button type="button" class="medical-target-self btn btn-sm btn-secondary">Себе</button>
-                            <button type="button" class="medical-target-map btn btn-sm btn-secondary">Выбрать модель на карте</button>
-                        `;
-                        row.after(choice);
-                        row.disabled = true;
-                        choice.querySelector('.medical-target-self').onclick = async () => {
-                            try {
-                                closeMedicalConsumableMenu();
-                                await applyQuickMedicalConsumable(
-                                    characterId, entry, characterId, actorLocationCharacterId
-                                );
-                            } catch (error) {
-                                showNotification(error.message || 'Не удалось использовать расходник', 'system');
-                            } finally {
-                                row.disabled = false;
-                                choice.remove();
-                            }
-                        };
-                        choice.querySelector('.medical-target-map').onclick = () => {
-                            const started = beginPendingCombatAction({
-                                actorCharacterId: characterId,
-                                actorLocationCharacterId,
-                                actionKey: 'use_item',
-                                itemPath: entry.path,
-                                itemId: item.id,
-                                onResolve: ({ targetCharacterId }) => applyQuickMedicalConsumable(
-                                    characterId, entry, targetCharacterId, actorLocationCharacterId
-                                ),
-                            });
-                            if (started) closeMedicalConsumableMenu();
-                            else {
-                                row.disabled = false;
-                                choice.remove();
-                            }
-                        };
-                        return;
-                    } else {
+        groups.forEach(group => {
+            const section = document.createElement('details');
+            section.className = `medical-consumable-group${group.recommended ? ' medical-consumable-recommended' : ''}`;
+            const summary = document.createElement('summary');
+            summary.textContent = `${group.label} · ${group.entries.length}`;
+            section.appendChild(summary);
+            const contents = document.createElement('div');
+            contents.className = 'medical-consumable-group-items';
+            section.appendChild(contents);
+            body.appendChild(section);
+            if (group.recommended && !group.entries.length) {
+                const empty = document.createElement('p');
+                empty.textContent = patientData?.health
+                    ? 'В наличии нет расходников для выявленных травм и состояний.'
+                    : 'Не удалось получить состояние пациента. Расходники доступны в категориях ниже.';
+                contents.appendChild(empty);
+            }
+            group.entries.forEach((entry) => {
+                const item = entry.item || {};
+                const row = document.createElement('button');
+                row.type = 'button';
+                row.style.cssText = `
+                    width:100%;
+                    display:flex;
+                    justify-content:space-between;
+                    align-items:center;
+                    gap:12px;
+                    padding:10px 12px;
+                    margin-bottom:8px;
+                    border-radius:12px;
+                    border:1px solid rgba(255,255,255,0.10);
+                    background:rgba(255,255,255,0.04);
+                    color:#fff;
+                    cursor:pointer;
+                    text-align:left;
+                `;
+                row.innerHTML = `
+                    <div style="min-width:0;">
+                        <div style="font-weight:700; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${escapeHtml(item.name || 'Расходник')}</div>
+                        <div style="opacity:0.72; font-size:12px;">${escapeHtml(entry.rootLabel || 'Инвентарь')}${item.quantity > 1 ? ` · ${Number(item.quantity)} шт.` : ''}</div>
+                        ${entry.medicalReasons?.length ? `<div class="medical-consumable-reasons">${escapeHtml(entry.medicalReasons.join(' · '))}</div>` : ''}
+                    </div>
+                    <div style="flex:0 0 auto; padding:6px 10px; border-radius:999px; background:rgba(108,176,111,0.18); color:#d8ffd8; font-weight:700;">Использовать</div>
+                `;
+                row.onclick = async (event) => {
+                    event.stopPropagation();
+                    try {
+                        const direct = entry.medicalProfile?.direct || item.attributes?.consumable?.direct || {};
+                        const needsTarget = direct.target_required
+                            || direct.application_form === 'injectable'
+                            || direct.requires_injury
+                            || direct.wound_treatment
+                            || direct.requires_infusion_tool;
+                        if (needsTarget && !forcedTargetCharacterId) {
+                            const choice = document.createElement('div');
+                            choice.style.cssText = 'display:flex;gap:8px;margin:-2px 0 10px;';
+                            choice.innerHTML = `
+                                <button type="button" class="medical-target-self btn btn-sm btn-secondary">Себе</button>
+                                <button type="button" class="medical-target-map btn btn-sm btn-secondary">Выбрать модель на карте</button>
+                            `;
+                            row.after(choice);
+                            row.disabled = true;
+                            choice.querySelector('.medical-target-self').onclick = async () => {
+                                try {
+                                    closeMedicalConsumableMenu();
+                                    await applyQuickMedicalConsumable(
+                                        characterId, entry, characterId, actorLocationCharacterId
+                                    );
+                                } catch (error) {
+                                    showNotification(error.message || 'Не удалось использовать расходник', 'system');
+                                } finally {
+                                    row.disabled = false;
+                                    choice.remove();
+                                }
+                            };
+                            choice.querySelector('.medical-target-map').onclick = () => {
+                                const started = beginPendingCombatAction({
+                                    actorCharacterId: characterId,
+                                    actorLocationCharacterId,
+                                    actionKey: 'use_item',
+                                    itemPath: entry.path,
+                                    itemId: item.id,
+                                    onResolve: ({ targetCharacterId }) => applyQuickMedicalConsumable(
+                                        characterId, entry, targetCharacterId, actorLocationCharacterId
+                                    ),
+                                });
+                                if (started) closeMedicalConsumableMenu();
+                                else {
+                                    row.disabled = false;
+                                    choice.remove();
+                                }
+                            };
+                            return;
+                        } else {
+                            closeMedicalConsumableMenu();
+                            await applyQuickMedicalConsumable(
+                                characterId, entry, forcedTargetCharacterId, actorLocationCharacterId
+                            );
+                        }
                         closeMedicalConsumableMenu();
-                        await applyQuickMedicalConsumable(
-                            characterId, entry, forcedTargetCharacterId, actorLocationCharacterId
-                        );
+                    } catch (error) {
+                        showNotification(error.message || 'Не удалось использовать расходник', 'system');
                     }
-                    closeMedicalConsumableMenu();
-                } catch (error) {
-                    showNotification(error.message || 'Не удалось использовать расходник', 'system');
-                }
-            };
-            body.appendChild(row);
+                };
+                contents.appendChild(row);
+            });
         });
     }
 
+    if (!forcedTargetCharacterId || Number(forcedTargetCharacterId) === Number(characterId)) {
+        addBleedingPressureChoices(body, findCombatCharacterByCharacterId(characterId));
+    }
     if(characterData && actorLocationCharacterId && combatState?.status!=='active') {
         const {renderProsthesisSurgery}=await import('./prosthesisSurgery.js');
         await renderProsthesisSurgery(body,characterData,characterId,forcedTargetCharacterId,{
@@ -2675,6 +2884,7 @@ export async function showMedicalConsumableMenu(characterId, forcedTargetCharact
         await loadLimbs();
     }
 
+    if (medicalConsumableMenuState !== menuState) return;
     const closeBtn = medicalConsumableMenu.querySelector('.medical-close-btn');
     if (closeBtn) closeBtn.onclick = () => closeMedicalConsumableMenu();
 
@@ -2711,7 +2921,7 @@ function showNarrativeActionModal(characterId) {
         justify-content:center; padding:16px; background:rgba(0,0,0,.58);
     `;
     modal.innerHTML = `
-        <form style="width:min(460px, 100%); background:#171b16; color:#e7e0cb; border:1px solid #625b42; border-radius:8px; padding:18px; box-shadow:0 18px 55px rgba(0,0,0,.58);">
+        <form class="combat-action-dialog">
             <h3 style="margin:0 0 14px;">Другое действие</h3>
             <label style="display:grid; gap:5px; margin-bottom:12px;">
                 <span>Что делает персонаж</span>
@@ -2725,7 +2935,7 @@ function showNarrativeActionModal(characterId) {
                 <input name="roll_required" type="checkbox">
                 <span>Требуется проверка навыка</span>
             </label>
-            <div data-narrative-skill-row style="display:grid;grid-template-columns:1fr 120px;gap:10px;margin-bottom:16px;opacity:.45;">
+            <div style="display:grid;grid-template-columns:minmax(0,1fr) minmax(90px,28%);gap:10px;margin-bottom:16px;">
             <label style="display:grid; gap:5px;">
                 <span>Навык</span>
                 <select name="skill_path" class="form-control" disabled>
@@ -2748,12 +2958,10 @@ function showNarrativeActionModal(characterId) {
     const rollInput = form.elements.roll_required;
     const skillInput = form.elements.skill_path;
     const difficultyInput = form.elements.difficulty;
-    const skillRow = modal.querySelector('[data-narrative-skill-row]');
     const updateAwarenessMode = bindAwarenessMode(form, () => characterId);
     rollInput.addEventListener('change', () => {
         skillInput.disabled = !rollInput.checked;
         difficultyInput.disabled = !rollInput.checked;
-        skillRow.style.opacity = rollInput.checked ? '1' : '.45';
         updateAwarenessMode?.();
     });
     modal.querySelector('[data-narrative-cancel]').onclick = closeNarrativeActionModal;
@@ -2817,18 +3025,22 @@ async function showFireAndWaterMenu(character) {
     if (!modal) {
         modal = document.createElement('div');
         modal.id = 'combat-fire-water-menu';
-        modal.style.cssText = 'position:fixed;inset:0;z-index:10060;display:flex;align-items:center;justify-content:center;padding:16px;background:rgba(0,0,0,.48);';
         document.body.appendChild(modal);
     }
     const selectedTarget=modal.querySelector('.fire-water-target')?.value;
-    modal.innerHTML = `<div style="width:min(440px,100%);max-height:85vh;overflow:auto;padding:18px;border-radius:14px;background:#171e1c;color:#f4f1e8;">
-        <div style="display:flex;justify-content:space-between;"><strong>Тушение огня</strong><button type="button" class="fire-close btn btn-secondary">×</button></div>
-        <p>Тушить себя: 3 ОД, d20 против СЛ 12 + стресс + модификатор смеси, без бонуса навыка.</p>
-        <button type="button" class="fire-extinguish btn btn-secondary">Тушить себя · 3 ОД</button>
-        <p>Сначала возьмите воду в свободную руку. Обливание всей ёмкостью стоит ещё 2 ОД и сокращает горение на 2 раунда за литр.</p>
-        <div class="fire-water-items" style="display:grid;gap:6px;"></div>
-        <label style="display:block;margin-top:12px;">Кого облить <select class="combat-dialog-select fire-water-target" style="width:100%;"></select></label>
-        <button type="button" class="fire-pour btn btn-primary" style="margin-top:10px;">Облить водой · 2 ОД</button>
+    modal.innerHTML = `<div class="fire-water-dialog" role="dialog" aria-modal="true" aria-labelledby="fire-water-title">
+        <header><h3 id="fire-water-title">Тушение огня</h3><button type="button" class="fire-close btn btn-secondary" aria-label="Закрыть тушение огня">×</button></header>
+        <section class="fire-water-section">
+            <button type="button" class="fire-extinguish btn btn-secondary">Тушить себя · 3 ОД</button>
+            <p>К20 против СЛ 12 + стресс + модификатор смеси, без бонуса навыка.</p>
+        </section>
+        <section class="fire-water-section">
+            <h4>Обливание водой</h4>
+            <p>Уменьшает горение на 2 раунда за каждый литр.</p>
+            <div class="fire-water-items"></div>
+            <label>Кого облить <select class="combat-dialog-select fire-water-target"></select></label>
+            <button type="button" class="fire-pour btn btn-primary">Облить водой · 2 ОД</button>
+        </section>
     </div>`;
     const close = () => modal.remove();
     modal.querySelector('.fire-close').onclick = close;
@@ -2846,8 +3058,10 @@ async function showFireAndWaterMenu(character) {
                 : result.narrative_action?.name || 'Действие оплачивается', check && !check.success ? 'system' : 'success');
             if (key==='prepare_water' && !result.pending_action && modal.isConnected) {
                 const updated=result.character || result.state?.characters?.find(item=>item.character_id===character.character_id);
-                if (updated) await showFireAndWaterMenu(updated);
-                else close();
+                if (updated) {
+                    await showFireAndWaterMenu(updated);
+                    modal.querySelector('.fire-pour')?.focus();
+                } else close();
             } else close();
         } catch (error) {
             buttons.forEach((button,index) => { button.disabled = disabledBefore[index]; });
@@ -2858,17 +3072,19 @@ async function showFireAndWaterMenu(character) {
     modal.querySelector('.fire-extinguish').onclick = () => perform('extinguish_fire');
     const list = modal.querySelector('.fire-water-items');
     const water = options.water || [];
-    water.forEach(entry => {
+    const held = character.water_in_hand;
+    const litres = value => `${Number(Number(value).toFixed(2)).toLocaleString('ru')} л`;
+    if (held) list.textContent = `В руке: ${held.name || 'Вода'} · ${litres(held.litres)}`;
+    else water.forEach(entry => {
         const button = document.createElement('button');
         button.type = 'button'; button.className = 'btn btn-secondary';
         const source = {pockets:'Карманы',backpack:'Рюкзак',compatible_pouch:'Разгрузка',incompatible_pouch:'Подсумок'}[entry.source] || 'Инвентарь';
         const extra = [entry.deep_pockets?'Глубокие карманы':'',entry.limb_penalty?'повреждена рука':''].filter(Boolean).join(', ');
-        button.textContent = `Взять: ${entry.name} · ${Number(entry.litres.toFixed(2)).toLocaleString('ru')} л · ${source} · ${entry.action_points} ОД${extra?` (${extra})`:''}`;
-        button.disabled = Boolean(character.water_in_hand);
+        button.textContent = `Взять: ${entry.name} · ${litres(entry.litres)} · ${source} · ${entry.action_points} ОД${extra?` (${extra})`:''}`;
         button.onclick = () => perform('prepare_water', { item_path: entry.path });
         list.appendChild(button);
     });
-    if (!water.length) list.textContent = 'В инвентаре нет доступной воды.';
+    if (!held && !water.length) list.textContent = 'В инвентаре нет доступной воды.';
     const targets = modal.querySelector('.fire-water-target');
     const availableIds = new Set(options.target_ids.map(Number));
     const available = [character, ...(combatState?.characters || []).filter(target => target.character_id !== character.character_id)]
@@ -2879,7 +3095,7 @@ async function showFireAndWaterMenu(character) {
         targets.appendChild(option);
     });
     if(selectedTarget && Array.from(targets.options).some(option=>option.value===selectedTarget))targets.value=selectedTarget;
-    modal.querySelector('.fire-pour').disabled = !character.water_in_hand;
+    modal.querySelector('.fire-pour').disabled = !held || !targets.value;
     modal.querySelector('.fire-pour').onclick = () => perform('pour_water', { target_character_id: Number(targets.value) });
 }
 
@@ -2893,15 +3109,15 @@ function showReactionReserveMenu(character) {
         document.body.appendChild(modal);
     }
     modal.innerHTML = `
-        <form style="width:min(420px,calc(100vw - 32px));padding:18px;border:1px solid rgba(255,255,255,.17);border-radius:14px;background:rgba(18,23,22,.98);color:#f4f1e8;box-shadow:0 20px 60px rgba(0,0,0,.55);">
-            <div style="display:flex;justify-content:space-between;gap:12px;align-items:center;"><strong style="font-size:18px;">Реакция</strong><button type="button" class="reaction-close btn btn-sm btn-secondary">×</button></div>
+        <form class="combat-action-dialog" style="--combat-action-dialog-width:420px;">
+            <div style="display:flex;justify-content:space-between;gap:12px;align-items:center;"><strong style="font-size:18px;">Реакция</strong><button type="button" class="reaction-close btn btn-sm btn-secondary" aria-label="Закрыть">×</button></div>
             <div style="margin:8px 0 14px;font-size:12px;opacity:.76;">Отложенные ресурсы нельзя использовать в свой ход. В чужой ход вы запросите разрешение у ГМа.</div>
-            <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:9px;">
-                <label>ОД<input name="action_points" type="number" min="0" max="${character.action_points_current || 0}" value="0" style="width:100%;"></label>
-                <label>СД<input name="free_actions" type="number" min="0" max="${character.free_actions_current || 0}" value="0" style="width:100%;"></label>
-                <label>ОП<input name="movement_points" type="number" min="0" max="${character.movement_points_current || 0}" value="0" style="width:100%;"></label>
+            <div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:9px;">
+                <label style="display:grid;gap:5px;">ОД<input name="action_points" type="number" min="0" max="${character.action_points_current || 0}" value="0"></label>
+                <label style="display:grid;gap:5px;">СД<input name="free_actions" type="number" min="0" max="${character.free_actions_current || 0}" value="0"></label>
+                <label style="display:grid;gap:5px;">ОП<input name="movement_points" type="number" min="0" max="${character.movement_points_current || 0}" value="0"></label>
             </div>
-            <label style="display:block;margin-top:12px;">Триггер<input name="trigger" type="text" maxlength="240" placeholder="Например: если враг выйдет из-за укрытия" style="width:100%;"></label>
+            <label style="display:grid;gap:5px;margin-top:12px;">Триггер<input name="trigger" type="text" maxlength="240" placeholder="Например: если враг выйдет из-за укрытия"></label>
             <button type="submit" class="btn btn-primary" style="width:100%;margin-top:15px;">Отложить реакцию</button>
         </form>
     `;
@@ -2959,8 +3175,8 @@ function showHelpReserveMenu(character) {
         )),
     ].join('');
     modal.innerHTML = `
-        <form style="width:min(440px,calc(100vw - 32px));padding:18px;border:1px solid rgba(255,255,255,.17);border-radius:14px;background:rgba(18,23,22,.98);color:#f4f1e8;box-shadow:0 20px 60px rgba(0,0,0,.55);">
-            <div style="display:flex;justify-content:space-between;gap:12px;align-items:center;"><strong style="font-size:18px;">Помощь</strong><button type="button" class="help-close btn btn-sm btn-secondary">×</button></div>
+        <form class="combat-action-dialog" style="--combat-action-dialog-width:440px;">
+            <div style="display:flex;justify-content:space-between;gap:12px;align-items:center;"><strong style="font-size:18px;">Помощь</strong><button type="button" class="help-close btn btn-sm btn-secondary" aria-label="Закрыть">×</button></div>
             <div style="margin:8px 0 14px;font-size:12px;opacity:.76;">ОД резервируются сейчас. Если их не хватает, остаток будет списан в следующем ходу. В чужой ход запросите помощь у ГМа; после подтверждения следующая подходящая проверка цели получит преимущество.</div>
             <label style="display:grid;gap:5px;margin-bottom:10px;">Кому помочь<select name="target_character_id">${targetOptions}</select></label>
             <label style="display:grid;gap:5px;margin-bottom:10px;max-width:140px;">Стоимость, ОД<input name="action_points" type="number" min="1" max="30" value="1"></label>
@@ -3027,8 +3243,8 @@ function showGmEventMenu() {
         </label>
     `).join('');
     modal.innerHTML = `
-        <form style="width:min(440px,calc(100vw - 32px));max-height:calc(100vh - 32px);overflow:auto;padding:18px;border:1px solid rgba(255,255,255,.17);border-radius:14px;background:rgba(18,23,22,.98);color:#f4f1e8;box-shadow:0 20px 60px rgba(0,0,0,.55);">
-            <div style="display:flex;justify-content:space-between;gap:12px;align-items:center;"><strong style="font-size:18px;">Событие ГМа</strong><button type="button" class="gm-event-close btn btn-sm btn-secondary">×</button></div>
+        <form class="combat-action-dialog" style="--combat-action-dialog-width:440px;">
+            <div style="display:flex;justify-content:space-between;gap:12px;align-items:center;"><strong style="font-size:18px;">Событие ГМа</strong><button type="button" class="gm-event-close btn btn-sm btn-secondary" aria-label="Закрыть">×</button></div>
             <label style="display:grid;gap:5px;margin:13px 0 9px;">Событие
                 <select name="type">
                     <option value="stress">Стресс</option>
@@ -3186,7 +3402,8 @@ function showManualMustDoModal(actor) {
 
 async function performMustDoRetry(actor, manualPayload = null) {
     const { limit, remaining } = getMustDoUsage(actor);
-    if (remaining <= 0) {
+    const declined = manualPayload?.attribute_choice?.decline === true;
+    if (remaining <= 0 && !declined) {
         showNotification(`Лимит «Должен это сделать» исчерпан: 0/${limit}`, 'system');
         return false;
     }
@@ -3201,10 +3418,12 @@ async function performMustDoRetry(actor, manualPayload = null) {
             {
                 location_character_id: actor.location_character_id,
                 action_key: 'must_do_it',
+                ...(actor?.must_do_retry?.awaiting_decision ? {attribute_choice:{retry_id:actor.must_do_retry.id}} : {}),
                 ...(manualPayload || {}),
             },
         );
         const details = result?.must_do_it || {};
+        if (result?.state) setCombatState(result.state);
         const check = details.check || {};
         const uses = Number.isFinite(Number(details.uses_remaining))
             ? ` Осталось применений: ${details.uses_remaining}/${details.use_limit}.`
@@ -3212,6 +3431,15 @@ async function performMustDoRetry(actor, manualPayload = null) {
         if (details.kind === 'medical' && details.medical_retry) {
             const sheet = await import('./characterSheet.js');
             await sheet.resolveMustDoMedicalRetry(details.medical_retry, Boolean(check.success));
+        }
+        if (declined) {
+            showNotification('Переброс отклонён. Применён результат исходного броска.', 'system');
+            return true;
+        }
+        if (details.checks?.length > 1) {
+            const succeeded = details.checks.filter(item => item.success).length;
+            showNotification(`Должен это сделать: переброшено промахов ${details.checks.length}, попаданий ${succeeded}.${uses}`, succeeded ? 'success' : 'system');
+            return true;
         }
         showNotification(
             `Должен это сделать: d20 ${check.roll ?? '—'}, итог ${check.total ?? '—'} против СЛ ${check.difficulty ?? '—'} — ${check.success ? 'успех' : 'провал'}.${uses}`,
@@ -3222,6 +3450,42 @@ async function performMustDoRetry(actor, manualPayload = null) {
         showNotification(error.message || 'Не удалось повторить проверку', 'system');
         return false;
     }
+}
+
+let pendingAttackRetryModal = null;
+function syncPendingAttackRetry() {
+    const actor = combatState?.current_character;
+    const retry = actor?.must_do_retry;
+    if (!retry?.awaiting_decision || !canActWithCombatCharacter(actor)) {
+        pendingAttackRetryModal?.remove();
+        pendingAttackRetryModal = null;
+        return;
+    }
+    if (pendingAttackRetryModal?.dataset.retryId === retry.id) return;
+    pendingAttackRetryModal?.remove();
+    const modal = document.createElement('div');
+    modal.className = 'modal';
+    modal.dataset.retryId = retry.id;
+    modal.innerHTML = `<div class="modal-content" style="max-width:520px;">
+        <h3>Должен это сделать</h3>
+        <p>${escapeHtml(actor.name)}: ${escapeHtml(retry.name || 'Провал проверки')}.</p>
+        <p>${retry.kind === 'explosive' ? 'Граната ещё не взорвалась.' : 'Промах по цели. Случайное попадание в другого персонажа будет проверено после решения.'} Можно потратить применение и получить 1 стресс, чтобы перебросить проверку.</p>
+        <p>ОД и боеприпас уже потрачены. Повторно они не списываются.</p>
+        <p>Осталось применений: <strong>${getMustDoUsage(actor).remaining}/${getMustDoUsage(actor).limit}</strong></p>
+        <div style="display:flex;gap:10px;justify-content:flex-end;">
+            <button class="btn btn-secondary retry-decline">Принять провал</button>
+            <button class="btn btn-warning retry-accept">Перебросить · 1 стресс</button>
+        </div></div>`;
+    const decide = async decline => {
+        modal.querySelectorAll('button').forEach(button => { button.disabled = true; });
+        const succeeded = await performMustDoRetry(actor, {attribute_choice:{decline,retry_id:retry.id}});
+        if (succeeded) modal.remove();
+        else modal.querySelectorAll('button').forEach(button => { button.disabled = false; });
+    };
+    modal.querySelector('.retry-decline').onclick = () => decide(true);
+    modal.querySelector('.retry-accept').onclick = () => decide(false);
+    document.body.appendChild(modal);
+    pendingAttackRetryModal = modal;
 }
 
 function showConsolationMenu(actor) {
@@ -3265,6 +3529,98 @@ function showConsolationMenu(actor) {
             showNotification(error.message || 'Не удалось утешить союзника', 'system');
         }
     };
+}
+
+function showStealthActions(actor) {
+    if (!actor) return;
+    document.getElementById('location-stealth-modal')?.remove();
+    const modal = document.createElement('div');
+    modal.id = 'location-stealth-modal';
+    modal.className = 'modal';
+    modal.style.display = 'flex';
+    const panel = document.createElement('div');
+    panel.className = 'modal-content location-stealth-dialog';
+    const title = document.createElement('h3');
+    title.textContent = 'Скрытность';
+    const status = document.createElement('p');
+    const hasRoll = actor.stealth?.total != null;
+    status.textContent = hasRoll ? `Итог скрытности ${actor.stealth.total}`
+        : actor.stealth ? 'Полное укрытие скрывает вас от противников за преградой.'
+        : 'Достаточно укрыться от одного противника или выйти из его поля зрения. В высокой траве нужно лечь.';
+    const feedback = document.createElement('p');
+    feedback.className = 'location-stealth-feedback';
+    feedback.setAttribute('role', 'status');
+    feedback.hidden = true;
+    const actions = document.createElement('div');
+    actions.className = 'form-actions';
+    const inCombat = combatState?.status === 'active';
+    const choices = hasRoll
+        ? [['Скрыться усиленно', 'stealth_enhance']]
+        : [['Скрыться', 'stealth_hide']];
+    if (inCombat) {
+        choices.push(['Искать взглядом · 2 ОД', 'stealth_search', 'visual'],
+            ['Искать на слух · 2 ОД', 'stealth_search', 'hearing']);
+    }
+    if (actor.stealth) choices.push(['Говорить', 'stealth_speak'], ['Крикнуть', 'stealth_shout']);
+    for (const [label, action, sense] of choices) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'btn btn-secondary';
+        button.textContent = label;
+        if (action === 'stealth_enhance') {
+            button.classList.add('location-stealth-enhance');
+            button.textContent = `${label} · ${inCombat ? '5 ОД' : '5 ОД в бою'}`;
+            const bonus = document.createElement('span');
+            bonus.textContent = '+3 к результату скрытности';
+            button.append(bonus);
+            const unavailable = actor.stealth.enhanced ? 'Этот бросок уже усилен.'
+                : inCombat && combatState.current_location_character_id !== actor.location_character_id ? 'Дождитесь своего хода.'
+                : inCombat && actor.action_points_current < 5 ? 'Для усиления нужно 5 ОД.' : '';
+            if (unavailable) {
+                button.disabled = true;
+                const reason = document.createElement('small');
+                reason.textContent = unavailable;
+                status.append(document.createElement('br'), reason);
+            }
+        }
+        button.onclick = async () => {
+            feedback.hidden = false;
+            feedback.classList.remove('is-error');
+            feedback.textContent = action === 'stealth_hide' ? 'Проверяем, видят ли персонажа…' : 'Проверяем действие…';
+            const enabled = actions.querySelectorAll('button:enabled');
+            for (const control of enabled) control.disabled = true;
+            try {
+                const result = await Server.performLocationCombatAction(window.currentLobbyId, getCurrentLocationId(), {
+                    location_character_id: actor.location_character_id,
+                    action_key: action,
+                    attribute_choice: sense,
+                });
+                setCombatState(result.state);
+                const detail = result.narrative_action;
+                const message = action === 'stealth_search'
+                    ? (detail.positions.length ? detail.positions.map(position =>
+                        `${position.name} · клетка (${position.x}, ${position.y}) · этаж ${position.level}`).join('\n')
+                        : 'Поиск ничего не обнаружил')
+                    : detail.radius ? `${detail.name} · до ${detail.radius} м` : `Итог скрытности ${detail.total}`;
+                showNotification(message, 'system');
+                modal.remove();
+            } catch (failure) {
+                feedback.classList.add('is-error');
+                feedback.textContent = failure.message;
+                for (const control of enabled) control.disabled = false;
+            }
+        };
+        actions.append(button);
+    }
+    const close = document.createElement('button');
+    close.type = 'button';
+    close.className = 'btn btn-secondary';
+    close.textContent = 'Закрыть';
+    close.onclick = () => modal.remove();
+    actions.append(close);
+    panel.append(title, status, feedback, actions);
+    modal.append(panel);
+    document.body.append(modal);
 }
 
 function showCombatActionMenu(clientX, clientY, characterId) {
@@ -3475,12 +3831,7 @@ function showCombatActionMenu(clientX, clientY, characterId) {
         }
     }
     if (combatState?.status === 'active' && combatCharacter?.location_character_id) {
-        const gunpointTargetTurn = Boolean(
-            combatCharacter.gunpoint
-            && Number(combatCharacter.gunpoint.target_location_character_id)
-                === Number(combatState.current_location_character_id)
-        );
-        if (!isCurrentTurn && gunpointTargetTurn) {
+        if (combatCharacter.gunpoint?.can_shoot && canActWithCombatCharacter(combatCharacter)) {
             menuItems.push({
                 label: 'Выстрелить',
                 actionKey: 'gunpoint_shot',
@@ -3490,26 +3841,7 @@ function showCombatActionMenu(clientX, clientY, characterId) {
                 ringRadius: 165,
                 requiresCombat: true,
                 allowReaction: true,
-                action: async () => {
-                    try {
-                        const result = await Server.performLocationCombatAction(
-                            window.currentLobbyId,
-                            getCurrentLocationId(),
-                            {
-                                location_character_id: combatCharacter.location_character_id,
-                                action_key: 'gunpoint_shot',
-                            },
-                        );
-                        if (notifyWillFailure(result)) return;
-                        const hit = result?.attack?.results?.[0] || {};
-                        showNotification(
-                            `Выстрел в упор: d20 ${hit.roll ?? '—'}, урон ${Math.round(Number(hit.damage) || 0)}`,
-                            'success',
-                        );
-                    } catch (error) {
-                        showNotification(error.message || 'Не удалось выстрелить в упор', 'system');
-                    }
-                },
+                action: () => performGunpointShot(characterId),
             });
         }
         const hasReserve = Boolean(combatCharacter.reaction_reserve);
@@ -3612,6 +3944,15 @@ function showCombatActionMenu(clientX, clientY, characterId) {
 
     if (condition.state === 'active') {
         menuItems.push({
+            label: 'Скрытность',
+            key: 'stealth',
+            icon: '◐',
+            title: 'Скрыться, усилить скрытность или искать скрывшихся',
+            angle: 158,
+            ringRadius: 165,
+            action: () => showStealthActions(combatCharacter),
+        });
+        menuItems.push({
             label: 'Другое',
             key: 'narrative',
             icon: '…',
@@ -3642,8 +3983,8 @@ function showCombatActionMenu(clientX, clientY, characterId) {
     }
     if (canControlCharacter(characterId) && condition.state === 'active') {
         menuItems.push({
-            label: 'Осмотреть', key: 'inspect-location', icon: '⌕',
-            title: 'Выбрать клетку или объект в поле зрения персонажа', angle: 58, ringRadius: 165,
+            label: 'Осмотр клетки', key: 'inspect-location', icon: '⌕',
+            title: 'Проверить клетку или объект в поле зрения на ловушки', angle: 58, ringRadius: 165,
             action: () => beginTrapTargeting(characterId, { operation: 'detect' }),
         });
         menuItems.push({
@@ -4234,7 +4575,7 @@ function showMeleeCombatMenu(characterId) {
         menu.id = 'melee-combat-menu';
         menu.style.cssText = `
             position:fixed; inset:0; z-index:10040; display:none;
-            align-items:center; justify-content:center; background:rgba(0,0,0,.38);
+            align-items:center; justify-content:center; padding:16px; background:rgba(0,0,0,.38);
         `;
         menu.addEventListener('pointerdown', (event) => {
             if (event.target === menu) menu.style.display = 'none';
@@ -4272,56 +4613,58 @@ function showMeleeCombatMenu(characterId) {
         });
     };
     const actions = [
-        { label: `Замах · ${actor.melee_swing_action_points??1} ОД`, run: () => directAction('melee_swing', { label: 'Замах подготовлен' }) },
-        { label: 'Выхватить вещь · 3 ОД', run: () => targetAction('melee_disarm') },
-        { label: 'Толкнуть · 2 ОД', run: () => targetAction('melee_shove') },
-        { label: 'Захват · 4 ОД', run: () => targetAction('grapple') },
+        { label: `Замах · ${actor.melee_swing_action_points??1} ОД`, icon: 'swing', run: () => directAction('melee_swing', { label: 'Замах подготовлен' }) },
+        { label: 'Выхватить вещь · 3 ОД', icon: 'disarm', run: () => targetAction('melee_disarm') },
+        { label: 'Толкнуть · 2 ОД', icon: 'shove', run: () => targetAction('melee_shove') },
+        { label: 'Захват · 4 ОД', icon: 'grapple', run: () => targetAction('grapple') },
     ];
     if (actor.grappled_by_id) {
         actions.push({
             label: 'Освободиться · 4 ОД',
+            icon: 'escape',
             run: () => directAction('grapple_escape', { label: 'Попытка освобождения' }),
         });
         actions.push({
             label: 'Отчаянная атака · 3 ОД',
+            icon: 'desperate',
             run: () => directAction('grapple_desperate_attack', { label: 'Отчаянная атака' }),
         });
     }
     if (actor.grapple_target_id) {
         actions.push(
-            { label: 'Усилить хват · 3 ОД', run: () => directAction('grapple_strengthen', { label: 'Хват усилен' }) },
-            { label: 'Живой щит · 3 ОД', run: () => directAction('grapple_live_shield', { label: 'Цель используется как живой щит' }) },
-            { label: 'Удушение · 5 ОД', run: () => directAction('grapple_choke', { label: 'Удушение' }) },
-            { label: 'Болевой прием · 3 ОД', run: () => directAction('grapple_pain_hold', { label: 'Болевой прием' }) },
-            { label: 'Отпустить · 1 СД', run: () => directAction('grapple_release', { label: 'Цель отпущена' }) },
+            { label: 'Усилить хват · 3 ОД', icon: 'strengthen', run: () => directAction('grapple_strengthen', { label: 'Хват усилен' }) },
+            { label: 'Живой щит · 3 ОД', icon: 'live_shield', run: () => directAction('grapple_live_shield', { label: 'Цель используется как живой щит' }) },
+            { label: 'Удушение · 5 ОД', icon: 'choke', run: () => directAction('grapple_choke', { label: 'Удушение' }) },
+            { label: 'Болевой прием · 3 ОД', icon: 'hold', run: () => directAction('grapple_pain_hold', { label: 'Болевой прием' }) },
+            { label: 'Отпустить · 1 СД', icon: 'release', run: () => directAction('grapple_release', { label: 'Цель отпущена' }) },
         );
     }
     const blockButtons = [1, 2, 3, 4].map(cost =>
-        `<button type="button" class="btn btn-sm btn-secondary melee-block-option" data-cost="${cost}">Блок · ${Math.max(0,cost-(actor.melee_block_discount||0))} ОД</button>`
+        `<button type="button" class="btn btn-sm btn-secondary melee-block-option" data-cost="${cost}">${combatActionIcon('block')}Блок · ${Math.max(0,cost-(actor.melee_block_discount||0))} ОД</button>`
     ).join('');
     menu.innerHTML = `
-        <div style="width:min(540px,calc(100vw - 24px)); max-height:calc(100vh - 30px);
-            overflow:auto; padding:16px; border:1px solid rgba(255,255,255,.16);
-            border-radius:14px; background:rgba(20,24,22,.98); color:#eee;
-            box-shadow:0 18px 55px rgba(0,0,0,.55);">
+        <div class="combat-action-dialog" style="--combat-action-dialog-width:540px;">
             <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:12px;">
                 <strong>Ближний бой</strong>
-                <button type="button" class="btn btn-sm btn-secondary melee-menu-close">×</button>
+                <button type="button" class="btn btn-sm btn-secondary melee-menu-close" aria-label="Закрыть">×</button>
             </div>
-            <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:9px;">
-                <label style="display:flex;align-items:center;gap:6px;">Рука блока
-                    <select class="combat-dialog-select melee-block-arm" style="width:auto;">
-                        <option value="left_arm">Левая</option>
-                        <option value="right_arm">Правая</option>
-                    </select>
-                </label>
-                <label style="display:flex;align-items:center;gap:6px;">
-                    <input type="checkbox" class="melee-block-counterattack" checked>
-                    Ответная атака при глубоком промахе
-                </label>
-            </div>
-            <div style="display:flex;gap:7px;flex-wrap:wrap;margin-bottom:12px;">${blockButtons}</div>
             <div class="melee-action-options" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:8px;"></div>
+            <fieldset style="min-width:0;margin:14px 0 0;padding:10px;border:1px solid rgba(255,255,255,.16);border-radius:8px;">
+                <legend style="padding:0 6px;">Блок</legend>
+                <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:9px;">
+                    <label style="display:flex;align-items:center;gap:6px;">Рука блока
+                        <select class="combat-dialog-select melee-block-arm" style="width:auto;">
+                            <option value="left_arm">Левая</option>
+                            <option value="right_arm">Правая</option>
+                        </select>
+                    </label>
+                    <label style="display:flex;align-items:center;gap:6px;">
+                        <input type="checkbox" class="melee-block-counterattack" checked>
+                        Ответная атака при глубоком промахе
+                    </label>
+                </div>
+                <div style="display:flex;gap:7px;flex-wrap:wrap;">${blockButtons}</div>
+            </fieldset>
         </div>
     `;
     menu.querySelector('.melee-menu-close').onclick = () => { menu.style.display = 'none'; };
@@ -4338,7 +4681,8 @@ function showMeleeCombatMenu(characterId) {
         const button = document.createElement('button');
         button.type = 'button';
         button.className = 'btn btn-sm btn-primary';
-        button.textContent = entry.label;
+        button.innerHTML = combatActionIcon(entry.icon);
+        button.append(entry.label);
         button.onclick = entry.run;
         container.appendChild(button);
     });
@@ -4392,7 +4736,17 @@ function closeAimedZoneMenu(result = null) {
     }
 }
 
-function selectAimedTargetZone(targetName, firearmCost) {
+const COMBAT_AIM_ZONES = [
+    { key: 'head', label: 'Голова', icon: '●', note: '+5 к сложности' },
+    { key: 'chest', label: 'Грудь', icon: '▣', note: 'Торс' },
+    { key: 'abdomen', label: 'Живот', icon: '◆', note: 'Торс' },
+    { key: 'left_arm', label: 'Левая рука', icon: '◀', note: 'Конечность' },
+    { key: 'right_arm', label: 'Правая рука', icon: '▶', note: 'Конечность' },
+    { key: 'left_leg', label: 'Левая нога', icon: '↙', note: 'Конечность' },
+    { key: 'right_leg', label: 'Правая нога', icon: '↘', note: 'Конечность' },
+];
+
+function selectAimedTargetZone(targetName, firearmCost, gunpoint=false, blockedZones=[]) {
     closeAimedZoneMenu();
     if (!aimedZoneMenu) {
         aimedZoneMenu = document.createElement('div');
@@ -4413,15 +4767,6 @@ function selectAimedTargetZone(targetName, firearmCost) {
         });
         document.body.appendChild(aimedZoneMenu);
     }
-    const zones = [
-        { key: 'head', label: 'Голова', icon: '●', note: '+5 к сложности' },
-        { key: 'chest', label: 'Грудь', icon: '▣', note: 'Торс' },
-        { key: 'abdomen', label: 'Живот', icon: '◆', note: 'Торс' },
-        { key: 'left_arm', label: 'Левая рука', icon: '◀', note: 'Конечность' },
-        { key: 'right_arm', label: 'Правая рука', icon: '▶', note: 'Конечность' },
-        { key: 'left_leg', label: 'Левая нога', icon: '↙', note: 'Конечность' },
-        { key: 'right_leg', label: 'Правая нога', icon: '↘', note: 'Конечность' },
-    ];
     aimedZoneMenu.innerHTML = `
         <div style="
             width:min(660px, calc(100vw - 32px));
@@ -4436,9 +4781,10 @@ function selectAimedTargetZone(targetName, firearmCost) {
         ">
             <div style="display:flex; justify-content:space-between; align-items:center; gap:12px; margin-bottom:14px;">
                 <div>
-                    <div style="font-size:19px; font-weight:800;">Куда прицелиться</div>
+                    <div style="font-size:19px; font-weight:800;">${gunpoint?'К какой части тела приставить ствол':'Куда прицелиться'}</div>
                     <div style="margin-top:3px; opacity:0.7; font-size:12px;">Цель: ${escapeHtml(targetName || 'персонаж')}</div>
                     ${firearmCost ? `<div style="margin-top:3px; font-size:12px;">${firearmCost.points} ОД${firearmCost.includesAim ? ' с прицеливанием' : ''}</div>` : ''}
+                    ${gunpoint?'<div style="margin-top:6px; font-size:12px; opacity:.8;">СЛ уменьшают бонусы Ловкости, Ближнего боя и свойства оружия. К цели без сознания — без броска.</div>':''}
                 </div>
                 <button type="button" class="aimed-zone-close" style="
                     width:34px; height:34px; border:0; border-radius:50%;
@@ -4453,9 +4799,13 @@ function selectAimedTargetZone(targetName, firearmCost) {
         </div>
     `;
     const options = aimedZoneMenu.querySelector('.aimed-zone-options');
-    zones.forEach((zone) => {
+    COMBAT_AIM_ZONES.forEach((zone) => {
         const button = document.createElement('button');
         button.type = 'button';
+        const blocked = blockedZones.includes(zone.key);
+        const note = blocked ? 'Закрыто укрытием' : gunpoint
+            ? (zone.key === 'head' ? '3 ОД · базовая СЛ 15' : '2 ОД · базовая СЛ 12') : zone.note;
+        button.disabled = blocked;
         button.style.cssText = `
             min-height:108px;
             padding:13px 10px;
@@ -4463,13 +4813,14 @@ function selectAimedTargetZone(targetName, firearmCost) {
             border:1px solid rgba(184,164,110,0.36);
             background:rgba(184,164,110,0.09);
             color:#fff;
-            cursor:pointer;
+            cursor:${blocked ? 'default' : 'pointer'};
+            opacity:${blocked ? 0.58 : 1};
             text-align:center;
         `;
         button.innerHTML = `
             <span style="display:block; font-size:31px; line-height:1;">${zone.icon}</span>
             <strong style="display:block; margin-top:10px; font-size:14px;">${zone.label}</strong>
-            <span style="display:block; margin-top:4px; font-size:11px; opacity:0.68;">${zone.note}</span>
+            <span style="display:block; margin-top:4px; font-size:11px;">${note}</span>
         `;
         button.onclick = () => closeAimedZoneMenu(zone.key);
         options.appendChild(button);
@@ -5266,6 +5617,11 @@ function showMovementTypeMenu(characterId, evasion = false) {
 }
 
 function beginCharacterMoveMode(characterId, movementType = 'walk', evasion = false) {
+    if (window.locationScoutView) {
+        showNotification('Завершите осмотр территории, чтобы управлять персонажами', 'system');
+        return false;
+    }
+    cancelScoutPointSelection?.();
     if (!isCurrentCombatTurnForCharacter(characterId)) {
         showNotification('Сейчас не ход этого персонажа', 'system');
         return false;
@@ -5325,6 +5681,20 @@ function showJumpMenu(characterId) {
     });
 }
 
+export async function performGunpointShot(characterId,weaponIndex) {
+    try{
+        const actor=findCombatCharacterByCharacterId(characterId);
+        if(combatState?.status!=='active'||!actor?.gunpoint?.can_shoot)
+            throw new Error('Выстрел пока недоступен: дождитесь действия цели. По цели без сознания можно стрелять в свой ход.');
+        if(weaponIndex!=null&&Number(actor.gunpoint.weapon_index)!==Number(weaponIndex))throw new Error('К цели приставлено другое оружие.');
+        const result=await Server.performLocationCombatAction(window.currentLobbyId,getCurrentLocationId(),{
+            location_character_id:actor.location_character_id,action_key:'gunpoint_shot'});
+        if(result?.state)setCombatState(result.state);
+        if(!notifyWillFailure(result))notifyCombatAttack(result?.attack,showNotification);
+        return result;
+    }catch(error){showNotification(error.message||'Не удалось выстрелить приставленным стволом','system');return null;}
+}
+
 export function beginPendingCombatAction(action) {
     window.cancelCommonMapTool?.();
     if (!combatState || combatState.status !== 'active') {
@@ -5376,14 +5746,16 @@ export function beginPendingCombatAction(action) {
     if (typeof window.closeCharacterSheet === 'function' && action.source === 'sheet') {
         window.closeCharacterSheet();
     }
-    const label = action.actionKey === 'jump' ? 'Прыжок' : action.actionKey === 'use_item'
+    const label = action.actionKey === 'place_gunpoint' ? 'Приставление ствола' : action.actionKey === 'jump' ? 'Прыжок' : action.actionKey === 'use_item'
         ? 'Использование предмета'
         : (action.actionKey === 'explosive_attack'
             ? 'Выбор точки взрыва'
             : action.actionKey === 'throw_item' ? 'Метание предмета'
             : action.actionKey === 'redirect_grenade' ? 'Перемещение гранаты'
             : (action.actionKey === 'aim' ? 'Прицеливание' : 'Атака'));
-    const targetHint = action.targetType === 'structure'
+    const targetHint = action.attributeChoice === 'blind_position'
+        ? 'выберите клетку или призрак для выстрела с помехой'
+        : action.targetType === 'structure'
         ? 'выберите укрытие'
         : (['multi_character', 'multi_melee'].includes(action.targetType)
             ? (
@@ -5556,6 +5928,33 @@ function notifyWillFailure(result) {
     return true;
 }
 
+const shotsAwaitingConfirmation = new WeakSet();
+
+async function sendTargetedCombatAction(action, payload) {
+    const lobbyId = window.currentLobbyId;
+    const locationId = getCurrentLocationId();
+    const shoot = (body) => Server.performLocationCombatAction(lobbyId, locationId, body);
+    const shooting = (payload.action_key === 'attack' && payload.fire_mode)
+        || (payload.action_key === 'explosive_attack' && ['weapon', 'underbarrel'].includes(payload.explosive_source));
+    const threshold = shooting ? shootingWarningThreshold() : null;
+    if (threshold === null) return shoot(payload);
+    if (shotsAwaitingConfirmation.has(action)) return null;
+    shotsAwaitingConfirmation.add(action);
+    try {
+        const result = await shoot({ ...payload, shot_warning_threshold: threshold });
+        const warning = result?.shot_difficulty_warning;
+        if (!warning) return result;
+        if (pendingCombatAction !== action || getCurrentLocationId() !== locationId) return null;
+        const difficulty = new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 2 }).format(warning.difficulty);
+        if (!window.confirm(`Сложность стрельбы высокая (итоговая СЛ ${difficulty}, ваш порог ${threshold}). Всё равно попытаться выстрелить?`)) {
+            return null;
+        }
+        return await shoot(payload);
+    } finally {
+        shotsAwaitingConfirmation.delete(action);
+    }
+}
+
 async function resolveCombatTargetSelection(targetCharacterId) {
     if (!pendingCombatAction) return false;
     const action = pendingCombatAction;
@@ -5655,13 +6054,31 @@ async function resolveCombatTargetSelection(targetCharacterId) {
     };
     if (action.fireMode === 'aimed' || action.meleeAimed || action.selectTargetZone) {
         let firearmCost;
+        let blockedZones = [];
+        const selection = Symbol();
+        action.zoneSelection = selection;
         if (action.fireMode === 'aimed') {
             const includesAim = actor.aimed_target_character_id !== targetCharacterId
                 || actor.aimed_weapon_index !== action.weaponIndex;
             firearmCost = { points: Number(action.actionPoints) + Number(includesAim), includesAim };
+            try {
+                const cover = await Server.previewLocationCombatCover(window.currentLobbyId, getCurrentLocationId(),
+                    action.actorLocationCharacterId, targetCharacterId);
+                if (pendingCombatAction !== action || action.zoneSelection !== selection) return false;
+                if (!cover.targetable) {
+                    showNotification('Цель полностью закрыта укрытием и не видна стрелку', 'error');
+                    return false;
+                }
+                blockedZones = cover.blocked_zones;
+            } catch (error) {
+                if (pendingCombatAction === action && action.zoneSelection === selection) {
+                    showNotification(error.message || 'Не удалось проверить укрытие', 'error');
+                }
+                return false;
+            }
         }
-        const zone = await selectAimedTargetZone(target.name, firearmCost);
-        if (!zone) return false;
+        const zone = await selectAimedTargetZone(target.name, firearmCost, action.actionKey === 'place_gunpoint', blockedZones);
+        if (!zone || pendingCombatAction !== action || action.zoneSelection !== selection) return false;
         payload.target_zone = zone;
     }
     if (
@@ -5683,7 +6100,8 @@ async function resolveCombatTargetSelection(targetCharacterId) {
                 if (applied === false) return false;
             }
         } else {
-            const result = await Server.performLocationCombatAction(window.currentLobbyId, getCurrentLocationId(), payload);
+            const result = await sendTargetedCombatAction(action, payload);
+            if (!result) return false;
             if (notifyWillFailure(result)) {
                 clearPendingCombatAction();
                 return true;
@@ -5702,7 +6120,9 @@ async function resolveCombatTargetSelection(targetCharacterId) {
             const gunpoint = result?.gunpoint;
             if (action.actionKey === 'place_gunpoint' && gunpoint) {
                 showNotification(
-                    gunpoint.success
+                    gunpoint.automatic
+                        ? 'Ствол приставлен. Цель без сознания.'
+                        : gunpoint.success
                         ? `Ствол приставлен: d20 ${gunpoint.roll} против СЛ ${gunpoint.difficulty}`
                         : `Не удалось приставить ствол: d20 ${gunpoint.roll} против СЛ ${gunpoint.difficulty}`,
                     gunpoint.success ? 'success' : 'system',
@@ -5718,8 +6138,10 @@ async function resolveCombatTargetSelection(targetCharacterId) {
                 };
                 const penalty = cover.accuracy_penalty ? `, точность -${cover.accuracy_penalty}` : '';
                 const disadvantage = cover.disadvantage ? ', помеха' : '';
+                const blocked = COMBAT_AIM_ZONES.filter(zone => (cover.blocked_zones || []).includes(zone.key))
+                    .map(zone => zone.label.toLowerCase()).join(', ');
                 showNotification(
-                    `${labels[cover.grade] || 'укрытие'}${penalty}${disadvantage}. Закрыты: ${(cover.blocked_zones || []).join(', ')}`,
+                    `${labels[cover.grade] || 'укрытие'}${penalty}${disadvantage}${blocked ? `. Закрыты ${blocked}` : ''}.`,
                     'system'
                 );
             }
@@ -5727,7 +6149,7 @@ async function resolveCombatTargetSelection(targetCharacterId) {
                 await action.onResolve({ targetCharacterId, target });
             }
         }
-        showNotification(
+        if(action.actionKey!=='place_gunpoint')showNotification(
             `${action.actionKey === 'use_item' ? 'Действие' : (action.actionKey === 'aim' ? 'Прицеливание' : 'Атака')} выполнено по ${target.name || 'цели'}`,
             'success'
         );
@@ -5797,11 +6219,8 @@ async function finalizeAreaFire() {
             payload.area_center_x = action.areaAnchor.x;
             payload.area_center_y = action.areaAnchor.y;
         }
-        const result = await Server.performLocationCombatAction(
-            window.currentLobbyId,
-            getCurrentLocationId(),
-            payload,
-        );
+        const result = await sendTargetedCombatAction(action, payload);
+        if (!result) return false;
         if (notifyWillFailure(result)) {
             clearPendingCombatAction();
             return true;
@@ -5833,7 +6252,7 @@ async function resolveCombatStructureSelection(clientX, clientY) {
         return false;
     }
     try {
-        const result = await Server.performLocationCombatAction(window.currentLobbyId, getCurrentLocationId(), {
+        const result = await sendTargetedCombatAction(action, {
             location_character_id: action.actorLocationCharacterId,
             action_key: action.actionKey,
             weapon_index: action.weaponIndex,
@@ -5844,6 +6263,7 @@ async function resolveCombatStructureSelection(clientX, clientY) {
             target_object_id: locationObject.id,
             attribute_choice:action.attributeChoice,
         });
+        if (!result) return false;
         if (notifyWillFailure(result)) {
             clearPendingCombatAction();
             return true;
@@ -5854,7 +6274,7 @@ async function resolveCombatStructureSelection(clientX, clientY) {
         const coverHit = result?.attack?.results?.find((entry) => entry?.cover_hit === true);
         const coverState = coverHit?.cover_damage;
         const coverDetails = coverHit
-            ? ` · защита ${Number(coverHit.cover_protection) || 0}% → ${Number(coverState?.physical_protection) || 0}% · ОЗ ${Number(coverState?.hp) || 0}/${Number(coverState?.max_hp) || 0}`
+            ? ` · защита ${Number(coverState?.physical_protection) || 0}% · ОЗ ${Number(coverState?.hp) || 0}/${Number(coverState?.max_hp) || 0}`
             : '';
         showNotification(
             directCoverAttack
@@ -5881,7 +6301,9 @@ async function resolveCombatPointSelection(clientX, clientY) {
         clearPendingCombatAction();
         return false;
     }
-    const point = ['explosive_attack','flamethrower_fire','throw_item','redirect_grenade'].includes(action.actionKey)
+    const blindPosition = action.attributeChoice === 'blind_position';
+    const useFloorPoint = blindPosition || ['explosive_attack','flamethrower_fire','throw_item','redirect_grenade'].includes(action.actionKey);
+    const point = blindPosition ? blindPointAtScreen(clientX, clientY) : useFloorPoint
         ? localMapToolPoint(clientX,clientY) : getPointerWorldPoint(clientX, clientY, actorEntry.model.position.y);
     if (!point) return false;
     const targetX = action.actionKey==='jump'?Math.max(0,Math.min(currentLocationData.grid_width-1,Math.round((point.x-.5)*10)/10)):Math.floor(point.x);
@@ -5903,6 +6325,7 @@ async function resolveCombatPointSelection(clientX, clientY) {
             weapon_index: action.weaponIndex,
             fire_mode: action.fireMode,
             shot_count: action.shotCount,
+            ...(blindPosition ? {action_points:action.actionPoints,volley_count:action.volleyCount} : {}),
             item_path: action.itemPath,
             item_id: action.itemId,
             attack_type: action.attackType,
@@ -5914,14 +6337,11 @@ async function resolveCombatPointSelection(clientX, clientY) {
             attribute_choice: action.attributeChoice,
             target_x: targetX,
             target_y: targetY,
-            target_floor_level: ['explosive_attack','flamethrower_fire','throw_item','redirect_grenade'].includes(action.actionKey)?point.floor_level:undefined,
+            target_floor_level: useFloorPoint ? point.floor_level : undefined,
             pending_action_id: `combat-point-${action.actorLocationCharacterId}-${Date.now()}-${Math.random().toString(36).slice(2)}`,
         };
-        const result = await Server.performLocationCombatAction(
-            window.currentLobbyId,
-            getCurrentLocationId(),
-            payload,
-        );
+        const result = await sendTargetedCombatAction(action, payload);
+        if (!result) return false;
         if (notifyWillFailure(result)) {
             clearPendingCombatAction();
             return true;
@@ -5942,6 +6362,14 @@ async function resolveCombatPointSelection(clientX, clientY) {
                 'Действие начато. Недостающие ОД будут списаны в следующих ходах.',
                 'system',
             );
+            clearPendingCombatAction();
+            return true;
+        }
+        if (blindPosition) {
+            setCombatState(result.state);
+            if (!notifyCombatAttack(result.attack, (message, type) => showNotification(`Клетка (${targetX}, ${targetY}) · ${message}`, type))) {
+                showNotification('Выстрел по выбранному месту', 'system');
+            }
             clearPendingCombatAction();
             return true;
         }
@@ -6002,14 +6430,20 @@ function showHumanLocationPose(model, posture, immediate = false) {
             child.castShadow = false;
         }
     }
+    const pdaUsing = model.userData.pdaUsing === true;
+    const devices = pdaUsing
+        ? { ...model.userData.characterDevices, pda_hand: PDA_SCREEN_COLOR }
+        : model.userData.characterDevices;
+    appearance.userData.pdaUsing = pdaUsing;
     applyCharacterAppearanceModel(appearance, model.userData.characterAppearance,
-        model.userData.humanPose || posture, { immediate, devices: model.userData.characterDevices });
+        model.userData.humanPose || posture, { immediate, devices });
 }
 
 function mountHumanLocationAppearance(model, posture) {
     void preloadCharacterCollapse();
     mountLocationModel(model, HUMAN_APPEARANCE_ASSET, HUMAN_APPEARANCE_DIMENSIONS, appearance => {
         appearance.name = 'human_appearance';
+        appearance.userData.outputColorSpace = renderer.outputColorSpace;
         appearance.traverse(child => {
             if (!child.isMesh) return;
             child.castShadow = !model.userData.fogMemoryGhost;
@@ -6147,41 +6581,17 @@ function characterLabelOffset(entry) {
         : entry.posture === 'prone' ? 0.95 : entry.posture === 'sitting' ? 1.25 : 1.55;
 }
 
-const CHARACTER_LABEL_NEAR_DISTANCE = 18;
-const CHARACTER_LABEL_FAR_DISTANCE = 40;
-const CHARACTER_LABEL_HYSTERESIS = 2.5;
-
-function characterLabelState(distance, previous, selected = false) {
-    if (selected) return 'full';
-    if (!previous) return distance < CHARACTER_LABEL_NEAR_DISTANCE ? 'full'
-        : distance < CHARACTER_LABEL_FAR_DISTANCE ? 'compact' : 'marker';
-    if (previous === 'full' && distance > CHARACTER_LABEL_NEAR_DISTANCE + CHARACTER_LABEL_HYSTERESIS) {
-        previous = 'compact';
-    } else if (previous === 'marker' && distance < CHARACTER_LABEL_FAR_DISTANCE - CHARACTER_LABEL_HYSTERESIS) {
-        previous = 'compact';
+function renderHoveredCharacterLabel(enabled) {
+    const previous = labelScene.children[0] ?? null;
+    const hovered = enabled ? getCharacterModelEntry(hoveredCharacterId)?.label : null;
+    const label = hovered?.visible ? hovered : null;
+    if (label !== previous) {
+        previous?.removeFromParent();
+        if (label) labelScene.add(label);
     }
-    if (previous === 'compact' && distance > CHARACTER_LABEL_FAR_DISTANCE + CHARACTER_LABEL_HYSTERESIS) {
-        return 'marker';
-    }
-    if (previous === 'compact' && distance < CHARACTER_LABEL_NEAR_DISTANCE - CHARACTER_LABEL_HYSTERESIS) {
-        return 'full';
-    }
-    return previous;
-}
-
-function updateCharacterLabelDistances() {
-    if (!camera) return;
-    for (const [id, entry] of characterModels) {
-        const selected = Number(id) === Number(window.currentLocationCharacterId)
-            || Number(id) === Number(hoveredCharacterId)
-            || Number(id) === Number(dragCharacter?.characterId)
-            || Number(id) === Number(gmVisionCharacterId);
-        const state = characterLabelState(camera.position.distanceTo(entry.label.position), entry.labelState, selected);
-        if (state === entry.labelState) continue;
-        entry.labelState = state;
-        entry.label.element.classList.toggle('location-character-label--compact', state === 'compact');
-        entry.label.element.classList.toggle('location-character-label--marker', state === 'marker');
-    }
+    if (!label) return;
+    labelScene.updateMatrixWorld();
+    labelRenderer.render(labelScene, camera);
 }
 
 // ========== Добавление персонажа ==========
@@ -6208,7 +6618,7 @@ function updateCharacterTeamVisual(characterId, teamName, teamColor) {
     badge.style.borderLeftColor = entry.teamColor || '#879486';
 }
 
-export function addCharacterToLocation(characterId, name, ownerId, ownerName, posX, posY, hpZones, effects, controlledBy, teamName = null, teamColor = null, facingX = 0, facingY = 1, isMutant = false, isNpc = false, gmHidden = false, mutantType = '', posture = 'standing', proneOnBack = false, floorLevel = 0, physicalHeight = null, appearance = null, conditionState = null) {
+export function addCharacterToLocation(characterId, name, ownerId, ownerName, posX, posY, hpZones, effects, controlledBy, teamName = null, teamColor = null, facingX = 0, facingY = 1, isMutant = false, isNpc = false, gmHidden = false, mutantType = '', posture = 'standing', proneOnBack = false, floorLevel = 0, physicalHeight = null, appearance = null, conditionState = null, mutantVariant = '') {
     if (!scene || !currentLocationData) return;
     if (characterModels.has(characterId)) {
         const old = characterModels.get(characterId);
@@ -6220,7 +6630,7 @@ export function addCharacterToLocation(characterId, name, ownerId, ownerName, po
     const resolvedControlledBy = Number.isFinite(Number(controlledBy)) ? Number(controlledBy) : null;
     const fallbackOwnerId = Number.isFinite(Number(ownerId)) ? Number(ownerId) : null;
     const colorUserId = resolvedControlledBy ?? fallbackOwnerId ?? 0;
-    const model = (isMutant && createMutantModel(mutantType, renderer.outputColorSpace)) || createCharacterModel(colorUserId);
+    const model = (isMutant && createMutantModel(mutantType, renderer.outputColorSpace, mutantVariant)) || createCharacterModel(colorUserId);
     if (!isMutant) model.userData.characterAppearance = normalizeCharacterAppearance(appearance);
     const tileHeight = physicalHeight ?? getTileHeight(posX, posY) + floorLevel * STOREY_HEIGHT;
     model.position.set(posX + 0.5, tileHeight, posY + 0.5);
@@ -6250,8 +6660,6 @@ export function addCharacterToLocation(characterId, name, ownerId, ownerName, po
     div.append(nameLine, teamBadge, grappleBadge, gunpointBadge, anomalyBadge);
     const label = new CSS2DObject(div);
     label.position.set(posX + 0.5, tileHeight + characterLabelOffset({ model, posture: 'standing' }), posY + 0.5);
-    labelScene.add(label);
-
     characterModels.set(characterId, {
         characterId,
         model,
@@ -6264,6 +6672,7 @@ export function addCharacterToLocation(characterId, name, ownerId, ownerName, po
         effects,
         isMutant: Boolean(isMutant),
         mutantType,
+        mutantVariant,
         isNpc: Boolean(isNpc),
         gmHidden: characterVisibilityOverrides.get(String(characterId)) ?? Boolean(gmHidden),
         camouflaged: false,
@@ -6355,14 +6764,77 @@ function toggleGmVision(characterId = null) {
     );
 }
 
+const nightVisionFill = { pnv1p: .55, sidr: .51, supernova: .62 };
+const nightVisionProfiles = Object.keys(nightVisionFill);
+const nightVisionFogColor = new THREE.Color();
+const nightVisionGlarePoint = new THREE.Vector3();
+
+function firstPersonNightVisionAdaptation() {
+    const brightness = Math.max(locationAmbientLight?.intensity ?? 0, (locationDirectionalLight?.intensity ?? 0) * .8);
+    return 1 - THREE.MathUtils.smoothstep(brightness, .09, .54);
+}
+
 function renderFirstPersonNightVision(view) {
     const profile = view.showEffect ? view.nvgProfile : null;
-    if (profile) view.canvas.dataset.nightVision = profile;
-    else delete view.canvas.dataset.nightVision;
+    if (profile) {
+        view.canvas.dataset.nightVision = profile;
+        view.canvas.style.setProperty('--nvg-brightness', (1.02 + .22 * firstPersonNightVisionAdaptation()).toFixed(3));
+    } else {
+        delete view.canvas.dataset.nightVision;
+        view.canvas.style.removeProperty('--nvg-brightness');
+    }
     view.overlay.dataset.nightVision = profile || '';
     view.nvgButton.hidden = !view.nvgProfile;
     view.nvgButton.textContent = profile ? 'Убрать эффект ПНВ' : 'Показать эффект ПНВ';
     view.nvgButton.setAttribute('aria-pressed', String(Boolean(profile)));
+}
+
+function updateFirstPersonNightVisionGlare(view) {
+    if (!view) return;
+    const glare = view.showEffect && view.nvgProfile && getLocationPortableIllumination(view.characterId)?.nvg_glare;
+    const { overlay } = view;
+    if (glare) {
+        camera.updateMatrixWorld();
+        const emitter = portableLightRenderer?.emitterWorldPosition(glare.id);
+        if (emitter) nightVisionGlarePoint.copy(emitter);
+        else nightVisionGlarePoint.set(glare.x, glare.y, glare.z);
+        nightVisionGlarePoint.applyMatrix4(camera.matrixWorldInverse);
+        if (nightVisionGlarePoint.z < -.01) {
+            nightVisionGlarePoint.applyMatrix4(camera.projectionMatrix);
+            const x = THREE.MathUtils.clamp((nightVisionGlarePoint.x + 1) * 50, -12, 112).toFixed(1);
+            const y = THREE.MathUtils.clamp((1 - nightVisionGlarePoint.y) * 50, -12, 112).toFixed(1);
+            const strength = glare.strength ?? glare.coverage;
+            const opacity = Math.sqrt(strength).toFixed(2);
+            const spill = THREE.MathUtils.smoothstep(strength, .20, .85);
+            const radius = (18 + 46 * spill).toFixed(1);
+            const veil = (.86 * spill).toFixed(2);
+            const style = `${x} ${y} ${opacity} ${radius} ${veil}`;
+            if (style !== view.glareStyle) {
+                view.glareStyle = style;
+                overlay.style.setProperty('--nvg-glare-x', x + '%');
+                overlay.style.setProperty('--nvg-glare-y', y + '%');
+                overlay.style.setProperty('--nvg-glare-opacity', opacity);
+                overlay.style.setProperty('--nvg-glare-radius', radius + 'vmin');
+                overlay.style.setProperty('--nvg-glare-veil', veil);
+            }
+            return;
+        }
+    }
+    if (view.glareStyle) {
+        view.glareStyle = '';
+        overlay.style.removeProperty('--nvg-glare-opacity');
+        overlay.style.removeProperty('--nvg-glare-veil');
+    }
+}
+
+function queueFirstPersonLightRefresh() {
+    const view = firstPersonView;
+    if (!view?.nvgProfile || view.lightRefreshTimer || combatState?.status === 'active'
+        || !combatState?.characters?.some(character => character.portable_lights?.some(source => !source.radial))) return;
+    view.lightRefreshTimer = setTimeout(() => {
+        view.lightRefreshTimer = null;
+        if (firstPersonView === view) void refreshLocationTimeDependentState();
+    }, 120);
 }
 
 function refreshFirstPersonNightVision() {
@@ -6453,7 +6925,9 @@ function stopFirstPersonView({ restore = true } = {}) {
     firstPersonView = null;
     view.abort.abort();
     clearTimeout(view.nvgTimer);
+    clearTimeout(view.lightRefreshTimer);
     delete view.canvas.dataset.nightVision;
+    view.canvas.style.removeProperty('--nvg-brightness');
     view.overlay.remove();
     if (labelRenderer) labelRenderer.domElement.style.visibility = '';
     if (!restore || !camera || !controls) return;
@@ -6475,15 +6949,71 @@ function positionFirstPersonCamera() {
         stopFirstPersonView();
         return null;
     }
-    const { x, y, z } = entry.model.position;
-    const height = visionEyeHeight(entry) - (entry.physicalHeight ?? getTileHeight(entry.posX, entry.posY));
-    const dx = Math.sin(entry.model.rotation.y);
-    const dz = Math.cos(entry.model.rotation.y);
-    camera.position.set(x, y + height, z);
-    controls.target.set(x + dx, y + height, z + dz);
-    camera.lookAt(controls.target);
+    aimCharacterCamera(camera, entry, controls.target);
     if (locationViewLevel !== (entry.floorLevel || 0)) setLocationViewLevel(entry.floorLevel || 0);
     return entry;
+}
+
+function aimCharacterCamera(viewCamera, entry, target) {
+    const { x, y, z } = entry.model.position;
+    const height = visionEyeHeight(entry) - (entry.physicalHeight ?? getTileHeight(entry.posX, entry.posY));
+    const facing = entry.model.rotation.y;
+    viewCamera.position.set(x, y + height, z);
+    target.set(x + Math.sin(facing), y + height, z + Math.cos(facing));
+    viewCamera.lookAt(target);
+}
+
+export function capturePdaPhoto(characterId) {
+    characterId = Number(characterId);
+    const entry = getCharacterModelEntry(characterId);
+    if (!locationActive || !renderer || renderer.isUnavailableRenderer || !scene || !camera
+        || !entry || !canControlCharacter(characterId) || window.locationScoutView) {
+        throw new Error('Откройте подлокацию, на которой находится персонаж.');
+    }
+    if (getLocationCharacterCondition(characterId).state !== 'active') {
+        throw new Error('Персонаж сейчас не может сделать снимок.');
+    }
+
+    const width = 800, height = 450;
+    const shot = new THREE.PerspectiveCamera(58, width / height, .035, camera.far);
+    aimCharacterCamera(shot, entry, new THREE.Vector3());
+    const output = new THREE.WebGLRenderTarget(width, height, {colorSpace: renderer.outputColorSpace});
+    const previousTarget = renderer.getRenderTarget();
+    const previousView = firstPersonView;
+    const previousLevel = locationViewLevel;
+    const previousShadowUpdate = renderer.shadowMap.autoUpdate;
+    const pixels = new Uint8Array(width * height * 4);
+    try {
+        firstPersonView = {characterId};
+        locationViewLevel = entry.floorLevel || 0;
+        applyFogOfWar();
+        updateRoofVisibility();
+        entry.model.visible = false;
+        renderer.shadowMap.autoUpdate = false;
+        renderer.setRenderTarget(output);
+        scene.updateMatrixWorld();
+        renderer.render(scene, shot);
+        renderer.readRenderTargetPixels(output, 0, 0, width, height, pixels);
+    } finally {
+        renderer.setRenderTarget(previousTarget);
+        renderer.shadowMap.autoUpdate = previousShadowUpdate;
+        output.dispose();
+        firstPersonView = previousView;
+        locationViewLevel = previousLevel;
+        applyFogOfWar();
+        updateRoofVisibility();
+    }
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const context = canvas.getContext('2d');
+    const image = context.createImageData(width, height);
+    const stride = width * 4;
+    for (let row = 0; row < height; row++) {
+        image.data.set(pixels.subarray(row * stride, (row + 1) * stride), (height - row - 1) * stride);
+    }
+    context.putImageData(image, 0, 0);
+    return { image: canvas.toDataURL('image/jpeg', .83), locationId: getCurrentLocationId() };
 }
 
 function clearFogMemoryGhosts() {
@@ -6551,6 +7081,8 @@ function setFogGhostAppearance(root) {
     root.traverse((child) => {
         child.raycast = () => {};
         if (!child.isMesh) return;
+        child.castShadow = false;
+        child.receiveShadow = false;
         if (child.geometry) child.geometry = child.geometry.clone();
         const isMaterialArray = Array.isArray(child.material);
         const materials = isMaterialArray ? child.material : [child.material];
@@ -6665,6 +7197,7 @@ function rememberVisibleCharacters(sources) {
         const snapshot = {
             characterId: id, ownerId: Number(entry.ownerId) || 0,
             mutantType: entry.mutantType || '',
+            mutantVariant: entry.mutantVariant || '',
             posX: x, posY: y, posture: entry.posture || 'standing',
             proneOnBack: Boolean(entry.proneOnBack),
             collapsed: entry.collapsed === true,
@@ -6709,7 +7242,7 @@ function getFogGhost(key, createGhost) {
 }
 
 function createCharacterFogGhost(snapshot) {
-    const ghost = setFogGhostAppearance(createMutantModel(snapshot.mutantType, renderer.outputColorSpace)
+    const ghost = setFogGhostAppearance(createMutantModel(snapshot.mutantType, renderer.outputColorSpace, snapshot.mutantVariant)
         || createCharacterModel(snapshot.ownerId));
     ghost.userData.characterAppearance = snapshot.appearance;
     ghost.position.set(snapshot.posX + 0.5,
@@ -6718,16 +7251,39 @@ function createCharacterFogGhost(snapshot) {
         snapshot.posY + 0.5);
     ghost.rotation.y = Math.atan2(Number(snapshot.facingX) || 0, Number(snapshot.facingY) || 1);
     applyFogGhostPosture(ghost, snapshot.posture, snapshot.proneOnBack, snapshot.collapsed);
+    if (ghost.userData.animatedMutant) {
+        setMutantCollapsed(ghost, snapshot.collapsed === true, true);
+        const prepareGhost = () => {
+            ghost.traverse(child => {
+                child.castShadow = false;
+                child.receiveShadow = false;
+            });
+        };
+        if (ghost.userData.importedModelReady) prepareGhost();
+        else ghost.addEventListener('model-ready', () => {
+            setFogGhostAppearance(ghost);
+            prepareGhost();
+        });
+    }
     if (!snapshot.mutantType) mountHumanLocationAppearance(ghost, snapshot.posture);
     return ghost;
 }
 
 function syncFogMemoryGhosts(active, sources) {
     const desired = new Map();
+    const memory = !window.isGM && !window.locationScoutView ? combatState?.stealth_memory || [] : [];
+    const concealedIds = new Set(memory.map(snapshot => Number(snapshot.characterId)));
+    for (const snapshot of memory) {
+        desired.set(`stealth:${snapshot.characterId}`, {
+            snapshot,
+            create: () => createCharacterFogGhost(snapshot),
+        });
+    }
     if (active) {
         fogMemory.forEach((memory, tileKey) => {
             (memory.characters || []).forEach((snapshot) => {
                 const current = characterModels.get(Number(snapshot.characterId));
+                if (concealedIds.has(Number(snapshot.characterId))) return;
                 if (current?.gmHidden || current?.camouflaged) return;
                 if (current && isCharacterVisibleToPlayer(current, sources)) return;
                 const [x, y] = tileKey.split(':').map(Number);
@@ -6760,8 +7316,37 @@ function syncFogMemoryGhosts(active, sources) {
     });
     desired.forEach((definition, key) => {
         const ghost = getFogGhost(key, definition.create);
-        if (ghost) ghost.visible = true;
+        if (!ghost) return;
+        ghost.userData.stealthMemory = definition.snapshot;
+        ghost.visible = !definition.snapshot || locationLevelVisible(definition.snapshot.floorLevel, null,
+            ghost.position.x, ghost.position.z);
     });
+}
+
+function getStealthGhostAtScreen(clientX, clientY) {
+    if (!renderer || !camera) return null;
+    const rect = renderer.domElement.getBoundingClientRect();
+    mouse.set((clientX - rect.left) / rect.width * 2 - 1, 1 - (clientY - rect.top) / rect.height * 2);
+    raycaster.setFromCamera(mouse, camera);
+    const hit = new THREE.Vector3();
+    let nearest = null;
+    let distance = Infinity;
+    for (const ghost of fogMemoryGhosts.values()) {
+        if (!ghost.visible || !ghost.userData.stealthMemory) continue;
+        const box = ghost.userData.stealthPickBounds ||= new THREE.Box3().setFromObject(ghost);
+        if (!raycaster.ray.intersectBox(box, hit)) continue;
+        const nextDistance = raycaster.ray.origin.distanceToSquared(hit);
+        if (nextDistance >= distance) continue;
+        nearest = ghost.userData.stealthMemory;
+        distance = nextDistance;
+    }
+    return nearest;
+}
+
+function blindPointAtScreen(clientX, clientY) {
+    const ghost = getStealthGhostAtScreen(clientX, clientY);
+    return ghost ? {x:Math.floor(ghost.posX) + .5, z:Math.floor(ghost.posY) + .5, floor_level:ghost.floorLevel}
+        : localMapToolPoint(clientX, clientY);
 }
 
 function getFogVisionSources() {
@@ -6804,6 +7389,7 @@ function blocksVision(object) {
 
 function getFogObjectHeight(object) {
     const properties = object?.properties || {};
+    if (properties.tilt_x||properties.tilt_z) return getObjectTraversalHeight(object);
     const dimensions = properties.dimensions || {};
     const explicit = Number(dimensions.height ?? properties.height ?? object?.height);
     if (Number.isFinite(explicit) && explicit > 0) return explicit;
@@ -6824,9 +7410,17 @@ function getFogObjectHeight(object) {
 
 function getVisionObjectIndex() {
     if (visionObjectIndex?.location === currentLocationData && visionObjectIndex.version === movementMapVersion) return visionObjectIndex;
-    const cells = new Map(), walls = [], floors = new Map();
-    const portals = (currentLocationData?.objects || []).filter(o=>['door','window'].includes(o.type)&&o.properties?.is_open);
+    const cells = new Map(), walls = [], floors = new Map(), doorLeaves = [];
+    const portals = (currentLocationData?.objects || []).filter(o => o.type === 'window' || (o.type === 'door' && o.properties?.is_open));
     for (const object of currentLocationData?.objects || []) {
+        if (object.type === 'door' && object.properties?.blocks_vision !== false) {
+            const leaf = openDoorLeafPose(object, currentLocationData.objects);
+            if (leaf) {
+                const bottom = getTileHeight(object.tile_x,object.tile_y) + structureLevelOffset(object)
+                    + Number(object.properties?.elevation || 0) + leaf.elevation;
+                doorLeaves.push({pose:leaf,bottom,top:bottom+leaf.height});
+            }
+        }
         if (object.type === 'floor') {
             const level = structureLevel(object), pose = floorVisualPose(object,currentLocationData.objects);
             const parts = floorSlabParts(object,currentLocationData.objects);
@@ -6837,7 +7431,7 @@ function getVisionObjectIndex() {
                 for(let x=Math.max(0,Math.floor(pose.x-hx));x<Math.min(currentLocationData.grid_width,Math.ceil(pose.x+hx));x++) {
                     const dx=x+.5-pose.x,dz=y+.5-pose.z;
                     const a=dx*pose.axis.x+dz*pose.axis.z,b=dx*pose.normal.x+dz*pose.normal.z;
-                    if(parts.some(p=>Math.abs(a-p.x)<=p.width/2&&Math.abs(b-p.z)<=p.depth/2)) {
+                    if(parts.some(p=>floorPartContains(p,a,b))) {
                         const key=`${x}:${y}`;
                         if(!floors.get(level).has(key)) floors.get(level).set(key,getTileHeight(object.tile_x,object.tile_y)
                             +structureLevelOffset(object)+Number(object.properties?.elevation||0)+FLOOR_SURFACE_OFFSET);
@@ -6857,9 +7451,16 @@ function getVisionObjectIndex() {
         const bottom = getTileHeight(object.tile_x,object.tile_y)+structureLevelOffset(object)+Number(object.properties?.elevation||0);
         walls.push({object,pose,bottom,top:bottom+getFogObjectHeight(object),
             minX:pose.x-hx,maxX:pose.x+hx,minZ:pose.z-hz,maxZ:pose.z+hz,
-            openings:portals.map(portal=>doorOnWall(portal,object)).filter(Boolean)});
+            openings:portals.map(portal => {
+                const opening = doorOnWall(portal,object);
+                if (!opening || portal.type !== 'window' || !openingHasInfill(portal)) return opening;
+                opening.width -= 2 * WINDOW_FRAME_WIDTH;
+                opening.height -= 2 * WINDOW_FRAME_WIDTH;
+                opening.bottom += WINDOW_FRAME_WIDTH;
+                return opening.width > 0 && opening.height > 0 ? opening : null;
+            }).filter(Boolean)});
     }
-    return visionObjectIndex = {location:currentLocationData,version:movementMapVersion,cells,walls,portals,floors,terrainCache:new Map()};
+    return visionObjectIndex = {location:currentLocationData,version:movementMapVersion,cells,walls,portals,floors,doorLeaves,terrainCache:new Map()};
 }
 
 function getVisionBlockerHeight(x, y, rayHeight) {
@@ -6928,7 +7529,7 @@ function hasLineOfSight(sourceX, sourceY, targetX, targetY, sourceHeight = null,
         { x: sourceX + 0.5, z: sourceY + 0.5 },
         { x: targetX + 0.5, z: targetY + 0.5 },
         currentLocationData?.objects || [],
-        {walls:getVisionObjectIndex().walls,fromHeight,toHeight},
+        {walls:getVisionObjectIndex().walls,doorLeaves:getVisionObjectIndex().doorLeaves,fromHeight,toHeight},
     );
 }
 
@@ -6994,22 +7595,32 @@ function combatCharacterVisibleToPlayer(character) {
     return Boolean(window.isGM || !(character?.gm_hidden || character?.camouflaged));
 }
 
+function locationHoverSurfaceVisible(mesh) {
+    for (let node = mesh; node; node = node.parent) {
+        if (!node.visible) return false;
+        if (node === scene) return true;
+    }
+    return false;
+}
+
 function locationLabelBlocked(picker, point) {
     if(!locationLabelOcclusionCache || locationLabelOcclusionCache.location!==currentLocationData
-        || locationLabelOcclusionCache.version!==movementMapVersion){
+        || locationLabelOcclusionCache.version!==movementMapVersion
+        || locationLabelOcclusionCache.terrain.tiles!==currentLocationData?.tiles_data){
         const roots=[...roofMeshes,...locationObjectMeshes.filter(root=>root.userData.locationObject?.type!=='anomaly'),
             ...objectMeshes.filter(root=>!['anomaly','campfire','poster'].includes(root.userData.objType))];
         locationLabelOcclusionCache={location:currentLocationData,version:movementMapVersion,
-            index:createLabelOcclusionIndex(THREE,roots),terrain:new Map()};
+            index:createLabelOcclusionIndex(THREE,roots),terrain:createTerrainLineCache(currentLocationData?.tiles_data || [])};
     }
     const cache = locationLabelOcclusionCache;
-    return Boolean(terrainLineHit(currentLocationData?.tiles_data || [], picker.ray.origin.toArray(), point.toArray(),
-        cache.terrain, hit => !terrainOpeningAt(currentLocationData?.objects || [], 0, hit.x, hit.z)))
-        || cache.index.blocked(picker, mesh => visibleEditorHit({ object: mesh }), hit => {
-            if (hit.object.userData?.pickOnly || !visibleEditorHit(hit)) return false;
-            const material = Array.isArray(hit.object.material) ? hit.object.material[hit.face?.materialIndex || 0] : hit.object.material;
-            return material && material.visible !== false && Number(material.opacity ?? 1) >= .65;
-        });
+    const terrainBlocked=Boolean(terrainLineHit(currentLocationData?.tiles_data || [], picker.ray.origin.toArray(), point.toArray(),
+        cache.terrain, hit => !terrainOpeningAt(currentLocationData?.objects || [], 0, hit.x, hit.z)));
+    if(terrainBlocked)return true;
+    // Видимая стена соседнего этажа тоже перекрывает персонажа.
+    return cache.index.blocked(picker, locationHoverSurfaceVisible, hit => {
+        const material = Array.isArray(hit.object.material) ? hit.object.material[hit.face?.materialIndex || 0] : hit.object.material;
+        return material && material.visible !== false && Number(material.opacity ?? 1) >= .65;
+    });
 }
 
 function locationAnomalyRoots() {
@@ -7088,7 +7699,7 @@ function updateFogOverlay(active, sources) {
 }
 
 function applyLocationFloorVisibility() {
-    locationLabelOcclusionCache = null;
+    // Для меток геометрия прежняя, а видимость проверяется в момент пересечения лучом.
     for (const entry of characterModels.values()) {
         const level = entry.renderFloorLevel ?? entry.floorLevel ?? 0;
         entry.label.visible = entry.model.visible = Boolean(entry.fogVisible && locationLevelVisible(
@@ -7097,6 +7708,9 @@ function applyLocationFloorVisibility() {
     for (const mesh of objectMeshes) {
         mesh.visible = Boolean(mesh.userData.fogVisible && locationLevelVisible(
             decorDisplayLevel(mesh.userData.sourceObject), null, mesh.position.x, mesh.position.z));
+    }
+    for (const marker of pendingGrenadeMeshes.values()) {
+        marker.visible = locationLevelVisible(marker.userData.floorLevel, null, marker.position.x, marker.position.z);
     }
     for (const mesh of locationObjectMeshes) {
         const object = mesh.userData.locationObject || {};
@@ -7115,6 +7729,8 @@ function applyLocationFloorVisibility() {
 function applyFogOfWar() {
     if (!scene || !currentLocationData) return;
     locationLabelOcclusionCache = null;
+    locationHoverNeedsCheck = true;
+    locationPropOcclusion?.invalidate();
     facingPreviewState = null;
     if (pendingFacingSelection && facingPreviewPointer) {
         if (facingPreviewMesh) facingPreviewMesh.count = 0;
@@ -7184,6 +7800,7 @@ function applyFogOfWar() {
     });
     applyLocationFloorVisibility();
     syncFogMemoryGhosts(active && !firstPersonView, sources);
+    locationCreatureRoster?.refresh();
     visionBlockerHeightCache = null;
 }
 
@@ -7224,10 +7841,10 @@ async function showTeamManagementModal() {
         justify-content:center; padding:16px; background:rgba(4,7,10,.68);
     `;
     const content = document.createElement('div');
-    content.className = 'modal-content';
+    content.className = 'combat-action-dialog';
     content.style.cssText = `
-        width:min(700px, calc(100vw - 32px)); max-height:calc(100vh - 32px);
-        display:flex; flex-direction:column; gap:12px; padding:18px; overflow:hidden;
+        --combat-action-dialog-width:700px;
+        display:flex; flex-direction:column; gap:12px;
     `;
     const header = document.createElement('div');
     header.style.cssText = 'display:flex; align-items:center; justify-content:space-between; gap:12px;';
@@ -7236,19 +7853,22 @@ async function showTeamManagementModal() {
     const closeButton = document.createElement('button');
     closeButton.type = 'button';
     closeButton.className = 'btn btn-sm btn-secondary';
+    closeButton.setAttribute('aria-label', 'Закрыть');
     closeButton.textContent = '\u00d7';
     closeButton.onclick = closeTeamManagementModal;
     header.append(heading, closeButton);
 
     const addRow = document.createElement('div');
-    addRow.style.cssText = 'display:grid; grid-template-columns:minmax(0,1fr) 56px auto; gap:8px; align-items:end;';
+    addRow.style.cssText = 'display:grid; grid-template-columns:minmax(0,1fr) 48px auto; gap:8px; align-items:center;';
     const newName = document.createElement('input');
     newName.type = 'text';
     newName.maxLength = 80;
     newName.placeholder = '\u041d\u043e\u0432\u0430\u044f \u043a\u043e\u043c\u0430\u043d\u0434\u0430';
+    newName.setAttribute('aria-label', 'Название команды');
     const newColor = document.createElement('input');
     newColor.type = 'color';
     newColor.value = '#64748b';
+    newColor.setAttribute('aria-label', 'Цвет команды');
     const addButton = document.createElement('button');
     addButton.type = 'button';
     addButton.className = 'btn btn-secondary';
@@ -7257,7 +7877,7 @@ async function showTeamManagementModal() {
 
     const teamList = document.createElement('div');
     const characterList = document.createElement('div');
-    characterList.style.cssText = 'display:grid; gap:7px; overflow-y:auto; min-height:0; padding-right:4px;';
+    characterList.style.cssText = 'display:grid; gap:7px; overflow-y:auto; min-height:min(8rem,40dvh); padding:3px 5px 3px 3px;';
     const renderLists = () => {
         teamList.replaceChildren();
         if (teams.length) {
@@ -7287,7 +7907,7 @@ async function showTeamManagementModal() {
         characterList.replaceChildren();
         characters.forEach((character) => {
             const row = document.createElement('label');
-            row.style.cssText = 'display:grid;grid-template-columns:minmax(0,1fr) minmax(170px,.65fr);gap:12px;align-items:center;padding:9px 10px;border:1px solid rgba(255,255,255,.11);border-radius:9px;background:rgba(255,255,255,.035);';
+            row.className = 'combat-team-character-row';
             const name = document.createElement('strong');
             name.textContent = character.name || `#${character.character_id}`;
             const select = document.createElement('select');
@@ -7401,6 +8021,7 @@ export function applyCharacterPostureVisual(characterId, posture = 'standing', {
     const body = entry.model.children.find((child) => child.userData?.posturePart === 'body');
     const head = entry.model.children.find((child) => child.userData?.posturePart === 'head');
     entry.model.scale.set(1, 1, 1);
+    setMutantCollapsed(entry.model, collapsed, immediate);
     if (entry.model.userData.isStandardHuman) {
         const pose = entry.model.userData.humanPose;
         if (falling) entry.model.userData.humanPose = entry.posture === 'sitting' ? 'fall_back_crouch' : 'fall_back';
@@ -7426,6 +8047,7 @@ export function applyCharacterPostureVisual(characterId, posture = 'standing', {
     entry.proneOnBack = back;
     entry.collapsed = collapsed;
     entry.label.position.y = tileHeight + characterLabelOffset(entry);
+    locationHoverNeedsCheck = true;
 }
 
 export function applyCharacterVisualPose(characterId, proneOnBack) {
@@ -7433,6 +8055,11 @@ export function applyCharacterVisualPose(characterId, proneOnBack) {
     if (!entry || !entry.model.userData.isStandardHuman) return;
     applyCharacterPostureVisual(characterId, entry.posture, { proneOnBack: proneOnBack === true });
     if (entry.posture === 'prone') applyFogOfWar();
+}
+
+export function playLocationMutantAction(characterId, clip) {
+    const entry = getCharacterModelEntry(characterId);
+    if (entry) playMutantAction(entry.model, clip);
 }
 
 export function applyCharacterFacingVisual(characterId, facingX = 0, facingY = 1, { deferRefresh = false } = {}) {
@@ -7450,6 +8077,7 @@ export function applyCharacterFacingVisual(characterId, facingX = 0, facingY = 1
     if (!deferRefresh) {
         applyFogOfWar();
         syncPortableLights();
+        queueFirstPersonLightRefresh();
     }
 }
 
@@ -7617,7 +8245,7 @@ function characterFootSurface(level) {
                 const { pose, height, floor } = item;
                 const dx = x - pose.x, dz = z - pose.z;
                 const a = dx * pose.axis.x + dz * pose.axis.z, b = dx * pose.normal.x + dz * pose.normal.z;
-                if (Math.abs(a - part.x) > part.width / 2 || Math.abs(b - part.z) > part.depth / 2) continue;
+                if (!floorPartContains(part,a,b)) continue;
                 const y = floor ? height : stairSurfaceHeight(pose, height, x, z);
                 if (Math.abs(y - reference) > .36) continue;
                 if (support === null || Math.abs(y - reference) < Math.abs(support - reference)) support = y;
@@ -7641,7 +8269,7 @@ export function updateCharacterPosition(characterId, posX, posY, options = {}) {
     const tileHeight = options.height ?? getTileHeight(posX, posY) + floorLevel * STOREY_HEIGHT;
     if (!path && entry.positionAnimation && entry.posX === posX && entry.posY === posY
         && previousFloor === floorLevel && entry.physicalHeight === tileHeight) return;
-    if (entry.positionAnimation?.followPathFacing || entry.positionAnimation?.climb) {
+    if (entry.positionAnimation?.followPathFacing || entry.positionAnimation?.climb || entry.positionAnimation?.mutantJump) {
         entry.model.rotation.y = Math.atan2(entry.facingX, entry.facingY);
     }
     const origin = first ? new THREE.Vector3(first.x + .5, first.height, first.y + .5) : entry.model.position.clone();
@@ -7668,11 +8296,16 @@ export function updateCharacterPosition(characterId, posX, posY, options = {}) {
         const climb = options.movement_animation === 'terrain_climb'
             ? createTerrainClimbMotion(first, path.at(-1), characterFootSurface(0)) : null;
         const marker = { airborne: Boolean(options.jump || options.fall || climb), followPathFacing: hasMovementFacing, climb };
+        const animatedMutant = entry.model.userData.animatedMutant;
+        marker.mutantJump = animatedMutant && options.mutant_jump === true;
+        const mutantLandingPhase = .79;
         entry.positionAnimation = marker;
         entry.renderFloorLevel = first.level ?? previousFloor;
         const nodes = path;
         const mode = ['correction', 'backward_sideways'].includes(options.movement_mode)
             ? 'walk' : options.movement_mode ?? 'walk';
+        const mutantGait = animatedMutant && !marker.airborne && !entry.collapsed
+            ? (freeRun || mode === 'run' || mode === 'sprint' ? 'run' : 'walk') : null;
         const canStride = !marker.airborne && entry.humanAppearanceModel
             && !entry.collapsed && humanStrideTileMs.has(mode);
         const strideTileMs = (freeRun ? {standing: 240, sitting: 400, prone: 520}
@@ -7682,13 +8315,23 @@ export function updateCharacterPosition(characterId, posX, posY, options = {}) {
             const distance = Math.hypot(dx, dz);
             const direction = marker.followPathFacing ? 'forward' : characterMovementDirection(entry.model.rotation.y, dx, dz);
             const speedFactor = direction === 'forward' ? 1 : direction === 'back' ? 1.22 : 1.35;
-            const duration = climb ? TERRAIN_CLIMB_MS : options.jump ? 650 / (nodes.length - 1)
+            const mutantJumpMs = marker.mutantJump ? 1280 + 230 * Math.sqrt(distance) : 0;
+            const duration = mutantJumpMs ? mutantJumpMs + 260 : mutantGait && distance
+                ? distance * (mutantGait === 'run' ? 400 : 1000)
+                : climb ? TERRAIN_CLIMB_MS : options.jump ? 650 / (nodes.length - 1)
                 : canStride && strideTileMs && distance ? distance * strideTileMs * speedFactor : 180;
-            return { a, b, dx, dz, duration, movement: canStride && distance ? { mode, direction } : null };
+            return {
+                a, b, dx, dz, duration, movement: canStride && distance ? { mode, direction } : null,
+                mutantMovement: mutantGait && distance ? { gait: mutantGait, speed: distance * 1000 / duration } : null,
+                mutantJumpMs, jumpHeightBonus: marker.mutantJump ? Math.max(0, distance - 2) * .063 : 0,
+            };
         });
         // Дальние маршруты вне боя проигрываются быстрее, сохраняя все повороты пути.
         const duration = segments.reduce((total, segment) => total + segment.duration, 0);
         const playbackRate = freeRun ? Math.max(1, duration / 5000) : 1;
+        for (const segment of segments) {
+            if (segment.mutantMovement) segment.mutantMovement.speed *= playbackRate;
+        }
         const started = performance.now();
         const climbPosition = climb && new THREE.Vector3();
         const idleYaw = entry.model.rotation.y;
@@ -7702,14 +8345,33 @@ export function updateCharacterPosition(characterId, posX, posY, options = {}) {
                 segmentStart += segments[index].duration;
                 index += 1;
             }
-            const { a, b, dx, dz, duration, movement } = segments[index];
+            const { a, b, dx, dz, duration, movement, mutantMovement, mutantJumpMs, jumpHeightBonus } = segments[index];
             const t = Math.max(0, Math.min(1, (elapsed - segmentStart) / duration));
             const finished = t === 1 && index === segments.length - 1;
             if (marker.followPathFacing && (dx || dz)) entry.model.rotation.y = Math.atan2(dx, dz);
             if (movement) movement.direction = characterMovementDirection(entry.model.rotation.y, dx, dz);
             marker.movement = movement;
+            marker.mutantMovement = mutantMovement;
             let x = a.x + dx*t + .5, z = a.y + dz*t + .5;
             let height = a.height + (b.height-a.height)*t;
+            if (marker.mutantJump) {
+                const jumpTime = duration * t;
+                const landingTime = mutantJumpMs * mutantLandingPhase;
+                // Время полёта сохраняется, запас времени уходит на постановку лап после касания.
+                const progress = jumpTime <= landingTime ? jumpTime / mutantJumpMs
+                    : mutantLandingPhase + (1 - mutantLandingPhase) * (jumpTime - landingTime) / (duration - landingTime);
+                marker.mutantJumpProgress = progress;
+                // Скорость в полёте постоянна, точки отрыва и касания совпадают с клипом.
+                const flight = THREE.MathUtils.clamp((progress - .32) / (mutantLandingPhase - .32), 0, 1);
+                x = a.x + dx * flight + .5;
+                z = a.y + dz * flight + .5;
+                height = a.height + (b.height - a.height) * flight + 4 * flight * (1 - flight) * jumpHeightBonus;
+                const yaw = Math.atan2(dx, dz) - idleYaw;
+                // Возвращаем прежний разворот в воздухе, пока лапы свободны.
+                entry.model.rotation.y = idleYaw + Math.atan2(Math.sin(yaw), Math.cos(yaw))
+                    * THREE.MathUtils.smoothstep(progress, 0, .19)
+                    * (1 - THREE.MathUtils.smoothstep(progress, .49, mutantLandingPhase));
+            }
             if (climb) {
                 climb.progress = t;
                 terrainClimbRoot(climb, t, climbPosition);
@@ -7733,10 +8395,12 @@ export function updateCharacterPosition(characterId, posX, posY, options = {}) {
             entry.renderFloorLevel = finished ? entry.floorLevel : a.level;
             entry.model.position.set(x,height,z);
             entry.label.position.set(x,height+characterLabelOffset(entry),z);
+            locationHoverNeedsCheck = true;
             if (previousRenderFloor !== entry.renderFloorLevel) applyFogOfWar();
             if (!finished) requestAnimationFrame(tick);
             else {
-                if (marker.followPathFacing) entry.model.rotation.y = Math.atan2(entry.facingX, entry.facingY);
+                if (marker.followPathFacing || marker.mutantJump) entry.model.rotation.y = Math.atan2(entry.facingX, entry.facingY);
+                if (marker.mutantJump) updateMutantAnimation(entry.model, 0, null, 1);
                 entry.positionAnimation=null; entry.renderFloorLevel=null; applyFogOfWar();
             }
         };
@@ -7753,6 +8417,7 @@ export function updateCharacterPosition(characterId, posX, posY, options = {}) {
         invalidateMovementMapCache();
         applyFogOfWar();
         syncPortableLights();
+        queueFirstPersonLightRefresh();
     }
 }
 
@@ -7913,9 +8578,33 @@ function ensureCombatHud() {
         pointer-events: auto;
         font-family: 'Segoe UI', Arial, sans-serif;
     `;
-    document.body.appendChild(combatHud);
+    const overlay = document.querySelector('.ui-overlay') || document.body;
+    overlay.appendChild(combatHud);
+    let launcher;
+    if (!window.locationScoutView) {
+        launcher = document.createElement('button');
+        launcher.type = 'button';
+        launcher.id = 'combat-status-toggle';
+        launcher.className = 'menu-item';
+        launcher.textContent = '⚔';
+        launcher.title = 'Бой';
+        launcher.setAttribute('aria-label', 'Бой');
+        launcher.setAttribute('aria-controls', combatHud.id);
+        const setOpen = open => {
+            combatHud.hidden = !open;
+            launcher.classList.toggle('is-active', open);
+            launcher.setAttribute('aria-expanded', String(open));
+        };
+        setOpen(localStorage.getItem('combatHudOpen') !== '0');
+        launcher.onclick = () => {
+            const open = combatHud.hidden;
+            setOpen(open);
+            localStorage.setItem('combatHudOpen', open ? '1' : '0');
+        };
+        getLocationViewToggleGroup().append(launcher);
+    }
     const place = () => {
-        if (!combatHud) return;
+        if (!combatHud || combatHud.hidden) return;
         const participants = document.getElementById('panel-participants')?.getBoundingClientRect();
         if (combatHud.dataset.moved !== 'true') {
             combatHud.style.left = '15px';
@@ -7929,7 +8618,11 @@ function ensureCombatHud() {
     observer.observe(document.getElementById('panel-participants'));
     observer.observe(combatHud);
     window.addEventListener('resize', place);
-    combatHud._disposeLayout = () => { observer.disconnect(); window.removeEventListener('resize', place); };
+    combatHud._disposeLayout = () => {
+        observer.disconnect();
+        window.removeEventListener('resize', place);
+        launcher?.remove();
+    };
     place();
 }
 
@@ -8287,7 +8980,10 @@ function currentTurnCameraTarget() {
 }
 
 function focusCombatTurnCharacter() {
-    const entry = currentTurnCameraTarget();
+    focusLocationCharacter(currentTurnCameraTarget());
+}
+
+function focusLocationCharacter(entry) {
     if (!entry || !camera || !controls) return;
     stopFirstPersonView();
     const offset = camera.position.clone().sub(controls.target).clampLength(3, 16);
@@ -8299,10 +8995,20 @@ function focusCombatTurnCharacter() {
 }
 
 function renderCombatHud() {
-    if(window.locationScoutView&&window.isLocationActive){
+    if (window.locationScoutView && window.isLocationActive) {
         ensureCombatHud();
-        combatHud.innerHTML='<div style="padding:10px">Осмотр территории · просмотр из точки ГМа<br><button class="btn btn-secondary scout-view-exit" type="button">Завершить осмотр</button></div>';
-        combatHud.querySelector('.scout-view-exit').onclick=()=>window.exitLocation();
+        const {check, targets, point, returnLocationId} = window.locationScoutView;
+        combatHud.innerHTML = `
+            <div class="combat-hud-header scout-view-header"><strong>Обзор из точки на карте</strong>
+                <p>Точка и направление заданы ГМом. Миниатюра остаётся на месте.</p><p class="scout-view-point"></p>
+            </div>
+            <div class="combat-hud-body scout-view-result scout-result" role="status"></div>
+            <button class="btn btn-secondary scout-view-exit" type="button"></button>`;
+        combatHud.querySelector('.scout-view-point').textContent = `Точка (${point.x.toFixed(1)}, ${point.y.toFixed(1)}) · этаж ${point.floor_level}`;
+        if (check) renderScoutingResult(combatHud.querySelector('.scout-view-result'), check, targets || []);
+        const exit = combatHud.querySelector('.scout-view-exit');
+        exit.textContent = returnLocationId ? 'Завершить и вернуться в подлокацию' : 'Завершить и вернуться на карту мира';
+        exit.onclick = () => returnLocationId ? window.enterLocation(returnLocationId) : window.exitLocation();
         return;
     }
     showSniperTraumaChoices();
@@ -8317,13 +9023,18 @@ function renderCombatHud() {
 
     ensureCombatHud();
     const visibleToPlayer = combatCharacterVisibleToPlayer;
-    const currentVisible = visibleToPlayer(combatState.current_character);
+    const currentVisible = combatState.current_character && visibleToPlayer(combatState.current_character);
+    const currentName = escapeHtml(currentVisible ? combatState.current_character.name || 'Участник'
+        : combatState.current_turn_name || 'нет хода');
     const focusTurnButton = currentTurnCameraTarget()
         ? '<button type="button" class="btn btn-sm btn-secondary combat-focus-turn-btn" title="К персонажу текущего хода" aria-label="К персонажу текущего хода">◎</button>'
         : '';
     const charactersByLocationId = new Map((combatState.characters || []).map((char) => [char.location_character_id, char]));
-    const orderLabels = [...new Set(combatState.turn_order || [])]
-        .map((id) => {
+    const slots = combatState.initiative_entries || [...new Set(combatState.turn_order || [])]
+        .map(location_character_id => ({location_character_id}));
+    const orderLabels = slots
+        .map(({location_character_id: id, name}) => {
+            if (name) return `<span>${escapeHtml(name)}</span>`;
             const character = charactersByLocationId.get(id);
             if (!character) return `#${id}`;
             if (!visibleToPlayer(character)) return null;
@@ -8355,7 +9066,10 @@ function renderCombatHud() {
     const reactionReturnCharacter = charactersByLocationId.get(
         Number(combatState.reaction?.return_location_character_id),
     );
-    const stressCards = window.isGM ? (combatState.characters || []).flatMap(character =>
+    const stressCards = window.isGM ? (combatState.characters || []).filter(character =>
+        character.condition?.state === 'active' && (combatState.status !== 'active'
+            || (combatState.turn_order || []).includes(Number(character.location_character_id)))
+    ).flatMap(character =>
         (character.stress_effects || []).filter(effect => effect.gmPending).map(effect => ({ character, effect }))
     ) : [];
     const currentMustDoUsage = getMustDoUsage(combatState.current_character);
@@ -8368,7 +9082,7 @@ function renderCombatHud() {
     const currentBloodLabel = getBloodStageLabel(combatState.current_character?.blood);
     const isCollapsed = combatHudCollapsed ?? combatState.status !== 'active';
     const compactStatus = combatState.status === 'active'
-        ? `Раунд ${combatState.round_number || 0} · ${currentVisible ? (combatState.current_character?.name || 'нет хода') : 'Скрытый ход'} · ${currentVisible ? (combatState.current_character?.posture_label || 'Стоя') : ''}`
+        ? `Раунд ${combatState.round_number || 0} · ${currentName}${currentVisible ? ` · ${combatState.current_character.posture_label || 'Стоя'}` : ''}`
         : 'Бой не активен';
     combatHud.dataset.collapsed = String(isCollapsed);
     combatHud.style.minWidth = isCollapsed ? '0' : '260px';
@@ -8418,7 +9132,7 @@ function renderCombatHud() {
             ${isCombatActive ? `
             <div>Статус: <strong>${combatStatusLabel}</strong></div>
             <div>Раунд: <strong>${combatState.round_number || 0}</strong></div>
-            <div>Ход: <strong>${currentVisible ? (combatState.current_character?.name || 'нет') : 'Скрытый участник'}</strong> ${focusTurnButton}</div>
+            <div>Ход: <strong>${currentName}</strong> ${focusTurnButton}</div>
             ${currentVisible ? `<div>Положение: <strong>${combatState.current_character?.posture_label || 'Стоя'}</strong></div>
             <div>ОД: ${combatState.current_character?.action_points_current ?? 0}/${combatState.current_character?.action_points_max ?? 0}</div>
             <div>СД: ${combatState.current_character?.free_actions_current ?? 0}/${combatState.current_character?.free_actions_max ?? 0}</div>
@@ -8433,11 +9147,11 @@ function renderCombatHud() {
             ${combatState.current_character?.sniper_position?.blocked?`<div>Снайпер: все ОП хода в одном направлении · до конца раунда ${Number(combatState.current_character.sniper_position.expires_after_round)}</div>`:''}
             ${combatState.current_character?.movement_evasion ? '<div>Уклонение на ходу: <strong>СЛ стрельбы по вам +2</strong></div>' : ''}
             ${aimedTarget ? `<div>Прицел: <strong>${aimedTarget.name || 'цель'}</strong> · Точность +${combatState.current_character?.aim_accuracy_bonus || 0}</div>` : ''}
-            <div>Боль: ${combatState.current_character?.pain_level ?? 0} | Истощение: ${combatState.current_character?.exhaustion ?? 0}</div>
-            <div>Кровопотеря: ${currentBloodLabel} | Тяжесть: ${combatState.current_character?.bleeding_severity ?? 0} | Сложность: ${combatState.current_character?.bleeding_difficulty ?? 0}</div>
+            ${currentVisible ? `<div>Боль: ${combatState.current_character?.pain_level ?? 0} | Истощение: ${combatState.current_character?.exhaustion ?? 0}</div>
+            <div>Кровопотеря: ${currentBloodLabel} | Тяжесть: ${combatState.current_character?.bleeding_severity ?? 0} | Сложность: ${combatState.current_character?.bleeding_difficulty ?? 0}</div>` : ''}
             ${combatState.status === 'active' && combatState.current_character && !combatState.current_character.is_mutant && currentMustDoUsage.remaining > 0 ? `<div style="margin-top:6px;padding:7px 8px;border-radius:7px;background:rgba(190,143,72,.16);border:1px solid rgba(190,143,72,.28);"><button type="button" class="btn btn-sm btn-secondary combat-must-do-btn" style="width:100%;">Должен это сделать · ${currentMustDoUsage.remaining}/${currentMustDoUsage.limit}</button><div style="margin-top:5px;font-size:12px;opacity:.8;">${currentMustDoRetry ? `Сохранённый провал: ${escapeHtml(currentMustDoRetry.name || 'повторная проверка')}` : 'Ручной повтор по разрешению ГМа'}</div></div>` : ''}
             ${combatState.current_character?.help_advantage ? `<div style="margin-top:6px;padding:6px 8px;border-radius:7px;background:rgba(92,154,110,.16);">Помощь: преимущество${combatState.current_character.help_advantage.action_label ? `, ${escapeHtml(combatState.current_character.help_advantage.action_label)}` : ''}${combatState.current_character.help_advantage.source_name ? ` (${escapeHtml(combatState.current_character.help_advantage.source_name)})` : ''}</div>` : ''}
-            <div>Бонус Воли: ${combatState.current_character?.will_bonus ?? 0} | Модификатор кровопотери: ${combatState.current_character?.bleeding_modifier_total ?? 0}</div>
+            ${currentVisible ? `<div>Бонус Воли: ${combatState.current_character?.will_bonus ?? 0} | Модификатор кровопотери: ${combatState.current_character?.bleeding_modifier_total ?? 0}</div>` : ''}
             <div class="combat-participants-panel">
                 <div class="combat-participants-heading">Порядок хода</div>
                 <div class="combat-participants-order">${visibleOrderLabels.join('<span class="combat-order-arrow" aria-hidden="true">→</span>') || 'Пусто'}</div>
@@ -8602,7 +9316,9 @@ function renderCombatHud() {
     const endTurnBtn = combatHud.querySelector('.combat-end-turn-btn');
     if (endTurnBtn && (combatState?.characters||[]).some(actor=>actor.sniper_trauma_choices?.length)) endTurnBtn.disabled=true;
     const explosionChoices=(combatState?.pending_explosives||[]).flatMap(event=>(event.gm_choices||[]).map(id=>({event,id})));
-    if(explosionChoices.length){
+    const awaitingExplosionChoice = explosionChoices.length > 0
+        || (combatState?.pending_explosives || []).some(event => event.awaiting_gm);
+    if(awaitingExplosionChoice){
         const panel=document.createElement('div');panel.className='explosion-gm-choices';
         panel.style.cssText='padding:8px;margin:8px 0;border:1px solid #b99144;border-radius:8px;';
         const title=document.createElement('strong');title.textContent='Взрыв: персонажи вне очереди боя';panel.append(title);
@@ -8631,7 +9347,7 @@ function renderCombatHud() {
             if (event.trigger !== 'short_fuse' || !canSelectGrenadeRedirect(actor, event)) continue;
             const options = document.createElement('div');
             options.textContent = `${event.item_name} · `;
-            appendGrenadeRedirectButtons(options, actor, event, explosionChoices.length > 0);
+            appendGrenadeRedirectButtons(options, actor, event, awaitingExplosionChoice);
             endTurnBtn.before(options);
         }
     }
@@ -8691,8 +9407,36 @@ function renderCombatHud() {
     combatHud.querySelector('.combat-reaction-reject')?.addEventListener('click', () => resolveReaction(false));
 }
 
+export function applyPdaScreenUsage({ location_id, character_id, active }) {
+    if (Number(location_id) !== Number(currentLocationId)) return;
+    const entry = getCharacterModelEntry(character_id);
+    if (!entry || entry.collapsed || !entry.model.userData.isStandardHuman) return;
+    entry.model.userData.pdaUsing = active === true;
+    showHumanLocationPose(entry.model, entry.posture);
+}
+
 export function setCombatState(state) {
     if (state?.location_id != null && Number(state.location_id) !== Number(currentLocationId)) return;
+    if (combatState?.location_id === state?.location_id) {
+        for (const point of state?.heard_landings || []) {
+            if (!combatState?.heard_landings?.some(old => old.id === point.id)) {
+                showNotification(`Слышно падение в клетке (${Math.floor(point.x)}, ${Math.floor(point.y)}), этаж ${point.level}`, 'system');
+            }
+        }
+    }
+    if (combatState?.location_id === state?.location_id && !document.getElementById('location-stealth-modal')) {
+        for (const point of state?.heard_stealth_positions || []) {
+            if (!combatState?.heard_stealth_positions?.some(old => old.x === point.x && old.y === point.y && old.level === point.level)) {
+                showNotification(`Источник звука в клетке (${Math.floor(point.x)}, ${Math.floor(point.y)}), этаж ${point.level}`, 'system');
+            }
+        }
+        const previouslyDiscovered = new Set((combatState?.discovered_stealth_positions || []).map(p => p.character_id));
+        for (const point of state?.discovered_stealth_positions || []) {
+            if (!previouslyDiscovered.has(point.character_id)) {
+                showNotification(`Обнаружен персонаж в клетке (${Math.floor(point.x)}, ${Math.floor(point.y)}), этаж ${point.level}`, 'system');
+            }
+        }
+    }
     queueTrueSightRefresh();
     combatState = state || null;
     window.locationCombatState = combatState;
@@ -8706,26 +9450,38 @@ export function setCombatState(state) {
         pendingCombatStartRequests.clear();
     }
     syncCombatAreaVisuals(combatState);
+    if (state?.complete_scene) {
+        const visible = new Set((state.characters || []).map(character => String(character.character_id)));
+        for (const id of [...characterModels.keys()]) {
+            if (!visible.has(String(id))) removeCharacterFromLocation(id);
+        }
+    }
     (combatState?.characters || []).forEach((character) => {
         let entry = getCharacterModelEntry(character.character_id);
-        if(entry && typeof character.is_mutant==='boolean' && Boolean(entry.isMutant)!==character.is_mutant){
+        if ((!entry && state?.complete_scene) ||
+            (entry && typeof character.is_mutant==='boolean' && Boolean(entry.isMutant)!==character.is_mutant)){
             addCharacterToLocation(character.character_id,character.name,character.owner_id,character.owner_username,
                 character.x,character.y,character.hp_zones,character.effects,character.controlled_by,
                 character.team_name,character.team_color,character.facing_x,character.facing_y,
                 character.is_mutant,character.is_npc,character.gm_hidden,character.mutant_type,
                 character.posture,character.prone_on_back,character.floor_level,character.height,
-                character.appearance,character.condition?.state);
+                character.appearance,character.condition?.state,character.mutant_variant);
             entry=getCharacterModelEntry(character.character_id);
         }
+        const mutantWasHit = entry?.model.userData.animatedMutant && Object.entries(character.hp_zones || {})
+            .some(([zone, hp]) => hp?.current < entry.hpZones?.[zone]?.current);
         if (entry) {
             entry.hpZones = character.hp_zones;
             entry.effects = character.effects;
             entry.artifactDaylightVision = character.artifact_daylight_vision === true;
             entry.ignitionAuraRange = character.portable_lights?.find(source => source.ignition_aura)?.range || 0;
             entry.model.userData.characterDevices = character.equipped_devices;
-            if (character.belt_visual !== undefined) {
+            entry.model.userData.pdaUsing = character.pda_using === true;
+            if (character.belt_visual !== undefined || character.held_grenade_visuals !== undefined) {
                 entry.model.userData.characterAppearance = {
-                    ...entry.model.userData.characterAppearance, belt: character.belt_visual,
+                    ...entry.model.userData.characterAppearance,
+                    ...(character.belt_visual !== undefined ? { belt: character.belt_visual } : {}),
+                    ...(character.held_grenade_visuals !== undefined ? { heldGrenades: character.held_grenade_visuals } : {}),
                 };
             }
         }
@@ -8734,6 +9490,7 @@ export function setCombatState(state) {
         applyCharacterPostureVisual(character.character_id, character.posture, {
             proneOnBack: character.prone_on_back, conditionState: character.condition?.state,
         });
+        if (mutantWasHit) playMutantAction(entry.model, 'hit_reaction');
         applyCharacterFacingVisual(
             character.character_id,
             character.facing_x,
@@ -8761,6 +9518,7 @@ export function setCombatState(state) {
     }
     resumeCompletedCombatAction(combatState);
     renderCombatHud();
+    syncPendingAttackRetry();
     void autoEndBlockedCombatTurn();
     if (Number(state?.location_id) === Number(currentLocationId)) finishInitialLocationState?.();
 }
@@ -8943,31 +9701,113 @@ export function chooseArtifactPoint(characterId){
     });
 }
 
-export function chooseScoutObservationPoint(){
-    if(!window.isGM||!renderer||!currentLocationData)return Promise.reject(new Error('Точку осмотра выбирает ГМ в открытой подлокации'));
-    const canvas=renderer.domElement;
+export function chooseScoutObservationPoint() {
+    if (!window.isGM || !renderer || !currentLocationData) {
+        return Promise.reject(new Error('Точку осмотра выбирает ГМ в открытой подлокации'));
+    }
+    const canvas = renderer.domElement;
+    const pickerControls = controls;
     cancelScoutPointSelection?.();
-    return new Promise((resolve,reject)=>{
-        let origin=null;
-        const cleanup=()=>{canvas.removeEventListener('pointerdown',pick,true);window.removeEventListener('keydown',cancel,true);cancelScoutPointSelection=null;};
-        cancelScoutPointSelection=()=>{cleanup();reject(new Error('Выбор точки осмотра отменён'));};
-        const cancel=event=>{if(event.key!=='Escape')return;event.preventDefault();event.stopImmediatePropagation();cleanup();reject(new Error('Выбор точки осмотра отменён'));};
-        const pick=event=>{
-            event.preventDefault();event.stopImmediatePropagation();
-            if(event.button===2){cleanup();reject(new Error('Выбор точки осмотра отменён'));return;}
-            if(event.button!==0)return;
-            if(!origin){
-                origin=localMapToolPoint(event.clientX,event.clientY);
-                if(!origin)return;
-                showNotification('Теперь укажите направление осмотра вторым щелчком. Esc или ПКМ — отмена','system');return;
-            }
-            const end=getPointerWorldPoint(event.clientX,event.clientY,origin.y);
-            if(!end||Math.hypot(end.x-origin.x,end.z-origin.z)<.01)return;
-            cleanup();resolve({location_id:getCurrentLocationId(),x:Math.max(0,origin.x-.5),y:Math.max(0,origin.z-.5),floor_level:origin.floor_level,
-                facing_x:end.x-origin.x,facing_y:end.z-origin.z});
+    return new Promise(resolve => {
+        const picker = document.createElement('div');
+        picker.className = 'scout-picker';
+        picker.innerHTML = `
+            <div class="scout-picker-panel" aria-label="Настройка точки осмотра">
+                <div class="scout-picker-instruction" role="status"><strong></strong><p></p></div>
+                <div class="scout-picker-actions">
+                    <button type="button" class="btn btn-secondary scout-picker-reset" hidden>Выбрать точку заново</button>
+                    <button type="button" class="btn btn-secondary scout-picker-cancel">Отмена</button>
+                </div>
+            </div>
+            <span class="scout-picker-marker" aria-hidden="true" hidden></span>
+            <span class="scout-picker-arrow" aria-hidden="true" hidden></span>`;
+        const title = picker.querySelector('strong');
+        const hint = picker.querySelector('p');
+        const reset = picker.querySelector('.scout-picker-reset');
+        const marker = picker.querySelector('.scout-picker-marker');
+        const arrow = picker.querySelector('.scout-picker-arrow');
+        let origin = null;
+        let pointer = null;
+
+        const draw = () => {
+            arrow.hidden = true;
+            if (!origin) { marker.hidden = true; return; }
+            const rect = canvas.getBoundingClientRect();
+            camera.updateMatrixWorld(true);
+            const projection = origin.clone().project(camera);
+            marker.hidden = Math.abs(projection.x) > 1 || Math.abs(projection.y) > 1 || Math.abs(projection.z) > 1;
+            if (marker.hidden) return;
+            const x = rect.left + (projection.x + 1) * rect.width / 2;
+            const y = rect.top + (1 - projection.y) * rect.height / 2;
+            marker.style.left = arrow.style.left = `${x}px`;
+            marker.style.top = arrow.style.top = `${y}px`;
+            if (!pointer) return;
+            const dx = pointer.x - x, dy = pointer.y - y;
+            const length = Math.hypot(dx, dy);
+            if (length < 14) return;
+            arrow.style.width = `${Math.min(length, 220)}px`;
+            arrow.style.transform = `translateY(-50%) rotate(${Math.atan2(dy, dx)}rad)`;
+            arrow.hidden = false;
         };
-        canvas.addEventListener('pointerdown',pick,true);window.addEventListener('keydown',cancel,true);
-        showNotification('Укажите точку наблюдения на карте, затем направление. Esc или ПКМ — отмена','system');
+        const track = event => { pointer = {x: event.clientX, y: event.clientY}; draw(); };
+        const untrack = () => { pointer = null; draw(); };
+        const updateStep = () => {
+            reset.hidden = !origin;
+            title.textContent = origin ? '2 из 2 · Направление взгляда' : '1 из 2 · Точка наблюдения';
+            hint.textContent = origin ? 'Наведите стрелку на нужный участок и щёлкните, чтобы сохранить.'
+                : 'Щёлкните на карте там, откуда нужно смотреть.';
+            draw();
+        };
+        const finish = value => {
+            canvas.removeEventListener('pointerdown', pick, true);
+            canvas.removeEventListener('pointermove', track);
+            canvas.removeEventListener('pointerleave', untrack);
+            window.removeEventListener('keydown', cancel, true);
+            window.removeEventListener('resize', draw);
+            pickerControls.removeEventListener('change', draw);
+            canvas.classList.remove('scout-picking');
+            picker.remove();
+            cancelScoutPointSelection = null;
+            resolve(value);
+        };
+        const cancel = event => {
+            if (event.key !== 'Escape') return;
+            event.preventDefault();
+            event.stopImmediatePropagation();
+            finish(null);
+        };
+        const pick = event => {
+            event.preventDefault();
+            event.stopImmediatePropagation();
+            if (event.button === 2) { finish(null); return; }
+            if (event.button !== 0) return;
+            if (!origin) {
+                origin = localMapToolPoint(event.clientX, event.clientY);
+                if (origin) updateStep();
+                else hint.textContent = 'На этом участке нет поверхности. Щёлкните по земле или полу выбранного этажа.';
+                return;
+            }
+            const end = getPointerWorldPoint(event.clientX, event.clientY, origin.y);
+            if (!end || Math.hypot(end.x - origin.x, end.z - origin.z) < .01) {
+                hint.textContent = 'Укажите другой участок карты, чтобы задать направление.';
+                return;
+            }
+            finish({location_id: getCurrentLocationId(), x: Math.max(0, origin.x - .5), y: Math.max(0, origin.z - .5),
+                floor_level: origin.floor_level, facing_x: end.x - origin.x, facing_y: end.z - origin.z});
+        };
+        reset.onclick = () => { origin = null; updateStep(); };
+        const cancelButton = picker.querySelector('.scout-picker-cancel');
+        cancelButton.onclick = cancelScoutPointSelection = () => finish(null);
+        document.body.append(picker);
+        cancelButton.focus();
+        canvas.classList.add('scout-picking');
+        canvas.addEventListener('pointerdown', pick, true);
+        canvas.addEventListener('pointermove', track);
+        canvas.addEventListener('pointerleave', untrack);
+        window.addEventListener('keydown', cancel, true);
+        window.addEventListener('resize', draw);
+        pickerControls.addEventListener('change', draw);
+        updateStep();
     });
 }
 
@@ -9077,7 +9917,6 @@ function createLocationProfileControl(container) {
     container.append(button, copyButton, panel);
     let reportText = '';
 
-    let skipLabels = false;
     let grass = null;
     let grassWasVisible = false;
     let anomalyVisibility = [];
@@ -9085,8 +9924,29 @@ function createLocationProfileControl(container) {
     let lights = null;
     let lightsWereVisible = false;
     let shadowsWereEnabled = false;
+    let sunShadowWasEnabled = false;
+    let shadowLights = [];
+    let backpackVisibility = [];
+    let phaseRevision = 0;
     const phases = [
         { name: 'Полная сцена', apply() {}, restore() {} },
+        { name: 'Без тени солнца', apply() {
+            sunShadowWasEnabled = locationDirectionalLight.castShadow;
+            locationDirectionalLight.castShadow = false;
+        }, restore() {
+            locationDirectionalLight.castShadow = sunShadowWasEnabled;
+            locationDirectionalLight.shadow.needsUpdate = true;
+        } },
+        { name: 'Без рюкзаков', apply() {
+            backpackVisibility = [...characterModels.values()]
+                .map(entry => entry.humanAppearanceModel?.getObjectByName('equipment_backpack'))
+                .filter(Boolean).map(root => [root, root.visible]);
+            backpackVisibility.forEach(([root]) => { root.visible = false; });
+            renderer.shadowMap.needsUpdate = true;
+        }, restore() {
+            backpackVisibility.forEach(([root, visible]) => { root.visible = visible; });
+            renderer.shadowMap.needsUpdate = true;
+        } },
         { name: 'Без травы и декора почвы', apply() {
             grass = grassDetailGroup;
             grassWasVisible = grass?.visible;
@@ -9109,15 +9969,24 @@ function createLocationProfileControl(container) {
         } },
         { name: 'Без теней', apply() {
             shadowsWereEnabled = renderer.shadowMap.enabled;
+            shadowLights = [];
+            scene.traverse(light => {
+                if (light.isLight && light.castShadow) {
+                    shadowLights.push(light);
+                    light.castShadow = false;
+                }
+            });
             renderer.shadowMap.enabled = false;
         }, restore() {
+            shadowLights.forEach(light => { light.castShadow = true; });
+            shadowLights = [];
             renderer.shadowMap.enabled = shadowsWereEnabled;
             renderer.shadowMap.needsUpdate = true;
         } },
-        { name: 'Без HTML-подписей', apply() { skipLabels = true; }, restore() { skipLabels = false; } },
     ];
     const profiler = createSceneProfiler({ phases,
         onProgress(name, index, total) {
+            phaseRevision++;
             panel.hidden = false;
             panel.textContent = `Замер ${index}/${total}: ${name}\nДля покоя держите камеру неподвижно; для движения повторите замер с одинаковой траекторией. Каждый режим прогревается.`;
         },
@@ -9137,11 +10006,29 @@ function createLocationProfileControl(container) {
                 `Все видимые кандидаты в тени: ${stats.visibleShadowCasters}; корни raycasting редактора: ${stats.pickRoots}; крыши: ${stats.roofRoots}; WebGL geometries: ${stats.geometries}; textures: ${stats.textures}`,
                 ...results.filter(result => result.valid).map(result =>
                     `${result.name}, главный поток: обновления ${result.sceneUpdateMs.toFixed(2)}мс (крыши ${result.roofVisibilityMs.toFixed(2)}), WebGL вызов ${result.renderSubmitMs.toFixed(2)}, подписи ${result.labelsMs.toFixed(2)}`),
+                ...results.filter(result => result.valid).map(result =>
+                    `${result.name}, отрисовка подробно: матрицы ${result.matrixUpdateMs.toFixed(2)}мс, проверка тени ${result.shadowScanMs.toFixed(2)}мс, подготовка ${result.renderPrepareMs.toFixed(2)}мс, renderer.render ${result.webglDrawMs.toFixed(2)}мс; обновления солнечной тени ${result.sunShadowUpdates}/${result.frames} кадров`),
                 ...results.filter(result => result.valid).map(result => {
                     const p = result.pointer;
                     return `${result.name}, курсор: pointer ${p.pointerEvents}, canvas ${p.canvasMouseEvents}, попаданий в тайл ${p.tileHits}, редактор ${p.editorEvents}; обработчики ${p.pointerHandlerMs.toFixed(1)} + ${p.characterHandlerMs.toFixed(1)}мс; DOM ${p.domWrites}/${p.domMs.toFixed(1)}мс, подсветка ${p.highlightUpdates}/${p.highlightMs.toFixed(1)}мс; raycast ${p.raycastCalls} вызовов, ${p.raycastCandidates} корней, ${p.raycastMs.toFixed(1)}мс (рельеф ${p.surfaceRaycasts}/${p.surfaceCandidates}/${p.surfaceMs.toFixed(1)}мс; персонажи ${p.characterRaycasts}/${p.characterCandidates}/${p.characterMs.toFixed(1)}мс; строения ${p.structureRaycasts}/${p.structureCandidates}/${p.structureMs.toFixed(1)}мс; редактор ${p.editorRaycasts}/${p.editorCandidates}/${p.editorMs.toFixed(1)}мс). Время обработчиков включает raycast; корни не равны треугольникам.`;
                 }),
                 `Травинки: ${grassDetailGroup?.userData.detailCounts?.tufts || 0}; эффекты аномалий: ${anomalyEffectMeshes.length}`,
+                `Рюкзаки в сцене: ${backpackVisibility.length}; меши рюкзаков: ${backpackVisibility.reduce((count, [root]) => {
+                    root.traverse(child => { if (child.isMesh) count++; });
+                    return count;
+                }, 0)}`,
+                `Кэш тени экипировки: ${(() => {
+                    let cached = 0, total = 0;
+                    for (const entry of characterModels.values()) entry.humanAppearanceModel?.traverse(child => {
+                        if (!child.userData.characterTorsoGearGeometry) return;
+                        total++;
+                        if (child.userData.staticIdleShadow) cached++;
+                    });
+                    return `${cached}/${total} мешей`;
+                })()}`,
+                `Обновление солнечной тени: ${locationShadowCache?.debugInfo?.join('; ') || 'изменений в последнем кадре нет'}`,
+                `Проверка тени: ${JSON.stringify(locationShadowCache?.debugStats || {})}`,
+                `Контактные тени: ${locationContactShadows?.enabled ? 'включены' : 'выключены'}; кадры накопления: ${locationContactShadows?.accumulationFrames || 0}`,
                 `Огни аномалий: ${anomalyRenderSources.length} (рендерятся до ${anomalyRenderPool.length}); DPR: ${renderer.getPixelRatio().toFixed(2)}`,
                 'Сравнивайте режимы с полной сценой; абсолютный FPS ограничен экраном.',
             ].join('\n');
@@ -9166,6 +10053,7 @@ function createLocationProfileControl(container) {
             panel.textContent = 'Замер остановлен, настройки сцены восстановлены.';
             return;
         }
+        locationFrameDiagnostics?.stop();
         button.textContent = 'Остановить замер';
         reportText = '';
         copyButton.hidden = true;
@@ -9174,7 +10062,7 @@ function createLocationProfileControl(container) {
     });
     return {
         get running() { return profiler.running; },
-        get skipLabels() { return skipLabels; },
+        get revision() { return profiler.running ? phaseRevision : -phaseRevision; },
         frame(now, metrics) { profiler.frame(now, metrics); },
         stop() {
             if (!profiler.running) return;
@@ -9200,12 +10088,13 @@ export function startLocationLoadDiagnostics(networkMs, initMs) {
     window.getLocationLoadDiagnostics = () => JSON.parse(JSON.stringify(locationLoadTrace));
 }
 
-export function initLocationScene(containerId) {
+export function initLocationScene(containerId, { scoutView = null } = {}) {
     // Сначала полностью уничтожаем старую сцену
     destroyLocationScene();
 
     const container = document.getElementById(containerId);
     if (!container) return;
+    window.locationScoutView = scoutView;
 
     // Очищаем контейнер
     while (container.firstChild) container.removeChild(container.firstChild);
@@ -9216,10 +10105,12 @@ export function initLocationScene(containerId) {
     renderer.setSize(container.clientWidth, container.clientHeight);
     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     renderer.shadowMap.enabled = !renderer.isUnavailableRenderer;
-    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    renderer.shadowMap.type = THREE.VSMShadowMap;
     container.appendChild(renderer.domElement);
     locationFpsCounter = createFpsCounter(container, 'Подлокация');
     locationProfiler = createLocationProfileControl(container);
+    locationFrameDiagnostics = createRenderFrameDiagnostics({container,renderer,label:'Подлокация',
+        getCamera:()=>camera,getControls:()=>controls,canStart:()=>!locationProfiler?.running&&!firstPersonView});
     if (renderer.isUnavailableRenderer) {
         window.webGLUnavailable = true;
         showWebGLUnavailable(container);
@@ -9238,12 +10129,14 @@ export function initLocationScene(containerId) {
 
     // Сцена
     scene = new THREE.Scene();
+    scene.matrixAutoUpdate = false;
     scene.background = new THREE.Color(0x111122);
     let weatherSurfaceSampler = null, weatherSurfaceVersion = -1, weatherGroundGeometry = null;
     locationWeather = createLocationWeather(THREE, scene, {
         bounds: () => ({width: currentLocationData?.grid_width || 1, height: currentLocationData?.grid_height || 1,
             centerX: controls?.target.x, centerZ: controls?.target.z,
-            viewDistance: controls && camera ? camera.position.distanceTo(controls.target) : 40}),
+            viewDistance: controls && camera ? camera.position.distanceTo(controls.target) : 40,
+            fogViewDistance: firstPersonView ? 25 : undefined}),
         terrain: getTileHeight,
         terrainType: (x, z) => currentLocationData?.tiles_data[z]?.[x]?.terrain,
         surface: (x, z) => {
@@ -9267,7 +10160,22 @@ export function initLocationScene(containerId) {
     // Камера
     camera = new THREE.PerspectiveCamera(45, container.clientWidth / container.clientHeight, 0.1, 1000);
     camera.position.set(50, 60, 50);
-    locationContactShadows = createLocationContactShadows({ container, renderer, scene, camera });
+    locationContactShadows = createLocationContactShadows({ container, renderer, scene, camera,
+        withSceneState:draw=>{
+            scene.updateMatrixWorld();
+            const autoUpdate = scene.matrixWorldAutoUpdate;
+            try {
+                scene.matrixWorldAutoUpdate = false;
+                const fadedRoots = prepareLocationStoreyFade();
+                locationRenderBatches?.prepare(true, fadedRoots);
+                anomalyRenderBatches?.prepare(locationAnomalyRoots());
+                return draw();
+            } finally {
+                anomalyRenderBatches?.restore();locationRenderBatches?.restore();locationStoreyFade?.restore();
+                scene.matrixWorldAutoUpdate = autoUpdate;
+            }
+        },
+    });
 
     // Контролы
     controls = new OrbitControls(camera, renderer.domElement);
@@ -9277,6 +10185,7 @@ export function initLocationScene(containerId) {
     controls.maxPolarAngle = Math.PI / 2;
     controls.target.set(0, 0, 0);
     controls.mouseButtons = { LEFT: null, MIDDLE: THREE.MOUSE.PAN, RIGHT: THREE.MOUSE.ROTATE };
+    controls.addEventListener('change',()=>cancelLocationHover?.());
     window.locationControls = controls;
 
     // Освещение
@@ -9288,18 +10197,49 @@ export function initLocationScene(containerId) {
     // Карта солнца кешируется; размер ограничен возможностями устройства.
     const sunShadowSize = Math.min(4096, renderer.capabilities?.maxTextureSize || 2048);
     locationDirectionalLight.shadow.mapSize.set(sunShadowSize, sunShadowSize);
-    // Большой отрицательный сдвиг давал зубцы на стенах под кровлей.
-    locationDirectionalLight.shadow.bias = -0.00005;
+    if (!renderer.isUnavailableRenderer) {
+        const sceneRenderer = renderer, lodScene = scene;
+        locationCharacterLod = createLocationCharacterLod(THREE, {
+            getEntries: () => characterModels, getGroups: characterTorsoGearGroups,
+            getHeight: () => container.clientHeight,
+            maxMaps: renderer.capabilities?.maxTextures >= 16 ? 2 : 1,
+            attach: (mesh, entry) => attachStaticLightFieldToRoot(mesh, entry.renderFloorLevel ?? entry.floorLevel ?? 0),
+            warm: (mesh, view) => sceneRenderer.compileAsync?.(mesh, view, lodScene),
+        });
+        locationGraphicsSettings = mountLocationGraphicsSettings(container, ({ sunShadow, grassDistance, characterDetail }) => {
+            locationCharacterLod.setEnabled(characterDetail === 1);
+            locationGrassDistance = grassDistance;
+            updateNaturalGrassDistance(grassDetailGroup, firstPersonView ? camera.position : controls.target, grassDistance);
+            const shadow = locationDirectionalLight.shadow;
+            const size = Math.min(sunShadow, sunShadowSize);
+            if (shadow.mapSize.x === size) return;
+            shadow.map?.dispose();
+            shadow.mapPass?.dispose();
+            shadow.map = shadow.mapPass = null;
+            shadow.mapSize.set(size, size);
+            shadow.needsUpdate = true;
+        });
+    }
+    // В step(compare, depth) отрицательный допуск подавляет самозатенение.
+    locationDirectionalLight.shadow.bias = -0.00001;
     locationDirectionalLight.shadow.normalBias = 0.02;
-    locationDirectionalLight.shadow.radius = 2;
+    locationDirectionalLight.shadow.radius = 3;
     scene.add(locationDirectionalLight);
     scene.add(locationDirectionalLight.target);
-    locationShadowCache = createLocationShadowCache(locationDirectionalLight);
-    locationRenderBatches = createLocationRenderBatches(THREE, scene, () => locationObjectMeshes);
-    locationStoreyFade = createLocationStoreyFade();
+    locationShadowCache = createLocationShadowCache(locationDirectionalLight,{includeReceivers:true});
+    locationRenderBatches = createLocationRenderBatches(THREE, scene, () => locationObjectMeshes,
+        locationBatchStorey, locationBatchStoreyIsCutAway);
+    locationPropOcclusion = createLocationPropOcclusion(THREE);
+    const locationGl = renderer.getContext?.();
+    locationStoreyFade = createLocationStoreyFade(THREE, Math.min(4,locationGl?.getParameter(locationGl.SAMPLES) || 0));
+    locationCharacterCulling = createLocationCharacterCulling(THREE,()=>characterModels);
+    const characterVariants = createCharacterVariantTraversal();
     locationShadowPass = createLocationShadowPass(renderer,()=>[...locationObjectMeshes,...roofMeshes,...objectMeshes,...[...characterModels.values()].map(entry=>entry.model)],
-        draw => locationRenderBatches.withOriginals(() => locationStoreyFade.withOriginals(draw)),
-        () => [locationTileMesh, smoothTerrainMesh]);
+        draw => locationRenderBatches.withOriginals(() => locationStoreyFade.withOriginals(
+            () => locationCharacterCulling.withOriginals(() => locationCharacterLod ? locationCharacterLod.withOriginals(draw) : draw()))),
+        () => [locationTileMesh, smoothTerrainMesh],
+        (renderer, lights, updated) => portableLightRenderer?.syncSpotDepth(renderer, lights, updated),
+        createLocationBuildingShadowBatches(THREE, scene),{rawDepthFilter:THREE.NearestFilter,momentShadowType:THREE.VSMShadowMap});
 
     setLocalMapSceneContext({
         scene, camera, canvas: renderer.domElement, controls,
@@ -9324,18 +10264,37 @@ export function initLocationScene(containerId) {
 
     // Анимация
     anomalyRenderBatches = createAnomalyRenderBatches(scene);
-    const updateCharacterLabelOcclusion = createCharacterLabelOcclusion(THREE, locationLabelBlocked);
     let previousFrameTime = performance.now();
     let locationFrameWorkMs = 0;
     let locationSampleFrames = 0;
     let locationSampleAt = previousFrameTime;
     let previousProfileCamera = null;
+    const renderView = () => {
+        if(locationCharacterCulling)locationCharacterCulling.draw(camera,drawLocationView);
+        else drawLocationView();
+    };
+    function drawLocationView() {
+        characterVariants.draw(drawWithCharacterLod);
+    }
+    function drawWithCharacterLod() {
+        if (locationCharacterLod && !firstPersonView) locationCharacterLod.draw(camera, drawColorAndContacts);
+        else drawColorAndContacts();
+    }
+    function drawColorAndContacts() {
+        if (!locationContactShadows?.render(
+            `${movementMapVersion}:${locationLabelModelRevision}:${locationViewLevel}:${locationRoofMode}:${editMode}:${locationProfiler?.revision || 0}`,
+            Boolean(locationDirectionalLight?.shadow.needsUpdate),
+            Boolean(locationDirectionalLight?.visible && renderer.shadowMap.enabled && !firstPersonView),
+            Boolean(locationFrameDiagnostics?.running),
+        )) renderer.render(scene, camera);
+    }
     function animate(frameTime = performance.now()) {
         animationFrameId = requestAnimationFrame(animate);
         if (locationSceneLoading || finishInitialLocationState) return;
         const deltaSeconds = Math.min(0.1, Math.max(0, (frameTime - previousFrameTime) / 1000));
         previousFrameTime = frameTime;
         if (document.hidden) {
+            locationFrameDiagnostics?.stop();
             locationFpsCounter.pause();
             locationProfiler?.stop();
             locationFrameWorkMs = 0;
@@ -9344,11 +10303,12 @@ export function initLocationScene(containerId) {
             return;
         }
         const frameWorkStartedAt = performance.now();
+        locationFrameDiagnostics?.beginFrame(frameTime);
         const lampTrace = lampEditTrace?.readyAt && !lampEditTrace.frameCaptured ? lampEditTrace : null;
         const loadFrame = locationLoadTrace?.loadedAt && locationLoadTrace.frames.length < 5
             ? locationLoadTrace : null;
         if (lampTrace) lampTrace.frameStartedAt = frameWorkStartedAt;
-        const profiling = locationProfiler?.running;
+        const profiling = locationProfiler?.running || locationFrameDiagnostics?.running;
         const cameraPose = profiling && camera && controls
             ? [camera.position.x, camera.position.y, camera.position.z,
                 controls.target.x, controls.target.y, controls.target.z] : null;
@@ -9362,6 +10322,8 @@ export function initLocationScene(containerId) {
             updateLocationCameraMovement(deltaSeconds);
             if (controls) controls.update();
         }
+        if (locationGrassDistance) updateNaturalGrassDistance(grassDetailGroup,
+            firstPersonObserver ? camera.position : controls.target, locationGrassDistance);
         refreshGmRelocationPreview();
         locationWeather?.update(deltaSeconds, terrainSurfaceMesh?.geometry);
         updateAnomalyRenderLights(frameTime);
@@ -9386,11 +10348,19 @@ export function initLocationScene(containerId) {
                 if (entry.humanAppearanceModel) {
                     const visible = entry.model.visible;
                     const distance = visible ? camera.position.distanceToSquared(entry.model.position) : Infinity;
-                    const nearby = distance < 2500;
-                    const surface = distance < 400 && !entry.collapsed && entry.posture !== 'prone' && !entry.positionAnimation?.airborne
+                    const devices = entry.model.userData.characterDevices;
+                    // Поза с химическим светом задаёт положение источника и его тень, независимо от камеры.
+                    const holdsGlow = visible && Boolean(devices?.his_hand || devices?.glowstick_hand
+                        || devices?.his_hand_left || devices?.glowstick_hand_left);
+                    const nearby = holdsGlow || distance < 2500;
+                    const surface = (holdsGlow || distance < 400) && !entry.collapsed && entry.posture !== 'prone' && !entry.positionAnimation?.airborne
                         ? characterFootSurface(entry.renderFloorLevel ?? entry.floorLevel) : null;
                     animateCharacterAppearanceIdle(entry.humanAppearanceModel, frameTime, characterId, nearby, visible,
                         entry.positionAnimation?.movement, surface, entry.positionAnimation?.climb);
+                } else if (entry.model.userData.animatedMutant) {
+                    const nearby = entry.model.visible && camera.position.distanceToSquared(entry.model.position) < 900;
+                    updateMutantAnimation(entry.model, deltaSeconds, entry.positionAnimation?.mutantMovement,
+                        entry.positionAnimation?.mutantJumpProgress, nearby);
                 }
             }
             for (const [root, idle] of perchedCrowIdles) {
@@ -9401,42 +10371,74 @@ export function initLocationScene(containerId) {
             locationCrowFlight.update(deltaSeconds, currentLocationData.grid_width, currentLocationData.grid_height);
         }
         portableLightRenderer?.updatePositions(camera, controls?.target);
+        updateFirstPersonNightVisionGlare(firstPersonView);
         const rippleX = (frameTime * 0.000002) % 1, rippleZ = (frameTime * 0.000001) % 1;
         waterSurfaceMesh?.material.map?.offset.set(rippleX, rippleZ);
         const renderStartedAt = profiling || lampTrace || loadFrame
             ? performance.now() : 0;
         let renderFinishedAt = 0;
+        let matricesFinishedAt = 0, shadowScanFinishedAt = 0, drawStartedAt = 0, drawFinishedAt = 0;
+        let sunShadowUpdated = false;
         const autoUpdateMatrices = scene?.matrixWorldAutoUpdate;
         let labelsStartedAt = 0;
         try {
             if (renderer && scene && camera) {
+                locationFrameDiagnostics?.beginGpu();
                 // Геометрия, тени и подписи читают одни и те же матрицы в этом кадре.
-                scene.updateMatrixWorld();
+                characterVariants.prepare(characterModels);
+                characterVariants.draw(() => scene.updateMatrixWorld());
                 scene.matrixWorldAutoUpdate = false;
+                matricesFinishedAt = profiling ? performance.now() : 0;
                 if (locationDirectionalLight?.visible) {
-                    locationShadowPass?.run(()=>locationShadowCache?.update(scene, renderer));
+                    updateLocationSunShadowProjection();
+                    locationShadowCache?.update(scene, renderer, true, profiling,
+                        !editMode && !firstPersonView ? movementMapVersion : undefined);
                 }
+                shadowScanFinishedAt = profiling ? performance.now() : 0;
+                sunShadowUpdated = profiling && renderer.shadowMap.enabled && locationDirectionalLight?.visible
+                    && locationDirectionalLight.castShadow && locationDirectionalLight.shadow.needsUpdate;
                 const observerVisible = firstPersonObserver?.model.visible;
                 const ambient = locationAmbientLight?.intensity;
+                const fog = scene.fog;
+                const fogColor = fog?.color;
                 try {
                     if (firstPersonObserver) firstPersonObserver.model.visible = false;
-                    if (locationAmbientLight && firstPersonView?.showEffect && firstPersonView.nvgProfile) {
-                        const gain = { pnv1p: .48, sidr: .52, supernova: .64 }[firstPersonView.nvgProfile];
-                        locationAmbientLight.intensity = Math.max(ambient, gain);
+                    if (firstPersonView?.showEffect && firstPersonView.nvgProfile) {
+                        const adaptation = firstPersonNightVisionAdaptation();
+                        const gain = nightVisionFill[firstPersonView.nvgProfile];
+                        if (locationAmbientLight) {
+                            locationAmbientLight.intensity = ambient + Math.max(0, gain - ambient) * adaptation;
+                        }
+                        // Цвет тумана не получает освещение сцены. Согласуем его яркость с небом перед усилением ПНВ.
+                        if (fog?.density && scene.background?.isColor) {
+                            fog.color = nightVisionFogColor.copy(fogColor).lerp(scene.background, .28 + adaptation * .57);
+                        }
                     }
-                    prepareLocationStoreyFade();
-                    locationRenderBatches?.prepare(true);
+                    const fadedRoots = prepareLocationStoreyFade();
+                    const hiddenProps = !editMode && !firstPersonView && locationPropOcclusion.prepare(camera,
+                        locationObjectMeshes, roofMeshes, movementMapVersion, locationLabelModelRevision,
+                        updateRoofVisibility.lastState, fadedRoots);
+                    locationRenderBatches?.prepare(true, fadedRoots);
                     anomalyRenderBatches?.prepare(anomalyRoots);
-                    if (locationWaterReflection && waterSurfaceMesh?.visible) {
+                    const reflectingWater = locationWaterReflection && waterSurfaceMesh?.visible;
+                    if (reflectingWater) {
+                        locationRenderBatches.clearOccludedIndices();
                         locationWaterReflection.update(renderer, scene, camera, waterSurfaceMesh, movementMapVersion);
                     }
-                    if (!locationContactShadows?.render()) renderer.render(scene, camera);
+                    drawStartedAt = profiling ? performance.now() : 0;
+                    if (hiddenProps?.size) locationRenderBatches.withOccludedProps(hiddenProps, renderView, !reflectingWater);
+                    else {
+                        locationRenderBatches?.clearOccludedIndices();
+                        renderView();
+                    }
+                    drawFinishedAt = profiling ? performance.now() : 0;
                 } finally {
                     anomalyRenderBatches?.restore();
                     locationRenderBatches?.restore();
                     locationStoreyFade?.restore();
                     if (firstPersonObserver) firstPersonObserver.model.visible = observerVisible;
                     if (locationAmbientLight) locationAmbientLight.intensity = ambient;
+                    if (fog) fog.color = fogColor;
                 }
                 renderFinishedAt = profiling || lampTrace || loadFrame
                     ? performance.now() : 0;
@@ -9444,12 +10446,10 @@ export function initLocationScene(containerId) {
                 else locationFpsCounter.pause();
             }
             labelsStartedAt = profiling ? performance.now() : 0;
-            if (labelRenderer && !firstPersonObserver && !locationProfiler?.skipLabels) {
-                updateCharacterLabelDistances();
-                labelScene.updateMatrixWorld();
-                updateCharacterLabelOcclusion(characterModels, camera, frameTime, hoveredCharacterId,
-                    `${movementMapVersion}:${updateRoofVisibility.lastState}`);
-                labelRenderer.render(labelScene, camera);
+            if (locationHoverNeedsCheck && hoveredCharacterId != null && !firstPersonObserver) recheckLocationHover?.();
+            locationHoverNeedsCheck = false;
+            if (labelRenderer && (hoveredCharacterId != null || labelScene.children.length)) {
+                renderHoveredCharacterLabel(!firstPersonObserver && !isDraggingCharacter);
             }
         } finally {
             if (scene) scene.matrixWorldAutoUpdate = autoUpdateMatrices;
@@ -9460,11 +10460,31 @@ export function initLocationScene(containerId) {
             locationFrameWorkMs += cpuMs;
             locationSampleFrames += 1;
             const info = renderer.info?.render;
-            locationProfiler?.frame(finishedAt, {
+            if(locationFrameDiagnostics?.running)locationFrameDiagnostics.frame(finishedAt,{
+                cpuMs,calls:info?.calls||0,triangles:info?.triangles||0,
+                updatesMs:renderStartedAt-frameWorkStartedAt,renderMs:renderFinishedAt-renderStartedAt,
+                labelsMs:finishedAt-labelsStartedAt,programs:renderer.info?.programs?.length||0,
+                shadowUpdated:Boolean(sunShadowUpdated),cameraMoved,
+                shadowReasons:sunShadowUpdated?locationShadowCache?.debugInfo:undefined,
+                culledCharacters:locationCharacterCulling?.culledCount||0,
+                matrixMs:matricesFinishedAt-renderStartedAt,shadowMs:shadowScanFinishedAt-matricesFinishedAt,
+                prepareMs:drawStartedAt-shadowScanFinishedAt+renderFinishedAt-drawFinishedAt,
+                drawMs:drawFinishedAt-drawStartedAt,
+                contactMainMs:locationContactShadows?.enabled ? locationContactShadows.timings.mainMs : 0,
+                contactMaskMs:locationContactShadows?.enabled ? locationContactShadows.timings.maskMs : 0,
+                contactAoMs:locationContactShadows?.enabled ? locationContactShadows.timings.aoMs : 0,
+                contactBlurMs:locationContactShadows?.enabled ? locationContactShadows.timings.blurMs : 0,
+            });
+            if(locationProfiler?.running)locationProfiler?.frame(finishedAt, {
                 cpuMs, calls: info?.calls || 0, triangles: info?.triangles || 0,
                 sceneUpdateMs: profiling ? renderStartedAt - frameWorkStartedAt : 0,
                 roofVisibilityMs,
                 renderSubmitMs: profiling ? renderFinishedAt - renderStartedAt : 0,
+                matrixUpdateMs: profiling ? matricesFinishedAt - renderStartedAt : 0,
+                shadowScanMs: profiling ? shadowScanFinishedAt - matricesFinishedAt : 0,
+                renderPrepareMs: profiling ? drawStartedAt - shadowScanFinishedAt + renderFinishedAt - drawFinishedAt : 0,
+                webglDrawMs: profiling ? drawFinishedAt - drawStartedAt : 0,
+                sunShadowUpdated: Boolean(sunShadowUpdated),
                 labelsMs: profiling ? finishedAt - labelsStartedAt : 0,
                 cameraMoved,
                 pointer: locationPointerProfile?.drain(),
@@ -9677,6 +10697,7 @@ function characterKnowsStash(object, characterId) {
 function getObjectActions(object) {
     if (buriedStash(object)) return ['trap_dig_up_stash'];
     const actions = [...(object.properties?.interactions || objectInteractions[object.type] || [])];
+    if (openingHasInfill(object) === false) return actions.filter(action => !['toggle_door','open_lock'].includes(action));
     if (isLocationGenerator(object) && !actions.includes('use_generator')) actions.push('use_generator');
     if (stashCrates.has(object.type) || stashHosts.has(object.type)) actions.push('trap_mask_stash');
     if (stashCrates.has(object.type) && !actions.includes('move')) actions.push('move');
@@ -9701,12 +10722,22 @@ function getObjectActions(object) {
 function getStructureActions(object) {
     if (buriedStash(object)) return getObjectActions(object);
     const actions = [...getObjectActions(object)].filter(action=>action!=='climb');
+    const stationKind = locationStationKind(object);
+    if (stationKind) {
+        const moveIndex = actions.indexOf('move');
+        if (moveIndex !== -1) actions.splice(moveIndex, 1);
+        actions.push('station_craft');
+        if (['recipe-m42', 'recipe-m43'].includes(stationKind)) actions.push('station_repair');
+        if (object.properties?.portable_station && !object.properties.standard_distillery
+            && !['recipe-m34', 'recipe-m41'].includes(stationKind)) actions.push('station_tools');
+    }
     if (['door', 'window', 'table', 'chair', 'shelf', 'chest'].includes(object.type) && !actions.includes('rotate')) {
         actions.push('rotate');
     }
     if (getMovementObjectProfile(object).climbCost>0 && !actions.includes('climb')) {
         actions.push('climb');
     }
+    if (stationKind) actions.push('move');
     if (combatState?.status === 'active') {
         const actor = findCombatCharacterByCharacterId(pendingStructureAction?.actorCharacterId);
         if (actor?.weapon_braced && Number(actor.cover_object_id) === Number(object.id)) {
@@ -9724,7 +10755,7 @@ function isStructureCoverObject(object) {
     if (properties.cover_enabled === false) return false;
     if (['floor', 'ground_item', 'campfire', 'torch', 'wall_torch', 'fire_barrel',
         'ceiling_bulb', 'wall_bulb', 'anomaly', 'poster'].includes(type)) return false;
-    if (['door', 'window'].includes(type) && properties.is_open) return false;
+    if (openingHasInfill(object) === false || type === 'window' && properties.is_open) return false;
     return getObjectTraversalHeight(object) >= 0.3;
 }
 
@@ -9733,6 +10764,9 @@ function getActionRequirement(object, actionKey) {
 }
 
 function getStructureActionLabel(object, actionKey) {
+    if (actionKey === 'station_craft') return locationStationKind(object) === 'recipe-m34' ? 'Очистка воды' : 'Создание предметов';
+    if (actionKey === 'station_repair') return 'Ремонт снаряжения';
+    if (actionKey === 'station_tools') return 'Инструменты станка';
     if (actionKey === 'use_generator') return 'Электрогенератор';
     if(actionKey==='open_lock')return object.properties?.lock_jammed?'Замок заклинило':'Вскрыть замок';
     if(actionKey==='trap_mask')return 'Замаскировать · 5 ОД';
@@ -9761,6 +10795,9 @@ function getStructureActionLabel(object, actionKey) {
 }
 
 function getStructureActionIcon(actionKey) {
+    if (actionKey === 'station_craft') return '⚙';
+    if (actionKey === 'station_repair') return '⚒';
+    if (actionKey === 'station_tools') return '▣';
     if (actionKey === 'use_generator') return '⚡';
     if(actionKey==='open_lock')return '⚿';
     if(['trap_mask','trap_mask_stash','trap_dig_up_stash','open_stash_compartment'].includes(actionKey))return '◌';
@@ -9798,7 +10835,8 @@ function getObjectTraversalHeight(object) {
     const dimensions = properties.dimensions || {};
     const rawHeight = dimensions.height ?? properties.height ?? object?.height;
     const parsed = Number(rawHeight);
-    if (Number.isFinite(parsed) && parsed >= 0) return parsed;
+    if (Number.isFinite(parsed) && parsed >= 0) return properties.tilt_x||properties.tilt_z
+        ? tiltedStructureSize({...dimensions,height:parsed},properties.tilt_x,properties.tilt_z).height : parsed;
 
     const type = object?.type || object?.object_type || '';
     if (type === 'ground_item' || properties.is_ground_item) return 0.08;
@@ -9854,6 +10892,8 @@ function getObjectTraversalDimensions(object) {
     let depth = Number(dimensions.depth ?? properties.depth ?? fallback.depth);
     if (!Number.isFinite(width) || width <= 0) width = fallback.width;
     if (!Number.isFinite(depth) || depth <= 0) depth = fallback.depth;
+    if (properties.tilt_x||properties.tilt_z) ({width,depth}=tiltedStructureSize(
+        {width,depth,height:Number(dimensions.height)||1},properties.tilt_x,properties.tilt_z));
     const rotation = Number(properties.rotation || 0);
     const cosine = Math.abs(Math.cos(rotation));
     const sine = Math.abs(Math.sin(rotation));
@@ -10157,6 +11197,12 @@ function isStructureActionAllowed(object, actionKey, characterId = null) {
     const actor = getCurrentInteractionActor(characterId);
     if (!actor) return false;
     if (actionKey === 'use_generator') return combatState?.status !== 'active' && canReachLocationGenerator(object, actor);
+    if (locationStationKind(object)) {
+        if (actionKey.startsWith('station_') || actionKey === 'move') {
+            return combatState?.status !== 'active' && canReachStation(object, actor);
+        }
+        if (actionKey === 'climb' && !canReachStation(object, actor)) return false;
+    }
     if ((actionKey === 'open_stash_compartment' || actionKey === 'trap_dig_up_stash'
             || actionKey === 'open_container' && object.type === 'ground_stash')
         && !characterKnowsStash(object, actor.model?.userData?.characterId ?? characterId)) return false;
@@ -10175,6 +11221,14 @@ function isStructureActionAllowed(object, actionKey, characterId = null) {
     }
     const requirement = getActionRequirement(object, actionKey);
     return getCharacterTileDistance(actor.userData?.characterId || characterId || pendingStructureAction?.actorCharacterId, object) <= (requirement.max_distance ?? 1);
+}
+
+function getStructureMenuEntries(object) {
+    const stationInReach = locationStationKind(object) && canReachStation(object, getCurrentInteractionActor());
+    return getStructureActions(object).map(actionKey => {
+        const allowed = isStructureActionAllowed(object, actionKey);
+        return { actionKey, allowed, label: getStructureActionLabel(object, actionKey) };
+    }).filter(item => item.allowed || stationInReach);
 }
 
 async function updateInteractiveObject(objectId, updates) {
@@ -10375,7 +11429,9 @@ function getMovementObjectProfile(object) {
     }
 
     const category = properties.traversal_category || 'auto';
-    if (['passable','low','high','blocked'].includes(category)) {
+    // Existing portable workbenches were saved as blocked regardless of their height.
+    const legacyBlockedStation = category === 'blocked' && properties.portable_station && height >= .5 && height < 2;
+    if (!legacyBlockedStation && ['passable','low','high','blocked'].includes(category)) {
         return {blocked:category==='blocked',climbCost:({low:5,high:12}[category]||0)};
     }
     if (properties.passable===true) return {blocked:false,climbCost:0};
@@ -10619,8 +11675,8 @@ function showGrenadeInteractionAtPointer(clientX, clientY) {
     const rect = renderer.domElement.getBoundingClientRect();
     const point = new THREE.Vector3();
     for (const event of events) {
-        const marker = combatAreaMeshes.find(mesh => mesh.userData.grenadeEventId === event.id);
-        if (!marker) continue;
+        const marker = pendingGrenadeMeshes.get(event.id);
+        if (!marker?.visible) continue;
         point.copy(marker.position).project(camera);
         const x = rect.left + (point.x + 1) * rect.width / 2;
         const y = rect.top + (1 - point.y) * rect.height / 2;
@@ -10633,7 +11689,8 @@ function showGrenadeInteractionAtPointer(clientX, clientY) {
             const title = document.createElement('div');
             title.textContent = event.item_name;
             structureActionMenu.replaceChildren(title);
-            appendGrenadeRedirectButtons(structureActionMenu, actor, event, (combatState.pending_explosives || []).some(item => item.gm_choices?.length));
+            appendGrenadeRedirectButtons(structureActionMenu, actor, event,
+                (combatState.pending_explosives || []).some(item => item.awaiting_gm || item.gm_choices?.length));
             positionStructureActionMenu(x, y);
         }
         return true;
@@ -10731,6 +11788,14 @@ async function showTerrainClimbMenu(clientX, clientY, fromContextMenu = false) {
     }
 }
 
+function characterInteractionPoint(entry) {
+    const x = Number(entry.posX), y = Number(entry.posY);
+    if (entry.posture !== 'prone') return [x, y];
+    const dx = Number(entry.facingX) || 0, dy = Number(entry.facingY) || 0;
+    const length = Math.hypot(dx, dy);
+    return length ? [x + .5 * dx / length, y + .5 * dy / length] : [x, y];
+}
+
 function canInteractWithCharacter(actorCharacterId, targetCharacterId, requireIncapacitated = false) {
     if (!actorCharacterId || !targetCharacterId || Number(actorCharacterId) === Number(targetCharacterId)) {
         return false;
@@ -10744,10 +11809,10 @@ function canInteractWithCharacter(actorCharacterId, targetCharacterId, requireIn
         return false;
     }
     if (combatState?.status !== 'active') return true;
-    return Math.max(
-        Math.abs(Number(actor.posX) - Number(target.posX)),
-        Math.abs(Number(actor.posY) - Number(target.posY))
-    ) <= 1;
+    if ((actor.floorLevel || 0) !== (target.floorLevel || 0)) return false;
+    const [x1, y1] = characterInteractionPoint(actor);
+    const [x2, y2] = characterInteractionPoint(target);
+    return Math.hypot(x2 - x1, y2 - y1) <= 2 + 1e-9;
 }
 
 async function inspectIncapacitatedCharacter(actorLocationCharacterId, targetCharacterId) {
@@ -11364,6 +12429,9 @@ async function executeStructureAction(object, actionKey, actorCharacterId = pend
         return false;
     }
     if (actionKey === 'use_generator') return openLocationGenerator(object, actorCharacterId);
+    if (locationStationKind(object) && (actionKey.startsWith('station_') || actionKey === 'move')) {
+        return executeStationAction(object, actionKey, actorCharacterId);
+    }
     if(actionKey==='open_lock'){
         try{
             const {showObjectLock}=await import('./objectLocks.js');
@@ -11502,15 +12570,8 @@ async function executeStructureAction(object, actionKey, actorCharacterId = pend
     return false;
 }
 
-function showStructureActionMenu(clientX, clientY, object) {
+function showStructureActionMenu(clientX, clientY, object, entries = getStructureMenuEntries(object)) {
     ensureStructureActionMenu();
-    const entries = getStructureActions(object)
-        .map((actionKey) => ({
-            actionKey,
-            label: getStructureActionLabel(object, actionKey),
-            allowed: isStructureActionAllowed(object, actionKey),
-        }))
-        .filter((item) => item.allowed);
 
     if (!entries.length) {
         clearStructureActionMenu();
@@ -11522,51 +12583,29 @@ function showStructureActionMenu(clientX, clientY, object) {
         actions: entries,
     };
 
-    const title = locationObjectLabel(object);
-    structureActionMenu.innerHTML = `
-        <div style="
-            padding: 10px 12px 8px;
-            border-bottom: 1px solid rgba(255,255,255,0.08);
-            font-size: 12px;
-            font-weight: 700;
-            letter-spacing: 0.02em;
-            opacity: 0.9;
-        ">${title}</div>
-    `;
+    const title = document.createElement('div');
+    title.className = 'structure-action-title';
+    title.textContent = locationStationLabel(object);
+    const buttons = document.createElement('div');
+    buttons.className = 'structure-action-buttons';
+    structureActionMenu.replaceChildren(title, buttons);
 
     entries.forEach((item) => {
         const button = document.createElement('button');
         button.type = 'button';
-        button.innerHTML = `<span style="font-size:20px; line-height:1;">${getStructureActionIcon(item.actionKey)}</span>`;
-        button.title = item.label;
-        button.style.cssText = `
-            display:flex;
-            align-items:center;
-            justify-content:center;
-            width:52px;
-            height:52px;
-            padding: 0;
-            border: 0;
-            background: rgba(255,255,255,0.06);
-            color: #fff;
-            cursor: pointer;
-            font-size: 18px;
-            border-radius: 14px;
-            margin: 8px;
-        `;
-        button.onmouseenter = () => {
-            button.style.background = 'rgba(255,255,255,0.08)';
-        };
-        button.onmouseleave = () => {
-            button.style.background = 'transparent';
-        };
+        button.className = 'btn btn-secondary';
+        button.textContent = getStructureActionIcon(item.actionKey);
+        button.disabled = !item.allowed;
+        const unavailableReason = item.actionKey === 'climb' ? 'Подойдите вплотную' : 'Доступно вне боя';
+        button.title = item.allowed ? item.label : `${item.label} · ${unavailableReason}`;
+        button.setAttribute('aria-label', item.label);
         button.onclick = async (event) => {
             event.stopPropagation();
             const actorCharacterId = pendingStructureAction?.actorCharacterId || null;
             hideStructureInteraction();
             await executeStructureAction(object, item.actionKey, actorCharacterId);
         };
-        structureActionMenu.appendChild(button);
+        buttons.append(button);
     });
 
     structureActionMenu.style.display = 'block';
@@ -12069,6 +13108,61 @@ function showContainerInteractionMenuLegacy(object) {
     containerInteractionMenu.style.display = 'block';
 }
 
+function locationStationKind(object) {
+    const props = object?.properties;
+    if (props?.portable_station) return props.portable_station;
+    if (!['workbench', 'household_workbench', 'household_sauna_stove'].includes(object?.type)) return null;
+    const name = String(props?.craft_workbench || object.name || '').trim().toLocaleLowerCase('ru').replaceAll('ё', 'е');
+    return Object.hasOwn(WORKBENCH_KINDS, name) ? WORKBENCH_KINDS[name] : null;
+}
+
+function locationStationLabel(object) {
+    return locationStationKind(object) && !object.properties?.portable_station && object.properties?.craft_workbench
+        || locationObjectLabel(object);
+}
+
+function canReachStation(object, actor) {
+    if (!actor || object.properties?.gm_hidden || structureLevel(object) !== (actor.floorLevel || 0)) return false;
+    const point = structurePose(object);
+    return Math.hypot(point.x - actor.posX - .5, point.z - actor.posY - .5) <= STATION_REACH + 1e-7;
+}
+
+async function executeStationAction(object, actionKey, characterId) {
+    const locationId = currentLocationId;
+    const current = getLocationObjectMeshById(object.id)?.userData.locationObject;
+    if (!current || !getStructureActions(current).includes(actionKey)
+        || !isStructureActionAllowed(current, actionKey, characterId) || !canControlCharacter(characterId)) return false;
+    const kind = locationStationKind(current);
+    const options = { lobbyId: window.currentLobbyId, locationId, characterId, object: current,
+        onObject: updated => {
+            if (currentLocationId === locationId) updateLocationObject(updated);
+        } };
+    try {
+        if (actionKey === 'station_craft') {
+            const {showCrafting} = await import('./crafting.js');
+            if (currentLocationId !== locationId) return false;
+            await showCrafting({...options, recipeId: kind === 'recipe-m34' ? 'recipe-aa12' : '',
+                stationId: kind === 'recipe-m40' ? current.id : undefined});
+        } else if (actionKey === 'station_repair') {
+            const {showStationRepair} = await import('./stationRepair.js');
+            if (currentLocationId !== locationId) return false;
+            await showStationRepair(options);
+        } else if (actionKey === 'station_tools') {
+            const {showStationTools} = await import('./stationTools.js');
+            if (currentLocationId !== locationId) return false;
+            await showStationTools(options);
+        } else {
+            const character = await Server.getCharacter(characterId);
+            if (currentLocationId !== locationId) return false;
+            beginStationPlacement({characterId, revision: character.data._revision, object: current});
+        }
+        return true;
+    } catch (error) {
+        showNotification(error.message, 'system');
+        return false;
+    }
+}
+
 function showObjectContextMenu(clientX, clientY, object) {
     if (combatState?.status === 'active' && !pendingStructureAction) {
         showNotification('В бою взаимодействие со структурами доступно через действие "Взаим."', 'system');
@@ -12077,14 +13171,15 @@ function showObjectContextMenu(clientX, clientY, object) {
     createContextMenu();
     contextMenu.innerHTML = '';
     const interactionCharacterId = pendingStructureAction?.actorCharacterId ?? null;
-    const isCover=isStructureCoverObject(object);
+    const isStation = Boolean(locationStationKind(object));
+    const isCover=!isStation && isStructureCoverObject(object);
     const coverClass = object.properties?.cover_class || 'medium';
     const coverDefaults = COVER_CLASS_DEFAULTS[coverClass] || COVER_CLASS_DEFAULTS.medium;
     const coverHp = object.properties?.cover_hp ?? object.properties?.cover_max_hp ?? coverDefaults.maxHp;
     const tree = object.type === 'tree' || /^nature_(?:oak|birch|pine|spruce|poplar|willow)/.test(object.type || '');
-    const coverProtection = object.properties?.cover_physical_protection
-        ?? object.properties?.cover_base_physical_protection ?? (tree ? 20 : coverDefaults.protection);
-    const objectName = locationObjectLabel(object);
+    const coverProtection = coverHp > 0 && object.type !== 'window' ? (object.properties?.cover_base_physical_protection
+        ?? object.properties?.cover_physical_protection ?? (tree ? 20 : coverDefaults.protection)) : 0;
+    const objectName = locationStationLabel(object);
     const coverName = objectName;
     const actions = [{
         label: 'Осмотреть',
@@ -12099,26 +13194,7 @@ function showObjectContextMenu(clientX, clientY, object) {
             actions.push({ label: 'Генератор', action: () => openLocationGenerator(object, interactionCharacterId) });
         }
     }
-    if(object.properties?.portable_station && combatState?.status!=='active') {
-        const actor=getCurrentInteractionActor();const characterId=actor?.model?.userData?.characterId;
-        if(characterId&&canControlCharacter(characterId)) {
-            actions.push({label:'Переместить',action:async()=>{
-                try{const character=await Server.getCharacter(characterId);
-                    beginStationPlacement({characterId,revision:character.data._revision,object});
-                }catch(error){showNotification(error.message,'system');}
-            }});
-            if(!object.properties.standard_distillery&&!['recipe-m34','recipe-m41'].includes(object.properties.portable_station))actions.push({label:'Инструменты станка',action:async()=>{
-                const {showStationTools}=await import('./stationTools.js');
-                await showStationTools({lobbyId:window.currentLobbyId,locationId:currentLocationId,characterId,object,onObject:updateLocationObject});
-            }});
-            actions.push({label:object.properties.aeration_unit?'Очистка воды':'Создание предметов',action:async()=>{
-                const {showCrafting}=await import('./crafting.js');await showCrafting({characterId,lobbyId:window.currentLobbyId,
-                    recipeId:object.properties.aeration_unit?'recipe-aa12':'',
-                    stationId:object.properties.portable_station==='recipe-m40'?object.id:undefined});
-            }});
-        }
-    }
-    getObjectActions(object).forEach(action => {
+    (isStation ? [] : getObjectActions(object)).forEach(action => {
         if(action.startsWith('trap_')||action==='open_stash_compartment'){
             const characterId=pendingStructureAction?.actorCharacterId;
             if (characterId && canControlCharacter(characterId)
@@ -12134,7 +13210,6 @@ function showObjectContextMenu(clientX, clientY, object) {
                 action:()=>executeStructureAction(object,action,characterId)});
             return;
         }
-        if(object.properties?.portable_station&&['move','rotate'].includes(action))return;
         if (action === 'level_up' || action === 'level_down' || action === 'drop_down') {
             const actorId = getCurrentInteractionActor()?.model?.userData.characterId;
             if (isStructureActionAllowed(object,action,actorId)) actions.push({label:getStructureActionLabel(object,action),action:()=>executeStructureAction(object,action,actorId)});
@@ -12341,7 +13416,7 @@ function editorHoverLevelOffset() {
         return structureLevelOffset(getSelectedEditorSource());
     }
     const tool = window.locationEditorTool;
-    if (tool === 'select' || eraserMode || tool === 'assets' || buildMode === 'structure') {
+    if (tool === 'select' || tool === 'radiation' || eraserMode || tool === 'assets' || buildMode === 'structure') {
         return locationViewLevel * STOREY_HEIGHT;
     }
     return 0;
@@ -12360,8 +13435,7 @@ function localMapFloorContains(floor, x, z) {
     const pose=floorVisualPose(floor,currentLocationData.objects||[]);
     const dx=x-pose.x,dz=z-pose.z;
     const along=dx*pose.axis.x+dz*pose.axis.z,across=dx*pose.normal.x+dz*pose.normal.z;
-    return floorSlabParts(floor,currentLocationData.objects||[]).some(part=>
-        Math.abs(along-part.x)<=part.width/2&&Math.abs(across-part.z)<=part.depth/2);
+    return floorSlabParts(floor,currentLocationData.objects||[]).some(part=>floorPartContains(part,along,across));
 }
 
 function localMapToolSurface(x, z, level = locationViewLevel) {
@@ -12478,6 +13552,28 @@ function alignFloorRugToSurface(mesh, object) {
     }
 }
 
+function alignGeneratedDebrisToFloor(mesh, object, objects) {
+    const debris = object.properties?.structural_debris;
+    if (!debris?.source || !objects) return;
+    const building = structureBuildingId(object);
+    const level = structureLevel(object);
+    const storey = objects.filter(o => structureLevel(o) === level && structureBuildingId(o) === building);
+    const { x, z } = mesh.position;
+    for (const floor of storey) {
+        if (floor.type !== 'floor') continue;
+        const pose = floorVisualPose(floor, storey);
+        const dx = x - pose.x, dz = z - pose.z;
+        const along = dx * pose.axis.x + dz * pose.axis.z, across = dx * pose.normal.x + dz * pose.normal.z;
+        if (Math.abs(along) > pose.width / 2 || Math.abs(across) > pose.depth / 2) continue;
+        if (!floorSlabParts(floor,storey,pose).some(part => floorPartContains(part,along,across))) continue;
+        const top = getTileHeight(floor.tile_x, floor.tile_y) + structureLevelOffset(floor)
+            + clampAssetElevation(floor.properties?.elevation) + FLOOR_SURFACE_OFFSET;
+        const offset = debris.profile === 'collapse' ? .001 : clampAssetElevation(object.properties?.elevation) - FLOOR_SURFACE_OFFSET;
+        mesh.position.y = top + Math.max(0, offset);
+        return;
+    }
+}
+
 function refreshFloorRugHeights() {
     for (const mesh of locationObjectMeshes) {
         const object = mesh.userData.locationObject;
@@ -12580,6 +13676,8 @@ function quietHouseColor(color, type) {
 
 function locationObjectMaterialColor(object) {
     const properties = object.properties || {};
+    const finish = selectedLocationSurface(object.type, locationSurfaceMaterialId(object.type, properties));
+    if (finish) return new THREE.Color(finish.color);
     const asset = visualAssetForLocationObject(object.type, properties);
     const quiet = ['wall', 'floor'].includes(object.type) && (asset?.visual?.renderMode !== 'pbr'
         || asset.id === 'art_worn_plaster' || asset.id === 'art_aged_wood');
@@ -12599,6 +13697,20 @@ function tintImportedLocationMaterial(material, asset, vegetationColors, color) 
     } else if (color) {
         if (asset.visual.family === 'household') material.color?.set(color);
         else material.color?.multiply(new THREE.Color(color));
+    }
+}
+
+function applyImportedLocationMaterialFinish(material, visual) {
+    if (visual.colorGain) material.color?.multiplyScalar(visual.colorGain);
+    if (visual.encodeSRGBOutput) applyLocationSRGBOutput(material, renderer);
+    if (visual.textureAnisotropy && renderer) {
+        const anisotropy = Math.min(visual.textureAnisotropy, renderer.capabilities.getMaxAnisotropy());
+        for (const texture of [material.map, material.normalMap, material.roughnessMap, material.aoMap, material.metalnessMap]) {
+            if (texture && texture.anisotropy < anisotropy) {
+                texture.anisotropy = anisotropy;
+                texture.needsUpdate = true;
+            }
+        }
     }
 }
 
@@ -12635,9 +13747,94 @@ function batchStructureParts(group) {
     }
 }
 
+function shadeSlabFracture(geometry) {
+    const {normal, position, color, uv} = geometry.attributes;
+    for (let i=0;i<normal.count;i++) {
+        if (Math.abs(normal.getY(i))>.55) continue;
+        color.setXYZ(i,.55,.50,.44);
+        uv.setXY(i,(Math.abs(normal.getX(i))>Math.abs(normal.getZ(i)) ? position.getZ(i) : position.getX(i))*.5,
+            position.getY(i)*.5);
+    }
+}
+
+function fracturedSlabMesh(parts, height, material) {
+    const polygons = parts.map(part=>({points:slabPartPolygon(part).map(([x,z])=>[x,0,z])}));
+    const geometry = createSavedRoofGeometry(THREE,roofSolid(polygons,0,0,0,height));
+    shadeSlabFracture(geometry);
+    return new THREE.Mesh(geometry,material);
+}
+
+function slabBreachRim(object, surface, width, depth, sampleHeight) {
+    const kind = /wood|planks/.test(surface?.id || '') ? 'wood'
+        : /metal|iron/.test(surface?.id || '') ? 'metal' : 'masonry';
+    return createSlabBreachRim(THREE,slabBreachOutline(width,depth,surfaceBreachVariant(object)),sampleHeight,kind,object.id);
+}
+
+function renderInteriorFinishes(root, object, baseMaterial, rotation, openingHost = null) {
+    const saved = (openingHost || object).properties?.interior_finishes;
+    if (!Array.isArray(saved) || !saved.length) return;
+    const type = openingHost ? 'wall' : object.type, wall = type === 'wall';
+    const opening = openingHost ? structurePose(object) : null;
+    const regions = saved.slice().reverse().flatMap(region => {
+        const surface = selectedLocationSurface(type, region?.material);
+        if (!surface || region.frame?.length !== 3 || !region.frame.every(Number.isFinite)
+            || !Array.isArray(region.areas)) return [];
+        const areas = region.areas.filter(area => Array.isArray(area) && area.length === 4 && area.every(Number.isFinite));
+        if (!areas.length) return [];
+        const tint = locationSurfaceTint(surface, {surface_tint: region.tint});
+        const frame = opening ? [opening.x, opening.z, opening.angle] : region.frame;
+        return [{surface, tint, frame, areas, key: `${surface.id}:${tint || ''}`,
+            axis: Math.cos(frame[2]), normal: Math.sin(frame[2])}];
+    });
+    if (!regions.length) return;
+    const materials = new Map();
+    for (const mesh of [...root.children]) {
+        if (!mesh.isMesh || mesh.material !== baseMaterial) continue;
+        const pieces = splitInteriorFinishGeometry(THREE, mesh.geometry, mesh, wall, regions, Boolean(opening));
+        if (!pieces) continue;
+        for (const {region, geometry} of pieces) {
+            let material = baseMaterial;
+            if (region) {
+                const {key, surface, tint} = region;
+                material = materials.get(key);
+                if (!material) {
+                    material = new THREE.MeshStandardMaterial({roughness:.93, vertexColors:baseMaterial.vertexColors});
+                    applyLocationPbrMaterial(material, surface.visual.maps, renderer, {
+                        fallbackColor: surface.color, tint, luminance: surface.visual.tintLuminance,
+                    });
+                    if (!wall) material.roughness = baseMaterial.roughness;
+                    if (['worn','chipped'].includes((openingHost || object).properties.surface_state)) applyLocationSurfaceWear(material);
+                    materials.set(key, material);
+                }
+            }
+            const part = new THREE.Mesh(geometry, material);
+            part.position.copy(mesh.position);
+            part.quaternion.copy(mesh.quaternion);
+            part.scale.copy(mesh.scale);
+            root.add(part);
+            if (region) {
+                const meters = region.surface.visual.patternMeters || 2;
+                if (wall) alignLocationPbrWallUvs(geometry, part, rotation, region.surface.visual.wallPatternMeters || [meters, meters]);
+                else alignLocationPbrFloorUvs(geometry, part, meters);
+            }
+        }
+        root.remove(mesh);
+        mesh.geometry.dispose();
+    }
+}
+
 function createLocationObjectMesh(obj, forPreview = false, relatedObjects = currentLocationData?.objects) {
     const properties = obj.properties || {};
     const asset = visualAssetForLocationObject(obj.type, properties);
+    if (properties.furniture_generation && ['poster','household_wall_rug','household_wall_shelf'].includes(obj.type)
+        && relatedObjects && !hasFurnitureSupport(relatedObjects,obj,getTileHeight)) {
+        const unsupported=new THREE.Group();
+        unsupported.userData={locationObjectId:obj.id,locationObject:obj};
+        return unsupported;
+    }
+    const finish = ['wall', 'floor', 'roof'].includes(obj.type) ? finishedLocationSurface(obj.type, properties) : null;
+    const surface = finish || asset;
+    const breached = surfaceHasBreach(obj);
     const vegetationColors = asset?.colorChannels ? vegetationColorValues(asset, properties) : undefined;
     const groundCache = obj.type==='ground_stash' || buriedStash(obj);
     const household = asset?.visual?.family === 'household';
@@ -12649,17 +13846,20 @@ function createLocationObjectMesh(obj, forPreview = false, relatedObjects = curr
     const width = floorPose?.width || dimensions.width || 1;
     const depth = floorPose?.depth || dimensions.depth || 1;
     const height = dimensions.height || 1;
-    const quietHouseFinish = ['wall', 'floor'].includes(obj.type)
+    const quietHouseFinish = !finish && ['wall', 'floor'].includes(obj.type)
         && (asset?.visual?.renderMode !== 'pbr'
             || asset.id === 'art_worn_plaster' || asset.id === 'art_aged_wood');
-    const usePbrMaterial = asset?.visual?.renderMode === 'pbr' && !quietHouseFinish;
+    const usePbrMaterial = surface?.visual?.renderMode === 'pbr' && !quietHouseFinish;
+    const visual = surface?.visual;
+    const corrugatedRoof = obj.type === 'roof' && (visual?.roofProfile || surface?.id === 'megascans_corrugated_metal')
+        && (properties.roof_section?.nativeSize || !Array.isArray(properties.roof_geometry));
     const hasSeparateMaterials = groundCache || ['anomaly','poster','placed_trap'].includes(obj.type) || household || ['fence', 'window', 'box', 'military_crate', 'shelf', 'ground_item'].includes(obj.type)
         || properties.is_ground_item || isFireObject(obj) || isElectricFixture(obj);
     const material = hasSeparateMaterials ? null
         : new THREE.MeshStandardMaterial({
             color: locationObjectMaterialColor(obj),
             roughness: 0.93,
-            vertexColors: obj.type === 'wall' && quietHouseFinish,
+            vertexColors: Boolean(corrugatedRoof || breached || obj.type === 'wall' && quietHouseFinish),
         });
     if (quietHouseFinish) {
         applySurfacePattern(material, getSurfaceTexture(THREE, obj.type),
@@ -12668,10 +13868,36 @@ function createLocationObjectMesh(obj, forPreview = false, relatedObjects = curr
     if (obj.type === 'floor') applyInteriorFloorShade(material, width, depth,
         floorEntrancePoint(floorPose, relatedObjects, obj));
     if (usePbrMaterial && material) {
-        applyLocationPbrMaterial(material, asset.visual.maps, renderer);
+        const metalnessFactor = visual.metalnessFactor ?? (corrugatedRoof && !visual.roofProfile ? .46 : 1);
+        applyLocationPbrMaterial(material, {...visual.maps, metalnessFactor}, renderer, {
+            fallbackColor: surface.color,
+            tint: locationSurfaceTint(surface, properties),
+            luminance: visual.tintLuminance,
+        });
+        if (corrugatedRoof) material.normalScale.setScalar(.32);
+        if (properties.surface_state === 'chipped') material.normalScale.multiplyScalar(1.35);
     }
+    if (material && ['worn','chipped'].includes(properties.surface_state)) applyLocationSurfaceWear(material);
     const group = new THREE.Group();
     let main;
+    const openingWall = ['window','door'].includes(obj.type) ? openingHostWall(obj, relatedObjects) : null;
+    const liningFinish = openingWall && finishedLocationSurface('wall', openingWall.properties);
+    const liningSurface = liningFinish || (openingWall && visualAssetForLocationObject('wall', openingWall.properties));
+    const liningUsesPbr = liningSurface?.visual?.renderMode === 'pbr'
+        && (liningFinish || liningSurface.id !== 'art_worn_plaster');
+    let liningMaterial;
+    const makeLining = fallback => {
+        liningMaterial = new THREE.MeshStandardMaterial({
+            color: openingWall ? locationObjectMaterialColor(openingWall) : fallback, roughness: .89,
+        });
+        if (liningUsesPbr) applyLocationPbrMaterial(liningMaterial, liningSurface.visual.maps, renderer, {
+            fallbackColor: liningSurface.color,
+            tint: locationSurfaceTint(liningSurface, openingWall.properties),
+            luminance: liningSurface.visual.tintLuminance,
+        });
+        else if (openingWall) applySurfacePattern(liningMaterial, getSurfaceTexture(THREE, 'wall'), .25, 'sides');
+        return liningMaterial;
+    };
 
     if (obj.type==='anomaly') {
         const effect=createAnomalyEffect(properties.anomalyType||'void',properties.color||'#79d7dd',1,
@@ -12688,10 +13914,21 @@ function createLocationObjectMesh(obj, forPreview = false, relatedObjects = curr
         poster.position.y=height/2;
         group.add(poster);
     } else if (properties.structural_debris?.version===1) {
-        const kind=properties.structural_debris.material;
-        const debrisMaterial=new THREE.MeshStandardMaterial({color:quietHouseColor(properties.color||'#aaa18e','wall'),roughness:.97});
-        applySurfacePattern(debrisMaterial,getSurfaceTexture(THREE,kind==='wood'?'floor':'wall'),.5,'top');
-        group.add(createWallDebris(THREE,{width,depth,height},debrisMaterial,kind,properties.structural_debris.seed));
+        const damage=properties.structural_debris, kind=damage.material;
+        const collapse=damage.profile==='collapse';
+        const finishId=damage.surface_material || (kind==='wood'?'megascans_worn_wooden_planks'
+            : kind==='metal'?'megascans_corrugated_metal'
+            : damage.source==='wall'?'megascans_concrete_wall':'megascans_concrete_floor');
+        const finish=collapse && !['wall','floor','art_worn_plaster','art_aged_wood'].includes(finishId)
+            ? findLocationAsset(finishId) : null;
+        const surfaceType=damage.source==='floor'?'floor':'wall';
+        const debrisMaterial=new THREE.MeshStandardMaterial({color:finish?.color
+            || quietHouseColor(damage.color||properties.color||'#aaa18e',surfaceType),roughness:.97});
+        if (finish?.visual?.maps) applyLocationPbrMaterial(debrisMaterial,
+            {...finish.visual.maps,metalnessFactor:finish.visual.metalnessFactor??(kind==='metal'?.46:1)},renderer);
+        else applySurfacePattern(debrisMaterial,getSurfaceTexture(THREE,kind==='wood'?'floor':'wall'),.5,'top');
+        group.add(collapse ? createCollapseDebris(THREE,{width,depth,height},debrisMaterial,damage,createCorrugatedPanelGeometry)
+            : createWallDebris(THREE,{width,depth,height},debrisMaterial,kind,damage.seed));
     } else if(obj.type==='placed_trap'){
         group.add(createHouseholdModel(THREE,{id:'placed_trap',color:'#777367',visual:{modelId:'trap_'+(properties.trap_kind||'mine')}},{width,depth,height},properties.color));
     } else if (groundCache) {
@@ -12720,18 +13957,77 @@ function createLocationObjectMesh(obj, forPreview = false, relatedObjects = curr
             fragments.traverse(m=>{if(m.isMesh)m.userData.openingFracture=true;});
             group.add(fragments);
         }
+    } else if (corrugatedRoof) {
+        const section = properties.roof_section?.nativeSize ? properties.roof_section : null;
+        const parts = breached ? slabWithBreach(section?.nativeSize.width ?? width, section?.nativeSize.depth ?? depth,
+            surfaceBreachVariant(obj)).map(slabPartPolygon) : undefined;
+        const panels = section ? roofSectionPanels(section, parts) : (parts || [slabPartPolygon({x: 0, z: 0, width, depth})])
+            .map(polygon => ({plane: [0, 0, 0], points: polygon.map(([x, z]) => [x, 0, z])}));
+        const geometry = createCorrugatedRoofGeometry(THREE, panels, {section, width, height, depth,
+            profile: visual.roofProfile, patternMeters: visual.patternMeters});
+        group.add(new THREE.Mesh(geometry, material));
     } else if (obj.type === 'roof' && Array.isArray(properties.roof_geometry)) {
-        const geometry=createSavedRoofGeometry(THREE,properties.roof_geometry);
+        const section = properties.roof_section;
+        const positions = breached && section?.nativeSize
+            ? roofSectionWithBreach(section,slabWithBreach(section.nativeSize.width,section.nativeSize.depth,surfaceBreachVariant(obj))
+                .map(slabPartPolygon)) : properties.roof_geometry;
+        const geometry=createSavedRoofGeometry(THREE,positions);
+        if (breached) shadeSlabFracture(geometry);
         const mesh=new THREE.Mesh(geometry,material);
         const native=properties.roof_section?.nativeSize;
         if(native)mesh.scale.set(width/native.width,height/native.height,depth/native.depth);
-        applySurfacePattern(material,getSurfaceTexture(THREE,'roof'),.22,'top');
+        if (section?.origin && visual?.patternMeters) {
+            alignLocationPbrRoofUvs(mesh, section, visual.patternMeters);
+            mesh.userData.roofAlignedUvs = true;
+        }
+        if (!usePbrMaterial) applySurfacePattern(material,getSurfaceTexture(THREE,'roof'),.22,'top');
         group.add(mesh);
+        if (breached && native) {
+            const rim=slabBreachRim(obj,surface,native.width,native.depth,(x,z)=>{
+                const at=roofHeight(section.bodies,section.origin[0]+x,section.origin[1]+z);
+                return at==null?null:at-section.base-section.level*STOREY_HEIGHT+.13;
+            });
+            rim.scale.copy(mesh.scale);
+            group.add(rim);
+        }
+    } else if (obj.type === 'roof' && breached) {
+        group.add(fracturedSlabMesh(slabWithBreach(width,depth,surfaceBreachVariant(obj)),height,material),
+            slabBreachRim(obj,surface,width,depth,()=>height));
     } else if (obj.type === 'floor') {
-        for (const part of floorSlabParts(obj, relatedObjects)) {
+        const parts = floorSlabParts(obj, relatedObjects);
+        const [breachWidth,breachDepth]=floorBreachSize(obj,floorPose);
+        if (breached) {
+            group.add(fracturedSlabMesh(parts,height,material));
+            if (!properties.surface_breach_scale) group.add(slabBreachRim(obj,surface,breachWidth,breachDepth,
+                (x,z)=>parts.some(part=>floorPartContains(part,x,z))?height:null));
+        }
+        else for (const part of parts) {
             const mesh = new THREE.Mesh(new THREE.BoxGeometry(part.width, height, part.depth), material);
             mesh.position.set(part.x, height / 2, part.z);
             group.add(mesh);
+        }
+        if (['damaged','ruins'].includes(properties.building_generation?.condition)
+            && !/wood|planks|laminate/.test(surface?.id || '')) {
+            const spots = [];
+            for (const neighbor of relatedObjects || []) {
+                if (neighbor.properties?.structural_debris?.source !== 'floor' || structureLevel(neighbor)!==structureLevel(obj)
+                    || structureBuildingId(neighbor)!==structureBuildingId(obj)) continue;
+                const pose=structurePose(neighbor), dx=pose.x-floorPose.x, dz=pose.z-floorPose.z;
+                const x=dx*floorPose.axis.x+dz*floorPose.axis.z, z=dx*floorPose.normal.x+dz*floorPose.normal.z;
+                if (Math.abs(x)>width/2 || Math.abs(z)>depth/2) continue;
+                spots.push({x,z,span:.42});
+            }
+            if (breached) for (const [x,z] of slabBreachOutline(breachWidth,breachDepth,surfaceBreachVariant(obj)).filter((_,i)=>i%7===0)) {
+                spots.push({x,z,span:.45});
+            }
+            const wear = floorSpallGeometry(THREE,spots,height+.003,
+                (x,z)=>parts.some(part=>floorPartContains(part,x,z)),`${properties.generation_seed}:${floorPose.x}:${floorPose.z}`);
+            if (wear) {
+                const marks=new THREE.Mesh(wear,new THREE.MeshStandardMaterial({color:'#aba39a',roughness:1,
+                    vertexColors:true,transparent:true,depthWrite:false,side:THREE.DoubleSide,forceSinglePass:true}));
+                marks.userData.surfaceMarks=true;
+                group.add(marks);
+            }
         }
     } else if (obj.type === 'stairs') {
         for (const step of stairStepPlan({ width, depth, height })) {
@@ -12748,7 +14044,7 @@ function createLocationObjectMesh(obj, forPreview = false, relatedObjects = curr
             || (properties.layout_generation?`${properties.layout_generation.seed}:${obj.tile_x}:${obj.tile_y}:${structureLevel(obj)}`:properties.generation_seed);
         const roofAnchor=properties.roof_ground_anchor?transformedRoofAnchor(obj):null;
         let roofCeiling=Infinity;
-        if(properties.roof_wall) {
+        if(properties.roof_wall && !isInteriorPartition(obj)) {
             const p=structurePose(obj),floors=(relatedObjects||[]).filter(f=>f.type==='floor'
                 &&structureBuildingId(f)===structureBuildingId(obj)&&structureLevel(f)>structureLevel(obj));
             const heights=[-.4,0,.4].map(t=>{
@@ -12763,17 +14059,31 @@ function createLocationObjectMesh(obj, forPreview = false, relatedObjects = curr
             });
             if(heights.every(Number.isFinite))roofCeiling=Math.min(...heights);
         }
-        const roofWallGeometry=properties.roof_wall ? wallRoofMeshGeometry(roofAnchor?{...obj,properties:{...properties,
-            roof_ground_delta:getTileHeight(roofAnchor.x,roofAnchor.z)-getTileHeight(obj.tile_x,obj.tile_y)}}:obj,plan.spans,roofCeiling):null;
+        const [left,right] = breached ? wallBreachBounds(obj,1).map(fraction=>fraction*width) : [0,0];
+        const roofSpans = breached ? plan.spans.filter(span=>Math.abs(span.top-plan.pose.height)<.001)
+            .flatMap(span=>[
+                {...span,bottom:span.top,end:Math.min(span.end,left)},
+                {...span,bottom:span.top,start:Math.max(span.start,right)},
+            ].filter(part=>part.end>part.start+.001)) : plan.spans;
+        // После обрушения стены глухое заполнение под скатами не держится на узких кромках пролома.
+        const collapsedGable = breached && properties.exterior_wall && properties.structural_damage?.version===1;
+        const roofWallGeometry=properties.roof_wall && !isInteriorPartition(obj) && !collapsedGable ? wallRoofMeshGeometry(roofAnchor?{...obj,properties:{...properties,
+            roof_ground_delta:getTileHeight(roofAnchor.x,roofAnchor.z)-getTileHeight(obj.tile_x,obj.tile_y)}}:obj,roofSpans,roofCeiling):null;
         if(roofWallGeometry?.length) {
             const profileMesh=new THREE.Mesh(createSavedRoofGeometry(THREE,roofWallGeometry),material),frame=properties.roof_wall.frame;
             if(frame)profileMesh.scale.set(width/frame.width,1,depth/frame.depth);
             group.add(profileMesh);
-        } else {
+        }
+        if (breached) {
+            const spans = Number.isFinite(roofCeiling)
+                ? plan.spans.map(span=>({...span,top:Math.min(span.top,roofCeiling)})).filter(span=>span.top>span.bottom)
+                : plan.spans;
+            group.add(...createBreachWallParts(THREE,wallBreachPolygons(obj,plan.pose,spans),depth,material));
+        } else if (!roofWallGeometry?.length) {
         const start = plan.spans[0]?.start ?? -width / 2;
         const end = plan.spans[plan.spans.length - 1]?.end ?? width / 2;
-        const broken = damagedWall(obj);
-        const corrugated = asset?.id === 'art_corrugated_iron_wall' && !broken;
+        const broken = !properties.surface_state && damagedWall(obj);
+        const corrugated = !finish && asset?.id === 'art_corrugated_iron_wall' && !broken;
         for (const span of plan.spans) {
             const spanWidth = span.end - span.start;
             const spanHeight = span.top - span.bottom;
@@ -12782,7 +14092,7 @@ function createLocationObjectMesh(obj, forPreview = false, relatedObjects = curr
             const geometry = corrugated ? createCorrugatedPanelGeometry(THREE, span, depth)
                 : broken
                 ? createBrokenWallGeometry(THREE,spanWidth,spanHeight,depth,
-                    `${wallDamageSeed}:${span.start}:${span.end}`)
+                    `${wallDamageSeed}:${span.start}:${span.end}`,properties.structural_damage?.profile)
                 : new THREE.BoxGeometry(spanWidth, spanHeight, depth,
                     quietHouseFinish ? Math.ceil(spanWidth / 0.6) : 1,
                     quietHouseFinish ? 3 : 1);
@@ -12791,7 +14101,8 @@ function createLocationObjectMesh(obj, forPreview = false, relatedObjects = curr
                 const colors = [];
                 for (let index = 0; index < positions.count; index++) {
                     const wear = houseWallWear(positions.getX(index) + centerX,
-                        positions.getY(index) + centerY, start, end, plan.openings);
+                        positions.getY(index) + centerY, start, end, plan.openings,
+                        structureLevelOffset(obj));
                     colors.push(wear, wear, wear);
                 }
                 geometry.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
@@ -12806,24 +14117,30 @@ function createLocationObjectMesh(obj, forPreview = false, relatedObjects = curr
             group.add(piece);
         }
         }
+    } else if (openingHasInfill(obj) === false) {
+        material?.dispose();
+        const proxy = new THREE.Mesh(new THREE.BoxGeometry(width, height, depth),
+            new THREE.MeshBasicMaterial({ transparent: true, opacity: 0, colorWrite: false, depthWrite: false }));
+        proxy.position.y = height / 2;
+        proxy.userData.pickOnly = true;
+        group.add(proxy);
     } else if (obj.type === 'window') {
-        const frameMaterial = new THREE.MeshStandardMaterial({ color: '#6f756b' });
-        const glassMaterial = new THREE.MeshStandardMaterial({
-            color: properties.color || '#9bb7bc', transparent: true, opacity: 0.42,
-            metalness: 0.08, roughness: 0.12, side: THREE.DoubleSide,
-            // Два прохода Three меняют версию материала каждый кадр и сбрасывают кэш тени.
-            forceSinglePass: true,
-        });
+        const frameMaterial = makeLining('#6f756b');
+        const frameDepth = (openingWall ? structurePose(openingWall).depth : depth) + .04;
         for (const sign of [-1, 1]) {
-            const post = new THREE.Mesh(new THREE.BoxGeometry(0.07, height, depth + 0.04), frameMaterial);
-            post.position.set(sign * (width / 2 - 0.035), height / 2, 0);
+            const post = new THREE.Mesh(new THREE.BoxGeometry(WINDOW_FRAME_WIDTH, height, frameDepth), frameMaterial);
+            post.position.set(sign * (width / 2 - WINDOW_FRAME_WIDTH / 2), height / 2, 0);
             group.add(post);
-            const rail = new THREE.Mesh(new THREE.BoxGeometry(width, 0.07, depth + 0.04), frameMaterial);
-            rail.position.set(0, sign > 0 ? height - 0.035 : 0.035, 0);
+            const rail = new THREE.Mesh(new THREE.BoxGeometry(width, WINDOW_FRAME_WIDTH, frameDepth), frameMaterial);
+            rail.position.set(0, sign > 0 ? height - WINDOW_FRAME_WIDTH / 2 : WINDOW_FRAME_WIDTH / 2, 0);
             group.add(rail);
         }
         if (!properties.is_open) {
-            const pane = new THREE.Mesh(new THREE.BoxGeometry(width - 0.14, height - 0.14, 0.025), glassMaterial);
+            const glassMaterial = new THREE.MeshStandardMaterial({
+                color: properties.color || '#9bb7bc', transparent: true, opacity: .42,
+                metalness: .08, roughness: .12, side: THREE.DoubleSide, forceSinglePass: true,
+            });
+            const pane = new THREE.Mesh(new THREE.BoxGeometry(width - 2 * WINDOW_FRAME_WIDTH, height - 2 * WINDOW_FRAME_WIDTH, 0.025), glassMaterial);
             pane.position.y = height / 2;
             group.add(pane);
         }
@@ -12831,7 +14148,7 @@ function createLocationObjectMesh(obj, forPreview = false, relatedObjects = curr
         const jamb = 0.09;
         const frame = doorFrameStyle(obj, relatedObjects || []);
         const trim = doorTrimLayout(width, height, frame, jamb);
-        const frameMaterial = new THREE.MeshStandardMaterial({ color: frame.color });
+        const frameMaterial = makeLining(frame.color);
         for (const sign of [-1, 1]) {
             const post = new THREE.Mesh(new THREE.BoxGeometry(jamb, trim.postHeight, frame.depth), frameMaterial);
             post.position.set(sign * trim.postX, trim.postY, 0);
@@ -12840,6 +14157,18 @@ function createLocationObjectMesh(obj, forPreview = false, relatedObjects = curr
         const lintel = new THREE.Mesh(new THREE.BoxGeometry(trim.lintelWidth, 0.12, frame.depth), frameMaterial);
         lintel.position.y = trim.lintelY;
         group.add(lintel);
+        const apartmentNumber = /^Квартира №(\d+)$/.exec(obj.name || '')?.[1];
+        if (properties.entrance_number || apartmentNumber) {
+            const entrance = Boolean(properties.entrance_number);
+            const plaqueWidth = width * (entrance ? .98 : .52), plaqueHeight = entrance ? .23 : .17;
+            const label = entrance ? `Подъезд ${properties.entrance_number}` : `№ ${apartmentNumber}`;
+            const map = createInformationSignTexture('#293438', label, '#f0e8d9', plaqueWidth, plaqueHeight, 3.4);
+            const plaque = new THREE.Mesh(new THREE.PlaneGeometry(plaqueWidth, plaqueHeight),
+                new THREE.MeshBasicMaterial({map, toneMapped: false}));
+            plaque.position.set(0, height + .16, -frame.depth / 2 - .015);
+            plaque.rotation.y = Math.PI;
+            group.add(plaque);
+        }
         const pivot = new THREE.Group();
         pivot.position.x = trim.pivotX;
         pivot.position.y = trim.baseY;
@@ -12858,12 +14187,8 @@ function createLocationObjectMesh(obj, forPreview = false, relatedObjects = curr
             pivot.add(lever);
         }
         pivot.rotation.y = properties.is_open ? -Math.PI / 2 : 0;
-        if (properties.visual_asset === 'opening') {
-            pivot.traverse(child => { if (child.isMesh) child.geometry.dispose(); });
-            hardware.dispose();
-            material.dispose();
-        } else group.add(pivot);
-        if (!frame.inWall && properties.visual_asset !== 'opening') {
+        group.add(pivot);
+        if (!frame.inWall) {
             for (const sign of [-1, 1]) {
                 const wing = new THREE.Mesh(new THREE.BoxGeometry(0.42, height + 0.12, depth + 0.08), material);
                 wing.position.set(sign * (width / 2 + jamb + 0.21), (height + 0.12) / 2, 0);
@@ -12928,19 +14253,27 @@ function createLocationObjectMesh(obj, forPreview = false, relatedObjects = curr
         main.position.y = height / 2;
         group.add(main);
     }
-    if(obj.type==='wall' && !properties.roof_wall && Array.isArray(properties.roof_wall_geometry) && properties.roof_wall_geometry.length) {
+    if(obj.type==='wall' && !properties.roof_wall && !isInteriorPartition(obj)
+        && Array.isArray(properties.roof_wall_geometry) && properties.roof_wall_geometry.length) {
         group.add(new THREE.Mesh(createSavedRoofGeometry(THREE,properties.roof_wall_geometry),material));
     }
-    if (obj.type === 'floor' && usePbrMaterial) {
+    if (!forPreview && asset?.visual?.renderMode !== 'glb' && ['wall', 'floor'].includes(obj.type)) {
+        const solid = group.children.filter(mesh => mesh.geometry?.type === 'BoxGeometry');
+        if (solid.length) group.userData.occlusionSolidParts = solid.map(mesh => {
+            const {width, height, depth} = mesh.geometry.parameters;
+            return new THREE.Box3().setFromCenterAndSize(mesh.position, new THREE.Vector3(width, height, depth));
+        });
+    }
+    if (['floor', 'roof'].includes(obj.type) && usePbrMaterial && !corrugatedRoof) {
         group.traverse(child => {
-            if (child.isMesh && child.geometry?.attributes?.uv) {
-                const size = child.geometry.parameters;
-                tileLocationPbrBoxUvs(child.geometry, size.width, size.height, size.depth);
+            const size = child.geometry?.parameters;
+            if (child.isMesh && size?.width && size.height && size.depth) {
+                tileLocationPbrBoxUvs(child.geometry, size.width, size.height, size.depth, visual.patternMeters || 2);
             }
         });
     }
 
-    if (['wall', 'floor', 'window', 'stairs', 'door', 'floor_opening'].includes(obj.type)
+    if (['wall', 'floor', 'window', 'stairs', 'door', 'floor_opening'].includes(obj.type) || obj.type==='roof'&&breached
         || properties.structural_debris?.version===1) batchStructureParts(group);
     const objectPosition = getObjectGridPosition(obj);
     const tileX = objectPosition.x ?? 0;
@@ -12952,6 +14285,7 @@ function createLocationObjectMesh(obj, forPreview = false, relatedObjects = curr
             - (obj.type === 'floor' ? height - FLOOR_SURFACE_OFFSET : 0),
         floorPose?.z ?? tileY + 0.5 + Number(properties.offset_z || 0));
     alignFloorRugToSurface(group, obj);
+    if (properties.structural_debris?.source) alignGeneratedDebrisToFloor(group, obj, relatedObjects);
     if (obj.type === 'ground_item' || properties.is_ground_item) {
         const { x, y, z } = group.position;
         const surface = !forPreview && currentLocationData
@@ -12959,21 +14293,57 @@ function createLocationObjectMesh(obj, forPreview = false, relatedObjects = curr
         group.position.y = (surface ?? y) + .006;
     }
     group.rotation.y = properties.rotation || 0;
-    if (obj.type === 'floor' && usePbrMaterial) {
+    let visualRoot=group;
+    if (properties.tilt_x||properties.tilt_z) {
+        const pitch=Number(properties.tilt_x)||0,roll=Number(properties.tilt_z)||0;
+        const pivot=new THREE.Group();
+        pivot.rotation.set(pitch,0,roll);
+        pivot.position.y=tiltedStructureSize({width,depth,height},pitch,roll).height/2;
+        visualRoot=new THREE.Group();
+        visualRoot.position.y=-height/2;
+        visualRoot.add(...group.children.slice());
+        pivot.add(visualRoot);
+        group.add(pivot);
+    }
+    if (liningMaterial && liningUsesPbr) {
         group.updateMatrixWorld(true);
+        const meters = liningSurface.visual.patternMeters || 2;
         group.traverse(child => {
-            if (child.isMesh) alignLocationPbrFloorUvs(child.geometry, child);
+            if (child.isMesh && child.material === liningMaterial) alignLocationPbrWallUvs(
+                child.geometry, child, group.rotation.y, liningSurface.visual.wallPatternMeters || [meters, meters]);
         });
     }
+    if (['floor', 'roof'].includes(obj.type) && usePbrMaterial && !corrugatedRoof) {
+        group.updateMatrixWorld(true);
+        group.traverse(child => {
+            if (child.isMesh && !child.userData.roofAlignedUvs) alignLocationPbrFloorUvs(child.geometry, child, visual.patternMeters || 2);
+        });
+    } else if (obj.type === 'wall' && usePbrMaterial && (finish || surface.visual.wallPatternMeters)) {
+        group.updateMatrixWorld(true);
+        const meters = visual.patternMeters || 2;
+        group.traverse(child => {
+            if (child.isMesh) alignLocationPbrWallUvs(child.geometry, child, group.rotation.y, visual.wallPatternMeters || [meters, meters]);
+        });
+    }
+    if (['wall', 'floor'].includes(obj.type)) renderInteriorFinishes(visualRoot, obj, material, group.rotation.y);
+    if (liningMaterial && openingWall) renderInteriorFinishes(visualRoot, obj, liningMaterial, group.rotation.y, openingWall);
+    // Состояние этих объектов меняется пересозданием корня (в том числе открытие двери).
+    // Их детали не нужно заново перемножать и обходить ради неизменной тени каждый кадр.
+    const rigidShadowObject = !forPreview && !properties.gm_hidden && !perchedCrow
+        && asset?.visual?.renderMode !== 'glb' && !isFireObject(obj) && !isElectricFixture(obj)
+        && (household || ['wall', 'floor', 'roof', 'ceiling', 'door', 'window', 'stairs', 'ladder',
+            'hatch', 'chair', 'table', 'shelf', 'box', 'military_crate', 'barrel', 'chest',
+            'rock', 'cover', 'fence', 'barrier'].includes(obj.type));
+    let stableSunShadow = rigidShadowObject;
     group.traverse(child => {
-        if (!child.isMesh) return;
+        if (!child.isMesh || child.userData.pickOnly) return;
         // Animated, translucent anomaly visuals are effects, not sun blockers.
         // Casting their changing rings would invalidate the static shadow map
         // every frame across the entire quarter.
         // Уцелевшее перекрытие физически закрывает солнце даже при разрезе
         // камерой. Иначе остаются отдельные тени досок над освещённым полом.
         child.castShadow = !['floor_opening', 'household_floor_rug', 'anomaly'].includes(obj.type)
-            && !child.userData.fireFlame && !child.userData.groundLightPart;
+            && !child.userData.fireFlame && !child.userData.groundLightPart && !child.userData.surfaceMarks;
         child.receiveShadow = !['floor_opening', 'anomaly'].includes(obj.type);
         if(child.userData.openingFracture||child.material.userData?.openingFracture){
             child.castShadow=child.receiveShadow=true;
@@ -12983,16 +14353,39 @@ function createLocationObjectMesh(obj, forPreview = false, relatedObjects = curr
             child.userData.physicalShadow={visible:child.visible,castShadow:child.castShadow,opacity:child.material.opacity,side:child.material.side};
             (group.userData.physicalShadowMeshes ||= []).push(child);
         }
+        if (stableSunShadow && child.castShadow) {
+            stableSunShadow = !child.isSkinnedMesh && !child.morphTargetInfluences?.length && !child.customDepthMaterial
+                && (Array.isArray(child.material) ? child.material : [child.material]).every(material =>
+                    material && (!material.transparent || obj.type === 'window') && !material.alphaTest && !material.alphaMap
+                    && !material.displacementMap && !material.clipShadows && !material.wireframe);
+        }
     });
     group.userData = { ...group.userData, locationObjectId: obj.id, locationObject: obj };
+    if (!forPreview && !groundCache && !perchedCrow && !vegetationColors && !properties.gm_hidden
+        && (household || ['chair', 'table', 'shelf', 'box', 'military_crate', 'barrel', 'chest'].includes(obj.type))
+        && !isFireObject(obj) && !isElectricFixture(obj)) group.userData.occlusionProp = true;
+    if (stableSunShadow) {
+        group.userData.stableSunShadow = true;
+    }
+    // Матрицы жёсткого объекта можно сохранять и при прозрачном материале.
+    // Превью, импортированные модели, огонь и светильники остаются на обычном пути.
+    if (rigidShadowObject) {
+        cacheLocationSolidTransforms(group);
+        // У этих деталей геометрия меняется заменой корня. Панели и части проёмов
+        // могут менять видимость отдельных мешей, а ковры подгоняются к полу.
+        group.userData.cacheRenderInputs = !group.userData.floorAttachedMeshes
+            && !['roof', 'ceiling', 'household_floor_rug'].includes(obj.type);
+    }
     if (properties.gm_hidden && window.isGM) makeGmHiddenGhost(group);
     const customColor = properties.color && String(properties.color).toLowerCase() !== asset?.color?.toLowerCase();
-    const allowsModelTint = household || vegetationColors || obj.type === 'rock' || obj.type === 'swamp_rock_09_1';
-    if (asset?.visual?.renderMode === 'glb' && (!customColor || allowsModelTint)) {
-        const fallback = [...group.children];
-        mountLocationModel(group, asset, { width, depth, height }, model => {
+    const allowsModelTint = household || vegetationColors || properties.structural_debris?.version === 1
+        || obj.type === 'rock' || obj.type === 'swamp_rock_09_1';
+    const modelAsset = asset;
+    if (modelAsset?.visual?.renderMode === 'glb' && (!customColor || allowsModelTint)) {
+        const fallback = [...visualRoot.children];
+        mountLocationModel(group, modelAsset, {width,depth,height}, model => {
             fallback.forEach(child => {
-                group.remove(child);
+                visualRoot.remove(child);
                 disposeObject(child);
             });
             const tinted = new Set();
@@ -13001,14 +14394,19 @@ function createLocationObjectMesh(obj, forPreview = false, relatedObjects = curr
                 for (const mat of [].concat(child.material)) {
                     if (tinted.has(mat)) continue;
                     tinted.add(mat);
-                    tintImportedLocationMaterial(mat, asset, vegetationColors, customColor ? properties.color : null);
-                    if (asset.visual.colorGain) mat.color?.multiplyScalar(asset.visual.colorGain);
+                    tintImportedLocationMaterial(mat, modelAsset, vegetationColors, customColor ? properties.color : null);
+                    applyImportedLocationMaterialFinish(mat, modelAsset.visual);
                 }
                 child.castShadow = !forPreview && !child.userData.importedNoShadow;
                 child.receiveShadow = !forPreview;
             });
-            group.add(model);
-            if (!forPreview) locationWaterReflection?.invalidate();
+            visualRoot.add(model);
+            if (!forPreview) {
+                locationWaterReflection?.invalidate();
+                locationLabelOcclusionCache = null;
+                locationLabelModelRevision++;
+                locationHoverNeedsCheck = true;
+            }
             if (!forPreview && perchedCrow) perchedCrowIdles.set(group, createCrowIdle(model));
             if (forPreview) fadeEditorPreview(model);
             if (properties.gm_hidden && window.isGM) makeGmHiddenGhost(model);
@@ -13019,7 +14417,7 @@ function createLocationObjectMesh(obj, forPreview = false, relatedObjects = curr
         }, error => {
             group.userData.assetLoadError = true;
             if (!forPreview) {
-                console.warn(`Unable to load location model ${asset.visual.modelPath}; using procedural fallback`, error);
+                console.warn(`Unable to load location model ${modelAsset.visual.modelPath}; using procedural fallback`, error);
             }
         });
     }
@@ -13136,6 +14534,7 @@ function refreshStaticLightField() {
             });
             locationStaticLightField.dispose();
             locationStaticLightField = replacement;
+            locationRenderBatches?.invalidateStaticInputs();
             forEachStaticLightFieldMaterial((material, level) => {
                 replacement.attach(material, level);
                 portableLightRenderer?.attachMaterial(material);
@@ -13177,6 +14576,7 @@ function initializeLocationLightField() {
     const startedAt = performance.now();
     locationStaticLightField = createLocationDirectionalLightField(THREE, currentLocationData,
         getLocationStaticFieldSources(), getTileHeight, renderer.capabilities.maxTextureSize);
+    locationRenderBatches?.invalidateStaticInputs();
     forEachStaticLightFieldMaterial((material, level) => {
         portableLightRenderer?.detachMaterial(material);
         locationStaticLightField.attach(material, level);
@@ -13328,7 +14728,6 @@ function tintLocationMesh(mesh, factor) {
 }
 
 function refreshDarknessEditorOverlay(darkTiles = activeLightingProfile?.dark_tiles || []) {
-    updateRoofVisibility.lastState = null;
     if (darknessEditorOverlay) {
         scene?.remove(darknessEditorOverlay);
         disposeObject(darknessEditorOverlay);
@@ -13353,6 +14752,7 @@ function refreshDarknessEditorOverlay(darkTiles = activeLightingProfile?.dark_ti
     darknessEditorOverlay.visible = darknessOverlayRequested && editMode;
     darknessEditorOverlay.renderOrder = 6;
     scene.add(darknessEditorOverlay);
+    basementCutaway?.attach(darknessEditorOverlay);
 }
 
 export function setLocationDarknessOverlayVisible(visible) {
@@ -13401,19 +14801,21 @@ function refreshLocationDarkness(profile = activeLightingProfile, lightOnly = fa
             const x = index % currentLocationData.grid_width;
             const z = Math.floor(index / currentLocationData.grid_width);
             const tile = currentLocationData.tiles_data[z][x];
-            if (tile.terrain === 'water') {
-                waterTileMesh?.setColorAt(index, new THREE.Color(WATER_SIDE_COLORS[waterRegions.get(`${x},${z}`)||'grass']));
-            } else {
-                locationTileMesh.setColorAt(index,
-                    new THREE.Color(terrainColors[tile.terrain] || 0x3a5f0b)
-                        .multiplyScalar(darknessFactorAt(x, z)));
-            }
+            const isWater = tile.terrain === 'water';
+            const mesh = isWater ? waterTileMesh : locationTileMesh;
+            const slot = mesh?.terrainTileSlots.get(index) ?? -1;
+            if (slot < 0) continue;
+            mesh.setColorAt(slot, isWater
+                ? new THREE.Color(WATER_SIDE_COLORS[waterRegions.get(`${x},${z}`) || 'grass'])
+                : new THREE.Color(terrainColors[tile.terrain] || 0x3a5f0b)
+                    .multiplyScalar(darknessFactorAt(x, z)));
         }
         locationTileMesh.instanceColor.needsUpdate = true;
         if (waterTileMesh?.instanceColor) waterTileMesh.instanceColor.needsUpdate = true;
     }
     updateSmoothTerrainColors(changedTiles);
     updateLocationGridColors(changedTiles);
+    locationRenderBatches?.invalidateStaticInputs();
     for (const mesh of locationObjectMeshes) {
         if (changedTiles && !changedTiles.has(Math.floor(mesh.position.z) * currentLocationData.grid_width
             + Math.floor(mesh.position.x))) continue;
@@ -13477,6 +14879,7 @@ function decorDisplayLevel(object) {
 function getLocationBuildingViews() {
     if (!locationBuildingViewsDirty) return locationBuildingViews;
     const views = new Map();
+    const floorFootprints = new Map();
     const objects = currentLocationData?.objects || [];
     const byId = new Map(objects.map(object => [String(object.id), object]));
     for (const object of objects) {
@@ -13484,23 +14887,27 @@ function getLocationBuildingViews() {
         if (!id || !['floor', 'wall', 'door', 'window'].includes(object.type)) continue;
         const level = structureLevel(object);
         const view = views.get(id) || { minLevel: level, maxLevel: level, plan: null, planLevel: -Infinity,
-            distant: true, opacity: 1 };
+            distant: true, opacity: 1, floorCounts: new Map() };
         view.minLevel = Math.min(view.minLevel, level);
         view.maxLevel = Math.max(view.maxLevel, level);
-        if (object.type === 'floor' && level >= view.planLevel) {
+        if (object.type === 'floor') {
             const pose = structurePose(object);
-            view.plan = { x: pose.x, z: pose.z, angle: pose.angle, width: pose.width,
-                depth: pose.depth, eaveY: getTileHeight(object.tile_x, object.tile_y)
-                    + structureLevelOffset(object) + pose.height, rise: 0 };
-            view.planLevel = level;
-        }
-        if (object.type === 'floor' && (view.shellBounds || object.properties?.building_generation?.version === 1)) {
-            const p = structurePose(object);
-            const rx = (Math.abs(p.axis.x) * p.width + Math.abs(p.normal.x) * p.depth) / 2;
-            const rz = (Math.abs(p.axis.z) * p.width + Math.abs(p.normal.z) * p.depth) / 2;
+            if (!floorFootprints.has(level)) floorFootprints.set(level, []);
+            floorFootprints.get(level).push(pose);
+            if (level >= view.planLevel) {
+                view.plan = { x: pose.x, z: pose.z, angle: pose.angle, width: pose.width,
+                    depth: pose.depth, eaveY: getTileHeight(object.tile_x, object.tile_y)
+                        + structureLevelOffset(object) + pose.height, rise: 0 };
+                view.planLevel = level;
+            }
+            const count = (view.floorCounts.get(level) || 0) + 1;
+            view.floorCounts.set(level,count);
+            view.useBounds ||= count > 1 || object.properties?.building_generation?.version === 1;
+            const rx = (Math.abs(pose.axis.x) * pose.width + Math.abs(pose.normal.x) * pose.depth) / 2;
+            const rz = (Math.abs(pose.axis.z) * pose.width + Math.abs(pose.normal.z) * pose.depth) / 2;
             const bounds = view.shellBounds || { minX: Infinity, maxX: -Infinity, minZ: Infinity, maxZ: -Infinity, top: -Infinity };
-            bounds.minX = Math.min(bounds.minX, p.x - rx); bounds.maxX = Math.max(bounds.maxX, p.x + rx);
-            bounds.minZ = Math.min(bounds.minZ, p.z - rz); bounds.maxZ = Math.max(bounds.maxZ, p.z + rz);
+            bounds.minX = Math.min(bounds.minX, pose.x - rx); bounds.maxX = Math.max(bounds.maxX, pose.x + rx);
+            bounds.minZ = Math.min(bounds.minZ, pose.z - rz); bounds.maxZ = Math.max(bounds.maxZ, pose.z + rz);
             bounds.top = Math.max(bounds.top, getTileHeight(object.tile_x, object.tile_y)
                 + structureLevelOffset(object) + Number(object.properties?.elevation || 0) + STOREY_HEIGHT);
             view.shellBounds = bounds;
@@ -13509,7 +14916,7 @@ function getLocationBuildingViews() {
     }
     for (const view of views.values()) {
         const b = view.shellBounds;
-        if (b) view.plan = { x: (b.minX + b.maxX) / 2, z: (b.minZ + b.maxZ) / 2,
+        if (b && view.useBounds) view.plan = { x: (b.minX + b.maxX) / 2, z: (b.minZ + b.maxZ) / 2,
             width: b.maxX - b.minX, depth: b.maxZ - b.minZ, angle: 0, eaveY: b.top, rise: 0 };
     }
     for (const roof of roofMeshes) {
@@ -13527,8 +14934,122 @@ function getLocationBuildingViews() {
         }
     }
     locationBuildingViews = views;
+    locationBuildingFloorFootprints = floorFootprints;
     locationBuildingViewsDirty = false;
     return views;
+}
+
+function radiationForCurrentFloor() {
+    if (radiationIndex?.location !== currentLocationData || radiationIndex?.level !== locationViewLevel) {
+        radiationIndex = { location: currentLocationData, level: locationViewLevel,
+            ...locationAssetRadiation(currentLocationData, locationViewLevel, decorDisplayLevel, structureLevel) };
+    }
+    return radiationIndex;
+}
+
+function radiationSourceLabel(selection) {
+    const asset = getEditorSource(selection);
+    if (!asset) return 'Объект';
+    return selection.kind === 'structure' ? locationObjectLabel(asset)
+        : findLocationAsset(asset.type)?.label || asset.type;
+}
+
+export function getLocationRadiationSources() {
+    if (!window.isGM || !currentLocationData) return [];
+    return radiationForCurrentFloor().sources.map(source => ({
+        ...source, label: radiationSourceLabel(source.selection),
+    }));
+}
+
+export function selectLocationRadiationSource(selection) {
+    if (!window.isGM || !window.locationEditMode || !getEditorSource(selection)) return false;
+    clearEditorSelection();
+    editorSelection = selection;
+    editorSelections = [selection];
+    updateEditorSelectionVisual();
+    notifyEditorSelection();
+    return true;
+}
+
+function clearLocationRadiationOverlay() {
+    if (!radiationOverlay) return;
+    radiationOverlay.removeFromParent();
+    disposeObject(radiationOverlay);
+    radiationOverlay = null;
+}
+
+function refreshLocationRadiationOverlay() {
+    clearLocationRadiationOverlay();
+    if (!scene || !currentLocationData || !window.isGM || !window.locationEditMode) return;
+    const all = showRadiationSources && window.locationEditorTool === 'radiation';
+    const draft = radiationDraft && sameEditorSelection(radiationDraft.selection, editorSelection)
+        && window.locationEditorTool === 'select' && radiationDraft.level === locationViewLevel;
+    if (!all && !draft) return;
+    const { grid_width: width, grid_height: height, tiles_data: tiles } = currentLocationData;
+    const terrain = createTerrainSurfaceHeightSampler(tiles);
+    const floors = (currentLocationData.objects || []).filter(o => o.type === 'floor' && structureLevel(o) === locationViewLevel)
+        .map(o => ({ pose: structurePose(o), height: getTileHeight(o.tile_x, o.tile_y) + structureLevelOffset(o)
+            + Number(o.properties?.elevation || 0) + FLOOR_SURFACE_OFFSET }));
+    const positions = [], colors = [];
+    const amber = new THREE.Color(0xe7a13d), ochre = new THREE.Color(0xaa7c42);
+    const add = (x, z, color) => {
+        const floor = floors.find(({ pose }) => cutawayContains([pose], x+.5, z+.5));
+        if (locationViewLevel !== 0 && !floor) return;
+        for (const [dx, dz] of [[.07,.07],[.07,.93],[.93,.07],[.93,.07],[.07,.93],[.93,.93]]) {
+            positions.push(x+dx, (floor?.height ?? terrain(x+dx, z+dz)) + .045, z+dz);
+            colors.push(color.r, color.g, color.b);
+        }
+    };
+    if (all) {
+        const { cells } = radiationForCurrentFloor();
+        tiles.forEach((row, z) => row.forEach((tile, x) => {
+            if (cells.has(z * width + x)) add(x, z, amber);
+            else if (Number(tile?.radiation) > 0) add(x, z, ochre);
+        }));
+    } else {
+        const asset = getEditorSource(radiationDraft.selection);
+        const shape = asset && assetRadiationShape(asset, radiationDraft.selection, radiationDraft.source);
+        for (const { x, z } of assetRadiationCells(shape, width, height)) add(x, z, amber);
+    }
+    if (!positions.length) return;
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+    geometry.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+    radiationOverlay = new THREE.Mesh(geometry, new THREE.MeshBasicMaterial({
+        vertexColors: true, transparent: true, opacity: .46, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -2,
+    }));
+    radiationOverlay.renderOrder = 6;
+    scene.add(radiationOverlay);
+}
+
+function invalidateLocationRadiation() {
+    radiationIndex = null;
+    refreshLocationRadiationOverlay();
+    if (showRadiationSources && window.locationEditorTool === 'radiation') {
+        window.dispatchEvent(new Event('location-radiation-changed'));
+    }
+}
+
+export function setLocationRadiationOverlay(visible) {
+    showRadiationSources = visible;
+    refreshLocationRadiationOverlay();
+}
+
+function locationTileRadiationLine(value, x, z) {
+    const { cells, sources } = radiationForCurrentFloor();
+    const contributors = cells.get(z * currentLocationData.grid_width + x) || [];
+    const rainy = window.weatherSettings?.rain?.enabled;
+    if (rainy) getLocationBuildingViews();
+    // Для погоды важен контур пола на этаже, независимо от прозрачности крыши.
+    const sheltered = rainy && locationBuildingFloorFootprints.get(locationViewLevel)?.some(pose => {
+        const dx = x + .5 - pose.x, dz = z + .5 - pose.z;
+        const along = dx * pose.axis.x + dz * pose.axis.z;
+        const across = dx * pose.normal.x + dz * pose.normal.z;
+        return Math.abs(along) < pose.width / 2 - .00001 && Math.abs(across) < pose.depth / 2 - .00001;
+    });
+    return radiationTooltipLine(value, !sheltered, contributors.map(i => ({
+        label: escapeHtml(radiationSourceLabel(sources[i].selection)), power: sources[i].power,
+    })));
 }
 
 function locationBuildingAt(x, z) {
@@ -13552,7 +15073,6 @@ function locationBuildingAt(x, z) {
 
 function locationLevelVisible(level, buildingId, x, z, object = null) {
     if (firstPersonView && object) return true;
-    const view = (buildingId && getLocationBuildingViews().get(buildingId)) || locationBuildingAt(x, z);
     if (level < 0 && locationViewLevel >= 0) {
         // Terrain/lids still occlude these meshes. Keep the structure behind
         // a surface opening so looking down does not reveal an empty void.
@@ -13564,28 +15084,58 @@ function locationLevelVisible(level, buildingId, x, z, object = null) {
     }
     if (locationViewLevel < 0) return level <= locationViewLevel
         || object?.type === 'wall' && level < 0 && (object.properties?.exterior_wall === true || object.properties?.building_generation?.version === 1);
-    return !view || view.maxLevel === view.minLevel || view.distant || level <= locationViewLevel;
+    if (level <= locationViewLevel) return true;
+    const view = (buildingId && getLocationBuildingViews().get(buildingId)) || locationBuildingAt(x, z);
+    return !view || view.maxLevel === view.minLevel || view.distant;
+}
+
+function locationBatchStorey(root) {
+    const object = root.userData.locationObject;
+    const building = structureBuildingId(object);
+    const level = structureLevel(object);
+    return building && level > 0 && object?.type !== 'hatch' ? JSON.stringify([building, level]) : '';
+}
+
+function locationBatchStoreyIsCutAway(root) {
+    const object = root.userData.locationObject;
+    const view = getLocationBuildingViews().get(structureBuildingId(object));
+    return !firstPersonView && locationViewLevel >= 0 && structureLevel(object) > locationViewLevel
+        && view && view.maxLevel > view.minLevel && view.opacity < 1;
 }
 
 function prepareLocationStoreyFade() {
     if (!locationStoreyFade || firstPersonView || locationViewLevel < 0) return;
     const views = getLocationBuildingViews();
+    let fadedRoots;
+    function apply(mesh, opacity) {
+        locationStoreyFade.prepare(mesh, opacity);
+        (fadedRoots ??= new Set()).add(mesh);
+    }
+    for (const [mesh,opacity] of updateRoofVisibility.lastState?.fadingRoofs || []) {
+        if (mesh.visible) apply(mesh,opacity);
+    }
     if (![...views.values()].some(view => view.maxLevel > locationViewLevel && view.maxLevel > view.minLevel
-        && view.opacity > 0 && view.opacity < 1)) return;
-    function prepare(mesh, level, buildingId, covering = false) {
+        && view.opacity > 0 && view.opacity < 1)) return fadedRoots;
+    function prepare(mesh, level, buildingId) {
         if (!mesh.visible || level <= locationViewLevel) return;
         const view = views.get(buildingId) || locationBuildingAt(mesh.position.x, mesh.position.z);
-        if (view && view.maxLevel > view.minLevel) locationStoreyFade.prepare(mesh, view.opacity, covering);
+        if (!view || view.maxLevel === view.minLevel || view.opacity <= 0 || view.opacity >= 1) return;
+        apply(mesh,view.opacity);
     }
     for (const mesh of locationObjectMeshes) {
         const object = mesh.userData.locationObject;
-        if (!object) continue;
+        if (!object || ['roof','ceiling'].includes(object.type)) continue;
         const level = structureLevel(object);
         prepare(mesh, object.type === 'hatch' && level - 1 === locationViewLevel ? locationViewLevel : level,
-            structureBuildingId(object), object.type === 'roof' || object.type === 'ceiling');
+            structureBuildingId(object));
     }
     for (const mesh of objectMeshes) prepare(mesh, decorDisplayLevel(mesh.userData.sourceObject), null);
     for (const entry of characterModels.values()) prepare(entry.model, entry.renderFloorLevel ?? entry.floorLevel ?? 0, null);
+    for (const fixture of locationLightGroup?.children || []) {
+        const source = lampRenderSources[fixture.userData.locationLampIndex];
+        if (source) prepare(fixture, lampDisplayLevel(source), source.building_id);
+    }
+    return fadedRoots;
 }
 
 function lampDisplayLevel(source) {
@@ -13697,6 +15247,7 @@ export function setLocationViewLevel(level) {
     applyFogOfWar();
     updateLocationLampFixtureFloors(lampRenderSources);
     refreshLocationFloorMenu();
+    invalidateLocationRadiation();
     if (editorPaste) updateBuildPreview();
     window.dispatchEvent(new Event('map-surface-changed'));
 }
@@ -13733,11 +15284,16 @@ function updateStoreyTerrainVisibility() {
     terrainFlashlightDepth ||= new THREE.MeshDepthMaterial({depthPacking:THREE.RGBADepthPacking, side:THREE.DoubleSide});
     terrainFlashlightCutaway.attachMaterial(terrainFlashlightDepth);
     // Фонарю доступны реальные входы в подвал при любом положении камеры.
-    if (terrainFlashlightCutaway.update(locationViewLevel < 0 ? locationTerrainCutawayFootprints(0) : footprints)) {
+    const depthChanged=terrainFlashlightCutaway.update(locationViewLevel < 0 ? locationTerrainCutawayFootprints(0) : footprints);
+    if (depthChanged) {
         portableLightRenderer?.dirty();
     }
     for (const mesh of [locationTileMesh, smoothTerrainMesh]) {
-        if (mesh) mesh.customDepthMaterial = terrainFlashlightDepth;
+        if (mesh) {
+            mesh.customDepthMaterial = terrainFlashlightDepth;
+            mesh.userData.staticSunShadowDepth=terrainFlashlightDepth.uuid;
+            if(depthChanged)mesh.userData.shadowPoseRevision=(mesh.userData.shadowPoseRevision||0)+1;
+        }
     }
     for (const mesh of [groundPlaneMesh, locationTileMesh, waterTileMesh, smoothTerrainMesh,
         terrainSurfaceMesh, waterSurfaceMesh, waterBankMesh, sandBankMesh, waterDetailGroup,
@@ -13769,6 +15325,13 @@ function updateStoreyTerrainVisibility() {
     if (basementContour) basementContour.visible = editMode && locationViewLevel < 0;
 }
 
+function roofStoreyOpacity(level, buildingId, x, z, object) {
+    if (!locationLevelVisible(level, buildingId, x, z, object)) return 0;
+    if (level <= locationViewLevel) return 1;
+    const view = (buildingId && getLocationBuildingViews().get(buildingId)) || locationBuildingAt(x, z);
+    return view && view.maxLevel > view.minLevel ? view.opacity : 1;
+}
+
 function updateRoofVisibility() {
     if (!camera || !controls) return;
     const wasDirty = locationBuildingViewsDirty;
@@ -13776,19 +15339,27 @@ function updateRoofVisibility() {
     const previous = updateRoofVisibility.lastState;
     const state = { views, tiles: currentLocationData?.tiles_data, level: locationViewLevel, editMode,
         firstPerson: Boolean(firstPersonView),
-        roofsVisible: locationRoofsVisible,
+        roofMode: locationRoofMode,
         pose: [camera.position.x, camera.position.y, camera.position.z,
             controls.target.x, controls.target.y, controls.target.z] };
     const geometryChanged = wasDirty || !previous || previous.views !== views || previous.tiles !== state.tiles;
     if (!geometryChanged && previous.level === state.level && previous.editMode === editMode
-        && previous.roofsVisible === locationRoofsVisible && previous.firstPerson === state.firstPerson
+        && previous.roofMode === state.roofMode && previous.firstPerson === state.firstPerson
         && state.pose.every((v,i)=>v===previous.pose[i])) return;
     // Terrain clipping and contours do not depend on the camera position.
     if (geometryChanged || previous.level !== state.level || previous.editMode !== editMode) updateStoreyTerrainVisibility();
     updateRoofVisibility.lastState = state;
     const distance = camera.position.distanceTo(controls.target);
-    // Independent panels use the existing roof cutaway rule, while remaining
-    // visible and pickable when explicitly shown in the manual editor.
+    state.fadingRoofs = [];
+    let floorVisibilityChanged = geometryChanged || previous.level !== state.level;
+    for (const view of views.values()) {
+        if (!view.plan) continue;
+        view.opacity = roofOpacityForCamera(view.plan, controls.target, distance, true, false, camera.position);
+        const distant = view.opacity > 0;
+        if (distant !== view.distant && view.maxLevel > view.minLevel) floorVisibilityChanged = true;
+        view.distant = distant;
+    }
+    // Привязка панелей к этажам и плитам меняется только при редактировании геометрии.
     state.panels = geometryChanged ? locationObjectMeshes.flatMap(mesh => {
         const object = mesh.userData.locationObject;
         if (!['roof', 'ceiling'].includes(object?.type)) return [];
@@ -13804,65 +15375,42 @@ function updateRoofVisibility() {
                 && Math.abs(dx*p.axis.x+dz*p.axis.z)<p.width/2+margin
                 && Math.abs(dx*p.normal.x+dz*p.normal.z)<p.depth/2+margin;
         });
-        const coveringPlan = object.properties?.building_generation?.version === 1
-            ? views.get(structureBuildingId(object))?.plan : null;
-        return [{mesh, object, pose, coveredBySlab, coveringPlan}];
+        const buildingId = structureBuildingId(object);
+        const level = structureLevel(object);
+        const view = views.get(buildingId);
+        const buildingView = view?.plan && (view.maxLevel > view.minLevel || object.properties?.roof_section
+            || object.properties?.building_generation?.version === 1) ? view : null;
+        return [{mesh, object, pose, level, buildingId, coveredBySlab, buildingView}];
     }) : previous.panels;
-    const planOpacity = new Map();
-    for (const {mesh, object, pose, coveredBySlab, coveringPlan} of state.panels) {
-        if(coveringPlan&&!planOpacity.has(coveringPlan))planOpacity.set(coveringPlan,roofOpacityForCamera(coveringPlan,controls.target,distance,locationRoofsVisible,false,camera.position));
+    for (const {mesh, object, pose, level, buildingId, coveredBySlab, buildingView} of state.panels) {
         const opacity = coveredBySlab ? 0 : firstPersonView ? 1
-            : locationViewLevel < 0 && structureLevel(object) > locationViewLevel ? 0
-            : editMode && !coveringPlan ? Number(locationRoofsVisible) : coveringPlan ? planOpacity.get(coveringPlan) : roofOpacityForCamera({ ...pose, rise: 0,
+            : locationViewLevel < 0 && level > locationViewLevel ? 0
+            : locationRoofMode === 'hidden' ? 0
+            : locationRoofMode === 'storey' ? roofStoreyOpacity(level, buildingId, mesh.position.x, mesh.position.z, object)
+            : buildingView ? buildingView.opacity : editMode ? 1 : roofOpacityForCamera({ ...pose, rise: 0,
             eaveY: mesh.position.y + pose.height }, controls.target, distance,
-            locationRoofsVisible, false, camera.position);
+            true, false, camera.position);
+        if (opacity > 0 && opacity < 1) state.fadingRoofs.push([mesh,opacity]);
         if(mesh.userData.pickRoofOpacity===opacity)continue;
         locationObjectPickCache.key=null;
         mesh.userData.pickRoofOpacity=opacity;
         mesh.traverse(child => {
             if (!child.isMesh) return;
-            const transparent = opacity < 1;
-            if (child.material.transparent !== transparent) {
-                child.material.transparent = transparent;
-                child.material.needsUpdate = true;
-            }
-            child.material.opacity = opacity;
             child.visible = opacity > 0;
             child.castShadow = opacity === 1;
         });
     }
-    let floorVisibilityChanged = wasDirty;
-    for (const view of views.values()) {
-        if (view.maxLevel === view.minLevel || !view.plan) continue;
-        view.opacity = roofOpacityForCamera(view.plan, controls.target, distance, true, false, camera.position);
-        const distant = view.opacity > 0;
-        if (distant !== view.distant) {
-            view.distant = distant;
-            floorVisibilityChanged = true;
-        }
-    }
     for (const roof of roofMeshes) {
-        const opacity = firstPersonView ? 1 : roof.userData.floorLevel > locationViewLevel && locationViewLevel < 0 ? 0
-            : roofOpacityForCamera(roof.userData.roofPlan, controls.target,
-                distance, locationRoofsVisible, false, camera.position);
+        const { floorLevel, roofPlan, roofFloor } = roof.userData;
+        const opacity = firstPersonView ? 1 : floorLevel > locationViewLevel && locationViewLevel < 0 ? 0
+            : locationRoofMode === 'hidden' ? 0
+            : locationRoofMode === 'storey' ? roofStoreyOpacity(floorLevel, structureBuildingId(roofFloor),
+                roofPlan.x, roofPlan.z, roofFloor)
+            : roofOpacityForCamera(roofPlan, controls.target, distance, true, false, camera.position);
+        if (opacity > 0 && opacity < 1) state.fadingRoofs.push([roof,opacity]);
         if (opacity === roof.userData.roofOpacity) continue;
         roof.userData.roofOpacity = opacity;
-        const translucent = opacity > 0 && opacity < 1;
-        for (const child of roof.userData.visualMeshes) {
-            const material = child.material;
-            const side = child === roof.userData.visualMeshes[0]
-                ? (translucent ? THREE.FrontSide : THREE.DoubleSide) : material.side;
-            child.visible = opacity > 0;
-            material.opacity = opacity;
-            // The roof has an inner shell; keep the outer face in depth while fading.
-            material.depthWrite = true;
-            if (material.transparent !== translucent || material.side !== side) {
-                material.transparent = translucent;
-                material.side = side;
-                // Непрозрачный вариант шейдера принудительно выводит альфу 1.
-                material.needsUpdate = true;
-            }
-        }
+        for (const child of roof.userData.visualMeshes) child.visible = opacity > 0;
         for (const child of roof.children) if (child.castShadow) child.visible = opacity === 1;
     }
     if (floorVisibilityChanged) {
@@ -13915,6 +15463,7 @@ function rebuildLocationRoofs() {
             roof.userData.cutawayFloorMesh = floorMeshes.get(plan.floorId) || null;
         }
         roof.userData.floorLevel = structureLevel(floor);
+        roof.userData.roofFloor = floor;
         roof.userData.physicalShadowVisible = true;
         roof.traverse(child=>{if(child.isMesh){child.userData.physicalShadow={visible:child.visible,castShadow:child.castShadow,opacity:child.material.opacity,side:child.material.side};(roof.userData.physicalShadowMeshes ||= []).push(child);}});
         scene.add(roof);
@@ -13933,7 +15482,8 @@ function refreshArchitecturalMeshes(affected = null, alreadyBuilt = new Set()) {
     for (let index = 0; index < locationObjectMeshes.length; index++) {
         const oldMesh = locationObjectMeshes[index];
         const source = byId.get(oldMesh.userData.locationObjectId);
-        if (!source || !['wall', 'door', 'window', 'floor', 'stairs', 'ladder', 'hatch', 'floor_opening'].includes(source.type)) continue;
+        if (!source || !(['wall','door','window','floor','stairs','ladder','hatch','floor_opening'].includes(source.type)
+            || source.properties?.furniture_generation && ['poster','household_wall_rug','household_wall_shelf'].includes(source.type))) continue;
         if (alreadyBuilt.has(Number(source.id))) continue;
         if (scopes && !scopes.has(scopeKey(source))) continue;
         scene.remove(oldMesh);
@@ -13970,10 +15520,17 @@ function updateLocationObjectHeight(tileX, tileZ) {
                 - (object.type === 'floor'
                     ? Number(object.properties?.dimensions?.height || 0.12) - FLOOR_SURFACE_OFFSET : 0);
             alignFloorRugToSurface(mesh, object);
+            if (object.properties?.structural_debris?.source) alignGeneratedDebrisToFloor(mesh,object,currentLocationData?.objects);
             if (object.type === 'floor') floorChanged = true;
         }
     });
-    if (floorChanged) refreshFloorRugHeights();
+    if (floorChanged) {
+        refreshFloorRugHeights();
+        for (const mesh of locationObjectMeshes) {
+            const object = mesh.userData.locationObject;
+            if (object?.properties?.structural_debris?.source) alignGeneratedDebrisToFloor(mesh,object,currentLocationData?.objects);
+        }
+    }
     if(roofWallChanged&&roofTerrainRefreshFrame===null) {
         const epoch=houseSceneEpoch;
         roofTerrainRefreshFrame=requestAnimationFrame(()=>{roofTerrainRefreshFrame=null;if(epoch===houseSceneEpoch)refreshArchitecturalMeshes();});
@@ -14049,8 +15606,14 @@ async function planNewBuilding(options) {
         const { planBuildingInterior } = await import('./locationInteriorGenerator.js');
         const levels = [...new Set(plan.objects.filter(o => o.type === 'floor').map(structureLevel))];
         for (const level of levels) {
-            const layout = planBuildingInterior(plan.objects, { ...options, level });
-            if (!layout.error) plan.objects.push(...layout.objects);
+            const layout = planBuildingInterior(plan.objects, { ...options, level, adjustGeneratedWindows: true });
+            if (!layout.error) {
+                if (layout.conflictingWindows.length) {
+                    const conflicts = new Set(layout.conflictingWindows);
+                    plan.objects = plan.objects.filter(object => !conflicts.has(object));
+                }
+                plan.objects.push(...layout.objects);
+            }
         }
         if (options.contents === 'furnished') {
             const { planBuildingFurniture } = await import('./locationFurnitureGenerator.js');
@@ -14066,6 +15629,18 @@ async function planNewBuilding(options) {
             catalog:window.locationAnomalyCatalog||[]});
         if(anomalies.error)return anomalies;
         plan.objects.push(...anomalies.objects);
+    }
+    if (options.interiorWall || Object.keys(options.floorFinishes || {}).length) {
+        const { getFurnitureRooms } = await import('./locationFurnitureGenerator.js');
+        const rooms = getFurnitureRooms(plan.objects, options.buildingId);
+        const levels = new Set(plan.objects.filter(o => o.type === 'floor').map(structureLevel));
+        for (const level of levels) {
+            const override = options.floorFinishes?.[level];
+            const changes = planInteriorFinishes(plan.objects, {buildingId: options.buildingId, level,
+                rooms: rooms.filter(room => room.level === level),
+                wall: override?.wall || options.interiorWall, floor: override?.floor});
+            for (const {object, properties} of changes) Object.assign(object.properties, properties);
+        }
     }
     return plan;
 }
@@ -14096,8 +15671,42 @@ export async function generateLocationBuildingAnomalies(buildingId,{seed='0',den
     finally{houseCreationPending=false;}
 }
 
+function buildingMaterialSelect(type, label, name, emptyLabel = 'По умолчанию') {
+    const options = locationSurfaceOptions(type).map(({id, label}) => `<option value="${id}">${label}</option>`).join('');
+    return `<label>${label}<select class="form-control" name="${name}"><option value="">${emptyLabel}</option>${options}</select></label>`;
+}
+
+function wallFinishFields(name, label, emptyLabel) {
+    return `${buildingMaterialSelect('wall', label, name, emptyLabel)}
+        <div data-wall-finish="${name}" hidden>
+            <label class="location-building-checkbox"><input type="checkbox" name="${name}TintEnabled"> Свой цвет</label>
+            <label>Цвет стен<input class="form-control" type="color" name="${name}Tint"></label>
+        </div>`;
+}
+
+function refreshWallFinish(form, name) {
+    const surface = selectedLocationSurface('wall', form.elements[name].value);
+    const tintable = Boolean(surface?.visual.tintLuminance);
+    form.querySelector(`[data-wall-finish="${name}"]`).hidden = !tintable;
+    const color = form.elements[`${name}Tint`];
+    color.disabled = !tintable || !form.elements[`${name}TintEnabled`].checked;
+    if (tintable && color.disabled) color.value = surface.color;
+}
+
+function readBuildingFinish(form, name, type = 'wall') {
+    const surface = selectedLocationSurface(type, form.elements[name].value);
+    if (!surface) return null;
+    const color = form.elements[`${name}Tint`];
+    return {material: surface.id, tint: color && !color.disabled
+        ? locationSurfaceTint(surface, {surface_tint: color.value}) : null};
+}
+
+function buildingLevelLabel(level) {
+    return level < 0 ? `Подвал ${-level}` : `${level + 1}-й этаж`;
+}
+
 function buildingPurposeOptions() {
-    return Object.entries({residential:'Жилой дом',shop:'Магазин',warehouse:'Склад',workshop:'Мастерская / СТО',
+    return Object.entries({residential:'Жилой дом',apartments:'Многоквартирный дом',shop:'Магазин',warehouse:'Склад',workshop:'Мастерская / СТО',
         cafe:'Кафе / столовая',clinic:'Медпункт',office:'Административное здание',school:'Школа',garage:'Гараж',bathhouse:'Баня'})
         .map(([id,label])=>`<option value="${id}">${label}</option>`).join('');
 }
@@ -14106,11 +15715,11 @@ function chooseBuildingShell(footprint) {
     houseShellDialog?.close();
     const dialog = document.createElement('dialog');
     houseShellDialog = dialog;
-    dialog.className = 'modal-content location-building-dialog';
+    dialog.className = 'modal-content location-building-dialog location-building-shell-dialog';
     const seed=globalThis.crypto?.randomUUID?.()||`${Date.now()}-${Math.random()}`;
 
-    dialog.innerHTML = `<form method="dialog" class="location-new-building-form"><div class="location-new-building-fields">
-        <strong style="grid-column:1/-1;">Новое здание</strong>
+    dialog.innerHTML = `<form method="dialog" class="location-new-building-form">
+        <strong>Новое здание</strong><div class="location-new-building-fields">
         <small style="grid-column:1/-1;">Настройте основные параметры и нажмите «Предпросмотр». До нажатия «Создать» локация не меняется.</small>
         <label style="grid-column:1/-1;">Что построить<select class="form-control" name="buildingType">${buildingPurposeOptions()}</select></label>
         <small style="grid-column:1/-1;" data-building-purpose-hint>Прихожая, жилые комнаты, кухня и санузел.</small>
@@ -14120,13 +15729,23 @@ function chooseBuildingShell(footprint) {
         <label>Глубина, м<input class="form-control" name="depth" type="number" min="6" max="16" step="2" required></label>
         <label>Наземных этажей<input class="form-control" name="storeys" type="number" min="1" max="4" value="1" required></label>
         <label>Подвалов<input class="form-control" name="basements" type="number" min="0" max="2" value="0" required></label>
+        <label style="grid-column:1/-1;" data-apartment-entrances hidden>Подъезды<select class="form-control" name="entranceCount">
+            <option value="auto">По ширине дома</option><option value="1">Один подъезд</option><option value="2">Два подъезда</option></select></label>
         <strong class="location-building-section-title">Обстановка</strong>
         <label style="grid-column:1/-1;">Наполнение<select class="form-control" name="contents"><option value="empty">Пустое здание</option><option value="rooms">С помещениями</option><option value="furnished" selected>С помещениями и мебелью</option></select></label>
         <label>Достаток<select class="form-control" name="wealth"><option value="poor">Бедное</option><option value="ordinary" selected>Обычное</option><option value="rich">Богатое</option></select></label>
-        <label>Состояние<select class="form-control" name="condition"><option value="intact">Целое</option><option value="worn">Ветхое</option><option value="damaged">Частично разрушенное</option><option value="ruins">Руины</option></select></label>
+        <label>Состояние здания<select class="form-control" name="condition"><option value="intact">Целое</option><option value="worn">Ветхое</option><option value="damaged">Частично разрушенное</option><option value="ruins">Руины</option></select></label>
+        <small style="grid-column:1/-1;" data-building-condition-hint></small>
         <label class="location-building-checkbox">Генерировать аномалии <input type="checkbox" name="anomalies"></label>
         <label style="grid-column:1/-1;" data-anomaly-density hidden>Плотность аномалий<input class="form-control" name="anomalyDensity" type="number" min="0.25" max="2" step="0.25" value="1" disabled></label>
-        <strong class="location-building-section-title">Крыша</strong>
+        <strong class="location-building-section-title">Материалы</strong>
+        ${buildingMaterialSelect('wall', 'Наружные стены', 'wallMaterial')}
+        ${buildingMaterialSelect('wall', 'Перегородки', 'partitionMaterial')}
+        ${buildingMaterialSelect('floor', 'Полы', 'floorMaterial')}
+        ${buildingMaterialSelect('roof', 'Крыша', 'roofMaterial')}
+        ${wallFinishFields('interiorWall', 'Отделка стен внутри', 'Как у наружных стен и перегородок')}
+        <details class="location-building-advanced"><summary>Отделка отдельных этажей</summary><div data-floor-finishes></div></details>
+        <strong class="location-building-section-title">Форма крыши</strong>
         <label>Кровля<select class="form-control" name="roofType"><option value="flat">Плоская</option><option value="shed">Односкатная</option><option value="gable" selected>Двускатная</option></select></label>
         <label>Уклон, °<input class="form-control" name="roofPitch" type="number" min="0" max="60" step="1" value="25" required></label>
         <details class="location-building-advanced"><summary>Направление скатов и свес</summary><label>Направление крыши<select class="form-control" name="roofDirection"><option value="auto">Автоматически по форме дома</option><option value="north">Высокая сторона на севере / скаты С–Ю</option><option value="south">Высокая сторона на юге / скаты С–Ю</option><option value="east">Высокая сторона на востоке / скаты В–З</option><option value="west">Высокая сторона на западе / скаты В–З</option></select></label>
@@ -14141,6 +15760,34 @@ function chooseBuildingShell(footprint) {
         </div>
     </form>`;
     const form = dialog.querySelector('form');
+    const floorFinishes = form.querySelector('[data-floor-finishes]');
+    const renderFloorFinishes = () => {
+        const storeys = Math.max(Number(form.elements.storeys.value),
+            ...[...form.querySelectorAll('[data-body-field="storeys"]')].map(input => Number(input.value)));
+        const basements = Number(form.elements.basements.value);
+        const levels = Array.from({length: Math.min(4, storeys) + Math.min(2, basements)}, (_, index) => index - basements);
+        for (const row of [...floorFinishes.children]) if (!levels.includes(Number(row.dataset.level))) row.remove();
+        for (const level of levels) {
+            let row = floorFinishes.querySelector(`[data-level="${level}"]`);
+            if (!row) {
+                row = document.createElement('fieldset');
+                row.dataset.level = level;
+                row.innerHTML = `<legend>${buildingLevelLabel(level)}</legend>
+                    ${wallFinishFields(`wallFinish${level}`, 'Стены внутри', 'Как во всём здании')}
+                    ${buildingMaterialSelect('floor', 'Пол', `floorFinish${level}`, 'Как во всём здании')}`;
+            }
+            floorFinishes.appendChild(row);
+        }
+    };
+    const refreshConditionHint = () => {
+        form.querySelector('[data-building-condition-hint]').textContent = {
+            intact: 'Стены, перекрытия и кровля целы.',
+            worn: 'Потёртости и следы старения. Стены и перекрытия остаются целыми.',
+            damaged: 'Часть стен и перекрытий обрушится, у проломов появятся обломки.',
+            ruins: 'Крупные обрушения. Возможны разрывы между этажами и остатки кровли.',
+        }[form.elements.condition.value];
+    };
+    refreshConditionHint();
     for (const key of ['width', 'depth']) form.elements[key].value = Math.min(16, Math.max(6, Math.ceil(footprint[key] / 2) * 2));
     const appendBody = b => {
         const row=document.createElement('fieldset');row.dataset.shellBody='';row.style.cssText='display:grid;grid-template-columns:1fr 1fr;gap:5px;margin:8px 0;';
@@ -14157,9 +15804,17 @@ function chooseBuildingShell(footprint) {
         for(const body of shellBodyRects(form.elements.shape.value,Number(form.elements.width.value),Number(form.elements.depth.value)))appendBody(body);
     };
     resetBodies();
+    renderFloorFinishes();
     form.querySelector('[data-shell-add-body]').onclick=()=>{appendBody({x:4,z:4});form.elements.shape.value='custom';form.dispatchEvent(new Event('input'));};
     let approved = null, previewVersion = 0;
-    form.addEventListener('input', () => {
+    form.addEventListener('input', event => {
+        const field = {storeys:'storeys',roofType:'type',roofPitch:'pitch',roofDirection:'direction',roofOverhang:'overhang'}[event.target.name];
+        if (field) for (const input of form.querySelectorAll(`[data-body-field="${field}"]`)) input.value = event.target.value;
+        if (['storeys', 'basements'].includes(event.target.name) || event.target.dataset.bodyField === 'storeys'
+            || event.target === form) renderFloorFinishes();
+        const name = event.target.name || '';
+        const wallName = name.replace(/TintEnabled$/, '');
+        if (wallName === 'interiorWall' || /^wallFinish-?\d+$/.test(wallName)) refreshWallFinish(form, wallName);
         approved = null;
         previewVersion++;
         dialog.querySelector('[data-shell-create]').disabled = true;
@@ -14167,8 +15822,32 @@ function chooseBuildingShell(footprint) {
     });
     form.addEventListener('change',event=>{
         const name=event.target.name;
+        if (name === 'condition') refreshConditionHint();
+        if(name==='buildingType') {
+            const multi=form.elements.buildingType.value==='apartments';
+            form.querySelector('[data-apartment-entrances]').hidden=!multi;
+            form.querySelector('[data-shell-bodies]').hidden=multi;
+            form.elements.shape.disabled=multi;
+            form.elements.width.max=multi?24:16;
+            form.elements.width.value=Math.min(Number(form.elements.width.value),Number(form.elements.width.max));
+            for(const [field,min] of [['width',multi?8:6],['depth',multi?12:6],['storeys',multi?2:1]]) {
+                const input=form.elements[field];
+                input.min=min;
+                if(Number(input.value)<min)input.value=field==='storeys'?3:min;
+            }
+            if(multi) {
+                form.elements.shape.value='rectangle';
+                form.elements.roofType.value='flat';
+                resetBodies();
+            }
+        }
+        if(name==='entranceCount'&&form.elements.entranceCount.value==='2') {
+            form.elements.width.value=Math.min(24,Math.max(16,Math.round(Number(form.elements.width.value)/4)*4));
+            resetBodies();
+        }
         if(name==='buildingType')form.querySelector('[data-building-purpose-hint]').textContent={
             residential:'Прихожая, жилые комнаты, кухня и санузел.',
+            apartments:'По две квартиры на этаж в каждом подъезде. При ширине 20 или 24 м в доме с двумя подъездами в квартирах есть отдельные спальни.',
             shop:'Торговый зал, склад и служебные комнаты. Меблировка — столы, стеллажи и служебная мебель.',
             warehouse:'Складские и подсобные помещения. Меблировка — стеллажи, поддоны, ящики и коробки.',
             workshop:'Верстаки, инструментальная и подсобные помещения.',cafe:'Обеденный зал, кухня, моечная и кладовая.',
@@ -14182,8 +15861,7 @@ function chooseBuildingShell(footprint) {
         }
         if(name==='shape'&&form.elements.shape.value==='custom')form.querySelector('[data-shell-bodies]').open=true;
         if(['shape','width','depth'].includes(name)&&form.elements.shape.value!=='custom')resetBodies();
-        const field={storeys:'storeys',roofType:'type',roofPitch:'pitch',roofDirection:'direction',roofOverhang:'overhang'}[name];
-        if(field)for(const input of form.querySelectorAll(`[data-body-field="${field}"]`))input.value=event.target.value;
+        if (['buildingType', 'shape', 'width', 'depth'].includes(name)) renderFloorFinishes();
     });
     dialog.querySelector('[data-shell-preview]').onclick = async () => {
         if (!form.reportValidity()) return;
@@ -14193,13 +15871,24 @@ function chooseBuildingShell(footprint) {
         const options = { ...footprint, seed, buildingId: 'shell-preview' };
         for (const key of ['width', 'depth', 'storeys', 'basements']) options[key] = Number(form.elements[key].value);
         for (const key of ['shape', 'wealth', 'condition', 'buildingType']) options[key] = form.elements[key].value;
+        options.entranceCount=form.elements.entranceCount.value;
+        options.materials = Object.fromEntries(['wall','partition','floor','roof'].map(kind =>
+            [kind, form.elements[`${kind}Material`].value]));
+        options.interiorWall = readBuildingFinish(form, 'interiorWall');
+        options.floorFinishes = Object.fromEntries(Array.from(floorFinishes.children, row => {
+            const level = row.dataset.level;
+            return [level, {wall: readBuildingFinish(form, `wallFinish${level}`),
+                floor: readBuildingFinish(form, `floorFinish${level}`, 'floor')}];
+        }).filter(([, finish]) => finish.wall || finish.floor));
         options.contents = form.elements.contents.value;
         options.anomalies = form.elements.anomalies.checked;
         options.anomalyDensity = Number(form.elements.anomalyDensity.value);
         for(const key of ['roofType','roofDirection'])options[key]=form.elements[key].value;
         for(const key of ['roofPitch','roofOverhang'])options[key]=Number(form.elements[key].value);
-        options.bodies=[...form.querySelectorAll('[data-shell-body]')].map(row=>Object.fromEntries([...row.querySelectorAll('[data-body-field]')].map(input=>[input.dataset.bodyField,input.type==='number'?Number(input.value):input.value])));
-        options.bodies.forEach(b=>{if(b.direction==='auto')delete b.direction;});
+        if(options.buildingType!=='apartments') {
+            options.bodies=[...form.querySelectorAll('[data-shell-body]')].map(row=>Object.fromEntries([...row.querySelectorAll('[data-body-field]')].map(input=>[input.dataset.bodyField,input.type==='number'?Number(input.value):input.value])));
+            options.bodies.forEach(b=>{if(b.direction==='auto')delete b.direction;});
+        }
         const plan = await planNewBuilding({...options,groundHeight:getTileHeight});
         if (version !== previewVersion || epoch !== houseSceneEpoch || !dialog.isConnected) return;
         const summary = dialog.querySelector('[data-shell-summary]');
@@ -14220,7 +15909,10 @@ function chooseBuildingShell(footprint) {
             }
             scene.add(houseShellPreview);
             approved = options;
-            summary.textContent = `${plan.objects.length} редактируемых элементов; уровни от ${-options.basements} до ${options.storeys - 1}. Подвалы видны после создания при выборе этажа.`;
+            const levels = plan.objects.map(structureLevel);
+            summary.textContent = `${plan.objects.length} редактируемых элементов. Этажи от ${Math.min(...levels)} до ${Math.max(...levels)}.`;
+            if (options.buildingType==='apartments') summary.textContent += ` Подъездов: ${plan.generation.entranceCount}.${options.contents==='empty'
+                ? '' : ` Квартир на каждом наземном этаже: ${plan.generation.entranceCount*2}.`}`;
             if (options.contents === 'furnished') summary.textContent += ` Мебель: ${plan.objects.filter(o=>o.properties.furniture_generation).length} предметов. Тесные и разрушенные участки могут остаться пустыми.`;
             dialog.querySelector('[data-shell-create]').disabled = false;
         } finally { currentLocationData.objects = original; }
@@ -14239,6 +15931,77 @@ function chooseBuildingShell(footprint) {
         }, { once: true });
         dialog.show();
     });
+}
+
+export async function editLocationInteriorFinishes(buildingId, level = locationViewLevel) {
+    if (!editMode || !window.isGM || !currentLocationData || !buildingId) return false;
+    const epoch = houseSceneEpoch, locationId = currentLocationId;
+    const { getFurnitureRooms } = await import('./locationFurnitureGenerator.js');
+    if (epoch !== houseSceneEpoch || locationId !== currentLocationId) return false;
+    const rooms = getFurnitureRooms(currentLocationData.objects, buildingId).filter(room => room.level === level);
+    houseShellDialog?.close();
+    const dialog = document.createElement('dialog');
+    houseShellDialog = dialog;
+    dialog.className = 'modal-content location-building-dialog';
+    dialog.innerHTML = `<form method="dialog" style="display:grid;gap:8px;">
+        <strong>Отделка · ${buildingLevelLabel(level)}</strong>
+        <label>Применить к<select class="form-control" name="scope">
+            <option value="floor">Всему этажу</option><option value="room" ${rooms.length ? '' : 'disabled'}>Одной комнате</option>
+        </select></label>
+        <label hidden data-finish-room>Комната<select class="form-control" name="roomId"></select></label>
+        ${wallFinishFields('wall', 'Материал стен', 'Оставить текущий')}
+        <label data-finish-sides hidden>Поверхности стен<select class="form-control" name="sides">
+            <option value="inside">Внутри этажа</option><option value="all">С обеих сторон</option>
+        </select></label>
+        ${buildingMaterialSelect('floor', 'Материал пола', 'floor', 'Оставить текущий')}
+        <button value="apply" data-finish-apply disabled>Применить отделку</button>
+        <button value="cancel">Отмена</button></form>`;
+    const form = dialog.querySelector('form');
+    const { scope, roomId, sides } = form.elements;
+    roomId.replaceChildren(...rooms.map(({id, name}, index) => new Option(`${index + 1}. ${name}`, id)));
+    const selection = getSelectedLocationEditorAsset();
+    const selectedRoom = rooms.find(room => room.cells.some(cell =>
+        cell.x === Math.floor(selection?.x) && cell.z === Math.floor(selection?.z)));
+    if (selectedRoom) roomId.value = selectedRoom.id;
+    if (!rooms.length) sides.value = 'all';
+    const refresh = () => {
+        form.querySelector('[data-finish-room]').hidden = scope.value !== 'room';
+        refreshWallFinish(form, 'wall');
+        form.querySelector('[data-finish-sides]').hidden = scope.value === 'room' || !form.elements.wall.value;
+        form.querySelector('[data-finish-apply]').disabled = !(form.elements.wall.value || form.elements.floor.value);
+    };
+    form.addEventListener('input', refresh);
+    refresh();
+    dialog.addEventListener('keydown', event => { if (event.key === 'Escape') { event.preventDefault(); dialog.close(); } });
+    document.body.appendChild(dialog);
+    const options = await new Promise(resolve => {
+        dialog.addEventListener('close', () => {
+            resolve(dialog.returnValue === 'apply' ? {scope: scope.value, roomId: roomId.value,
+                wall: readBuildingFinish(form, 'wall'), floor: readBuildingFinish(form, 'floor', 'floor'),
+                allWallFaces: sides.value === 'all'} : null);
+            dialog.remove();
+            if (houseShellDialog === dialog) houseShellDialog = null;
+        }, {once:true});
+        dialog.show();
+    });
+    if (!options || epoch !== houseSceneEpoch || locationId !== currentLocationId) return false;
+    const saved = await runLocationObjectCommand(async () => {
+        const currentRooms = getFurnitureRooms(currentLocationData.objects, buildingId).filter(room => room.level === level);
+        const room = options.scope === 'room' ? currentRooms.find(room => room.id === options.roomId) : null;
+        if (options.scope === 'room' && !room) {
+            showNotification('Комната изменилась. Откройте отделку заново.', 'system');
+            return false;
+        }
+        const changes = planInteriorFinishes(currentLocationData.objects, { ...options, buildingId, level, rooms: currentRooms, room });
+        if (!changes.length) {
+            showNotification('В выбранной области нет подходящих поверхностей.', 'system');
+            return false;
+        }
+        for (const {object, properties} of changes) Object.assign(object.properties, properties);
+        return true;
+    });
+    if (saved) showNotification('Отделка сохранена', 'success');
+    return saved;
 }
 
 export async function generateLocationFurniture(buildingId, level = locationViewLevel) {
@@ -14339,7 +16102,8 @@ export async function generateLocationFloorInterior(buildingId, level = location
         <label>Назначение<select class="form-control" name="buildingType">${buildingPurposeOptions()}</select></label>
         <label>Достаток<select class="form-control" name="wealth"><option value="poor">Бедное</option><option value="ordinary">Обычное</option><option value="rich">Богатое</option></select></label>
         <label>Состояние<select class="form-control" name="condition"><option value="intact">Целое</option><option value="worn">Ветхое</option><option value="damaged">Частично разрушенное</option><option value="ruins">Руины</option></select></label>
-        <label>Seed<input class="form-control" name="seed" maxlength="32"></label>
+        ${buildingMaterialSelect('wall', 'Материал перегородок', 'partitionMaterial')}
+        <label>Вариант планировки<input class="form-control" name="seed" maxlength="32"></label>
         <small>Заменяются только стены и двери ранее сгенерированной планировки этого этажа, включая их ручные правки. Ручные объекты, оболочка, повреждения перекрытий, лестницы, люки и остальные этажи сохраняются.</small>
         <output data-layout-summary></output>
         <button type="button" data-layout-preview>Предпросмотр</button>
@@ -14353,6 +16117,7 @@ export async function generateLocationFloorInterior(buildingId, level = location
     form.elements.wealth.value=saved?.wealth||shell?.wealth||'ordinary';
     form.elements.condition.value=saved?.condition||shell?.condition||'intact';
     form.elements.buildingType.value=saved?.buildingType||shell?.buildingType||'residential';
+    form.elements.partitionMaterial.value=saved?.partitionMaterial??shell?.materials?.partition??'';
     form.elements.seed.value=saved?.seed||shell?.seed||'0';
     let approved=null;
     const hidden=[];
@@ -14535,7 +16300,7 @@ function wrapInformationSignText(ctx, paragraph, width) {
     return lines;
 }
 
-function createInformationSignTexture(color, text, textColor, width, height) {
+function createInformationSignTexture(color, text, textColor, width, height, textScale = 1) {
     const canvas = document.createElement('canvas');
     const density = 1024 / Math.max(width, height);
     canvas.width = Math.max(1, Math.round(width * density));
@@ -14553,7 +16318,7 @@ function createInformationSignTexture(color, text, textColor, width, height) {
     ctx.textBaseline = 'middle';
     const textWidth = canvas.width * 0.9;
     const textHeight = canvas.height * 0.86;
-    const fontScale = Math.min(canvas.height / 512, textWidth / 280);
+    const fontScale = Math.min(canvas.height / 512, textWidth / 280) * textScale;
     const paragraphs = String(text).slice(0, 280).split('\n');
     let lines = [];
     let lineHeight = 0;
@@ -14650,14 +16415,23 @@ function createEditorDecorPreview(type, color, source = {}, forPreview = true) {
         mountLocationModel(group, asset, baseAssetDimensions(type, 'decor'), model => {
             group.remove(fallback);
             disposeObject(fallback);
+            const tinted = new Set();
+            const customColor = typeof color === 'string' && color.toLowerCase() !== asset.color ? color : null;
             model.traverse(child => {
                 if (!child.isMesh) return;
-                if (typeof color === 'string' && color.toLowerCase() !== asset.color) {
-                    for (const mat of [].concat(child.material)) tintImportedLocationMaterial(mat, asset, undefined, color);
+                for (const mat of [].concat(child.material)) {
+                    if (tinted.has(mat)) continue;
+                    tinted.add(mat);
+                    tintImportedLocationMaterial(mat, asset, undefined, customColor);
+                    applyImportedLocationMaterialFinish(mat, asset.visual);
                 }
                 child.castShadow = child.receiveShadow = !forPreview;
             });
             group.add(model);
+            if (!forPreview) {
+                locationLabelOcclusionCache = null;
+                locationLabelModelRevision++;
+            }
             if (forPreview) fadeEditorPreview(model);
             else if (group.userData.gmHiddenGhost) makeGmHiddenGhost(model);
             else {
@@ -15170,8 +16944,8 @@ async function placeStructureAtTileImpl(x, z, client = null) {
                 cover_class: selectedCoverClass,
                 cover_max_hp: assetCover.cover_max_hp ?? coverProfile.maxHp,
                 cover_hp: assetCover.cover_hp ?? assetCover.cover_max_hp ?? coverProfile.maxHp,
-                cover_base_physical_protection: assetCover.cover_base_physical_protection ?? coverProfile.protection,
-                cover_physical_protection: assetCover.cover_physical_protection ?? assetCover.cover_base_physical_protection ?? coverProfile.protection,
+                cover_base_physical_protection: placedType === 'window' ? 0 : assetCover.cover_base_physical_protection ?? coverProfile.protection,
+                cover_physical_protection: placedType === 'window' ? 0 : assetCover.cover_physical_protection ?? assetCover.cover_base_physical_protection ?? coverProfile.protection,
                 weight_kg: THROWABLE_OBJECT_WEIGHTS[placedType],
                 interactions: placement.visualAsset === 'opening' ? [] : objectInteractions[placedType] || [],
                 interaction_requirements: (objectInteractions[placedType] || []).reduce((rules, action) => {
@@ -15244,20 +17018,34 @@ export function setLocationStructureDepth(value) { structureDepth = Math.max(0.1
 export function setLocationStructureHeight(value) { structureHeight = Math.max(0.1, Number(value)); updateBuildPreview(); }
 export function setLocationStructureColor(value) { structureColor = value; updateBuildPreview(); }
 function syncLocationPlacementAngle() {
-    const angle = selectedLocationAsset?.kind === 'decor' ? brushObjectRotation
+    const angle = selectedLocationAsset?.kind === 'decor' ? -brushObjectRotation
         : selectedLocationAsset?.kind === 'lamp' ? Number(selectedLocationAsset.azimuth || 0)
-            : Math.round(structureRotation * 180 / Math.PI);
-    const normalized = ((Math.round(angle) % 360) + 360) % 360;
-    const label = document.querySelector('[data-placement-angle]');
-    if (label) label.textContent = `Поворот: ${normalized}° · Q/E: 15°`;
+            : objectRotationToBearing(structureRotation);
+    const normalized = normalizedBearing(Number(angle.toFixed(3)));
+    const placementInput = document.querySelector('[data-placement-rotation]');
+    if (placementInput) syncNumericInput(placementInput, normalized);
     const manual = document.getElementById('loc-structure-rotation');
-    if (manual) manual.value = String(normalized);
+    if (manual) manual.value = String(normalizedBearing(-Math.round(normalized)));
 }
 
 export function setLocationStructureRotation(value) {
     structureRotation = ((Number(value) % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2);
     syncLocationPlacementAngle();
     updateBuildPreview();
+}
+
+export function setLocationAssetRotation(degrees) {
+    if (!selectedLocationAsset || !Number.isFinite(degrees)) return false;
+    if (selectedLocationAsset.kind === 'structure') {
+        setLocationStructureRotation(bearingToObjectRotation(degrees));
+    } else if (selectedLocationAsset.kind === 'decor') {
+        setLocationBrushObjectRotation(-degrees);
+    } else if (selectedLocationAsset.lightKind === 'spot') {
+        selectedLocationAsset.azimuth = normalizedBearing(degrees);
+        syncLocationPlacementAngle();
+        updateBuildPreview();
+    } else return false;
+    return true;
 }
 
 // Для выделения удержание показывает локальный preview, а не очередь сетевых команд.
@@ -15310,7 +17098,15 @@ window.getLocationRotationContext = getLocationRotationContext;
 
 export function rotateLocationPlacement(direction, fraction = 1) {
     if (!window.isGM || !window.locationEditMode || ![-1, 1].includes(direction)) return false;
-    if (!Number.isFinite(fraction) || fraction <= 0) return false;
+    if (!Number.isFinite(fraction) || fraction < 0) return false;
+    const placingAsset = ['assets', 'building'].includes(window.locationEditorTool) && selectedLocationAsset;
+    const placingStructure = window.locationEditorTool !== 'select' && buildMode === 'structure';
+    // Нулевой шаг проверяет, кому принадлежит Q/E, до решения о щелчке или удержании.
+    if (fraction === 0) {
+        if (editorRotateMode || editorMoveMode || editorResizeMode) return true;
+        if (placingAsset) return placingAsset.kind !== 'lamp' || placingAsset.lightKind === 'spot';
+        return Boolean(editorSelections.length || placingStructure);
+    }
     const yawStep = cameraYawStepDegrees(camera, direction) * fraction;
     if (editorRotateMode) {
         editorRotateAngle = ((editorRotateAngle - yawStep) % 360 + 360) % 360;
@@ -15323,15 +17119,13 @@ export function rotateLocationPlacement(direction, fraction = 1) {
         return true;
     }
     if (editorMoveMode || editorResizeMode) return true;
-    if (['assets','building'].includes(window.locationEditorTool) && selectedLocationAsset) {
+    if (placingAsset) {
         if (selectedLocationAsset.kind === 'structure') {
             setLocationStructureRotation(structureRotation + yawStep * Math.PI / 180);
         } else if (selectedLocationAsset.kind === 'decor') {
             setLocationBrushObjectRotation(brushObjectRotation + yawStep);
         } else if (selectedLocationAsset.kind === 'lamp' && selectedLocationAsset.lightKind === 'spot') {
-            selectedLocationAsset.azimuth = ((Number(selectedLocationAsset.azimuth || 0) - yawStep) % 360 + 360) % 360;
-            syncLocationPlacementAngle();
-            updateBuildPreview();
+            setLocationAssetRotation(Number(selectedLocationAsset.azimuth || 0) - yawStep);
         } else return false;
         return true;
     }
@@ -15348,7 +17142,7 @@ export function rotateLocationPlacement(direction, fraction = 1) {
         }).catch(error => showNotification(error.message || 'Не удалось повернуть объект', 'system'));
         return true;
     }
-    if (window.locationEditorTool !== 'select' && buildMode === 'structure') {
+    if (placingStructure) {
         setLocationStructureRotation(structureRotation + yawStep * Math.PI / 180);
         return true;
     }
@@ -15405,6 +17199,9 @@ export function applyLocationObjectsChange({ location_id, objects = [], deleted_
     const previousObjects = currentLocationData.objects || [];
     currentLocationData.objects = (currentLocationData.objects || []).filter(o => !removed.has(Number(o.id)));
     currentLocationData.objects.push(...added);
+    if ([...added, ...removedObjects].some(o => o.properties?.[ASSET_RADIATION] || o.type === 'floor')) {
+        invalidateLocationRadiation();
+    }
     for (const id of removed) removeLocationObjectMesh(id, false);
     for (const object of added) addLocationObjectMesh(object, false, false);
     performance.measure('location-building:meshes', { start: started, end: performance.now() });
@@ -15460,6 +17257,7 @@ export function addLocationObject(object) {
     currentLocationData.objects = currentLocationData.objects || [];
     if (currentLocationData.objects.some(item => String(item.id) === String(object.id))) return;
     currentLocationData.objects.push(object);
+    if (object.properties?.[ASSET_RADIATION] || object.type === 'floor') invalidateLocationRadiation();
     if (['wall', 'door', 'window', 'floor', 'roof', 'ceiling'].includes(object.type)) queueTrueSightRefresh();
     if (objectEdit?.phase === 'preview') return;
     const fire = isObjectLightSource(object);
@@ -15490,6 +17288,7 @@ export function removeLocationObject(objectId) {
     if (Number(containerInteractionState?.objectId) === Number(objectId)) closeContainerInteractionMenu();
     removeLocationObjectMesh(objectId, false);
     currentLocationData.objects = (currentLocationData.objects || []).filter(object => Number(object.id) !== Number(objectId));
+    if (removed?.properties?.[ASSET_RADIATION] || removed?.type === 'floor') invalidateLocationRadiation();
     if (isGroundItem(removed)) syncPortableLights();
     locationBuildingViewsDirty = true;
     refreshLocationFloorMenu();
@@ -15519,6 +17318,7 @@ export function updateLocationObject(object) {
     if (['wall', 'door', 'window', 'floor', 'roof', 'ceiling'].includes(object.type)
         || ['wall', 'door', 'window', 'floor', 'roof', 'ceiling'].includes(previous?.type)) queueTrueSightRefresh();
     if (objectEdit?.phase === 'preview') return;
+    if ([object, previous].some(o => o?.properties?.[ASSET_RADIATION] || o?.type === 'floor')) invalidateLocationRadiation();
     const fire = isObjectLightSource(object) || isObjectLightSource(previous);
     replaceLocationObjectMesh(object, !fire);
     if (isGroundItem(object) || isGroundItem(previous)) syncPortableLights();
@@ -15567,8 +17367,13 @@ function syncArtifactDaylightVision() {
     return true;
 }
 
-export async function refreshArtifactDaylightVision() {
-    if (!currentLocationData || !(combatState?.artifact_clouds?.length || combatState?.characters?.some(character => character.artifact_daylight_vision))) return;
+export async function refreshLocationTimeDependentState() {
+    if (!currentLocationData || !(firstPersonView || combatState?.artifact_clouds?.length
+        || combatState?.characters?.some(character => character.portable_lights?.length
+            || character.artifact_daylight_vision
+            || character.pda_using
+            || Object.hasOwn(character.equipped_devices || {}, 'pda_hand')
+            || nightVisionProfiles.some(profile => character.equipped_devices?.[profile])))) return;
     const locationId = getCurrentLocationId();
     const previous = combatState;
     const state = await Server.getLocationCombatState(window.currentLobbyId, locationId).catch(() => null);
@@ -15591,6 +17396,25 @@ function applyVisualLocationLights() {
         locationDirectionalLight.visible = hasDirectionalLight;
         if (hasDirectionalLight && locationDirectionalLight.shadow) locationDirectionalLight.shadow.needsUpdate = true;
     }
+    if (firstPersonView?.nvgProfile) renderFirstPersonNightVision(firstPersonView);
+}
+
+export function applyLocationWeatherLighting() {
+    if (objectEdit?.phase === 'preview' || !currentLocationData) return;
+    const previous = resolvedLightingProfile;
+    if (!previous) return applyLocationLighting();
+    if (previous.mode === 'world') {
+        const minutes = window.lobbyGameTimeMinutes ?? 480;
+        const sun = window.weatherSettings?.sun;
+        const next = resolveLocationLighting(previous, minutes, sun?.enabled ? Number(sun.intensity) : 1);
+        resolvedLightingProfile = next;
+        const daylight = profile => Math.min(1, Number(profile.ambient_intensity) + Number(profile.directional_intensity));
+        if (next.dark_tiles?.length && !isWorldDarkTime(minutes) && daylight(previous) !== daylight(next)) {
+            refreshLocationDarkness(next, true);
+        } else activeLightingProfile = next;
+    }
+    // Облачность меняет яркость существующего света и не пересоздаёт фонари или материалы.
+    applyVisualLocationLights();
 }
 
 export function setLocationLightingPreset(preset) {
@@ -15617,6 +17441,38 @@ function takeReusableLampFixtures(group, sources) {
         reusable.set(index, fixture);
     }
     return reusable;
+}
+
+function updateLocationSunShadowProjection(force = false) {
+    if (!locationDirectionalLight || !currentLocationData
+        || !force && sunProjectionData === currentLocationData && sunProjectionVersion === movementMapVersion) return;
+    sunProjectionData = currentLocationData;
+    sunProjectionVersion = movementMapVersion;
+    const sunShadow = locationDirectionalLight.shadow;
+    let lowGround = Infinity, highGround = -Infinity;
+    for (const row of currentLocationData.tiles_data) for (const tile of row) {
+        const height = Number(tile.height ?? 1);
+        if (!Number.isFinite(height)) continue;
+        lowGround = Math.min(lowGround, height); highGround = Math.max(highGround, height);
+    }
+    let objectTop = 24, objectBottom = 0;
+    let minX = -4, maxX = currentLocationData.grid_width + 4;
+    let minZ = -4, maxZ = currentLocationData.grid_height + 4;
+    for (const object of currentLocationData.objects || []) {
+        const pose = structurePose(object);
+        const bottom = structureLevelOffset(object) + Number(object.properties?.elevation || 0);
+        objectTop = Math.max(objectTop, bottom + pose.height);
+        objectBottom = Math.min(objectBottom, bottom);
+        const radius = Math.hypot(pose.width, pose.depth) / 2 + 1;
+        minX = Math.min(minX, pose.x - radius); maxX = Math.max(maxX, pose.x + radius);
+        minZ = Math.min(minZ, pose.z - radius); maxZ = Math.max(maxZ, pose.z + radius);
+    }
+    const texelSize = fitLocationSunShadow(THREE, locationDirectionalLight, {
+        minX, maxX, minZ, maxZ,
+        minY: (Number.isFinite(lowGround) ? lowGround : 1) + objectBottom - 4,
+        maxY: (Number.isFinite(highGround) ? highGround : 1) + objectTop + 4,
+    });
+    sunShadow.normalBias = Math.min(.07, Math.max(.02, 2 * texelSize));
 }
 
 export function applyLocationLighting(settings, persist = true, origin = 'direct') {
@@ -15665,15 +17521,11 @@ export function applyLocationLighting(settings, persist = true, origin = 'direct
         centerZ + Math.sin(azimuth) * Math.cos(elevation) * distance,
     );
     locationDirectionalLight.target.updateMatrixWorld();
-    const shadowExtent = distance * 0.9 + 6;
-    const shadowCamera = locationDirectionalLight.shadow.camera;
-    shadowCamera.left = -shadowExtent;
-    shadowCamera.right = shadowExtent;
-    shadowCamera.top = shadowExtent;
-    shadowCamera.bottom = -shadowExtent;
+    const sunShadow = locationDirectionalLight.shadow;
+    const shadowCamera = sunShadow.camera;
     shadowCamera.near = 0.1;
     shadowCamera.far = distance * 3 + 20;
-    shadowCamera.updateProjectionMatrix();
+    updateLocationSunShadowProjection(true);
     scene.background.set(profile.background_color);
     locationWeather?.setLocalFog(profile.fog_density, profile.background_color);
     if (waterRegions.size && waterSurfaceMesh && !renderer.isUnavailableRenderer
@@ -15963,6 +17815,12 @@ async function commitLocationPaste() {
     return saved;
 }
 
+function canTiltLocationObject(object) {
+    return !['wall','floor','roof','ceiling','door','window','stairs','ladder','hatch','floor_opening','anomaly',
+        'poster','household_wall_rug','household_wall_shelf','household_floor_rug','ground_item'].includes(object.type)
+        && !object.properties?.structural_debris && !isElectricFixture(object) && !isFireObject(object);
+}
+
 function getPrimaryLocationEditorAsset() {
     const source = getSelectedEditorSource();
     if (!source) return null;
@@ -15973,8 +17831,11 @@ function getPrimaryLocationEditorAsset() {
     const colors = vegetationColorValues(definition, properties);
     const signColor = source.properties?.visual_asset === 'information_sign'
         ? source.properties.color || findLocationAsset('information_sign').color : null;
+    const surfaceOptions = kind === 'structure' ? locationSurfaceOptions(source.type) : [];
+    const activeSurface = surfaceOptions.length ? finishedLocationSurface(source.type, properties) || definition : null;
     if (kind === 'structure') return {
-        kind, label: source.properties?.roof_section ? `Корпус ${source.properties.roof_section.owner+1} · ${{flat:'Плоская кровля',shed:'Односкатная кровля',gable:'Двускатная кровля'}[source.properties.roof_section.bodies[source.properties.roof_section.owner]?.type]||'Кровля'}`
+        kind, label: source.properties?.roof_section?.fragment ? 'Остаток кровли'
+            : source.properties?.roof_section ? `Корпус ${source.properties.roof_section.owner+1} · ${{flat:'Плоская кровля',shed:'Односкатная кровля',gable:'Двускатная кровля'}[source.properties.roof_section.bodies[source.properties.roof_section.owner]?.type]||'Кровля'}`
             : locationObjectLabel(source),
         x: Number(source.tile_x) + 0.5 + Number(source.properties?.offset_x || 0),
         z: Number(source.tile_y) + 0.5 + Number(source.properties?.offset_z || 0),
@@ -15985,6 +17846,19 @@ function getPrimaryLocationEditorAsset() {
         buildingId: structureBuildingId(source) || '',
         level: structureLevel(source),
         structureType: source.type,
+        tiltable:canTiltLocationObject(source),
+        tiltX:Math.round(THREE.MathUtils.radToDeg(Number(properties.tilt_x)||0)*100)/100,
+        tiltZ:Math.round(THREE.MathUtils.radToDeg(Number(properties.tilt_z)||0)*100)/100,
+        openingInfill: openingHasInfill(source),
+        surface: surfaceOptions.length ? {
+            options: surfaceOptions.map(({id, label, color, visual}) => ({id, label, color, tintable: Boolean(visual.tintLuminance)})),
+            material: selectedLocationSurface(source.type, locationSurfaceMaterialId(source.type, properties))?.id || '',
+            original: definition?.visual?.renderMode === 'pbr' ? definition.label : 'Исходный материал',
+            originalTint: definition?.visual?.tintLuminance ? definition.color : null,
+            tint: locationSurfaceTint(activeSurface, properties),
+            states: SURFACE_STATES,
+            condition: properties.surface_state || '',
+        } : null,
         signText: signColor ? {
             front: source.properties.sign_text || '',
             back: source.properties.sign_back_text ?? source.properties.sign_text ?? '',
@@ -15996,7 +17870,7 @@ function getPrimaryLocationEditorAsset() {
             ...source.properties.roof_section.bodies[source.properties.roof_section.owner],
             owner:source.properties.roof_section.owner,
         } : null,
-        roofWall: Boolean(source.properties?.roof_wall),
+        roofWall: Boolean(source.properties?.roof_wall) && !isInteriorPartition(source),
         ...(source.type === 'floor' ? { roofType: source.properties?.roof_enabled === false ? 'none'
             : source.properties?.roof_type === 'flat' ? 'flat' : 'gable' } : {}),
         dimensions: assetDimensions(source, 'structure', source.type),
@@ -16040,12 +17914,14 @@ export function getSelectedLocationEditorAsset() {
             : editorSelection.kind === 'lamp' ? `lamp:${editorSelection.index}`
                 : `decor:${editorSelection.x}:${editorSelection.z}:${editorSelection.index}`,
         roofEditing:roofEditPending,
+        radiation: editorSelection.kind === 'lamp' ? undefined
+            : (editorSelection.kind === 'structure' ? source.properties : source)?.[ASSET_RADIATION] ?? null,
         traversalCategory:editorSelection.kind==='structure'&&!PASSABLE_OBJECT_TYPES.has(source?.type)?(source?.properties?.traversal_category||'auto'):null,
-        cover:editorSelection.kind==='structure'&&isStructureCoverObject(source) ? {
+        cover:editorSelection.kind==='structure'&&source?.type!=='window'&&isStructureCoverObject(source) ? {
             coverClass:source.properties?.cover_class||'medium',
             maxHp:source.properties?.cover_max_hp??COVER_CLASS_DEFAULTS[source.properties?.cover_class||'medium']?.maxHp??COVER_CLASS_DEFAULTS.medium.maxHp,
             hp:source.properties?.cover_hp??source.properties?.cover_max_hp??COVER_CLASS_DEFAULTS[source.properties?.cover_class||'medium']?.maxHp??COVER_CLASS_DEFAULTS.medium.maxHp,
-            protection:source.properties?.cover_physical_protection??source.properties?.cover_base_physical_protection??COVER_CLASS_DEFAULTS[source.properties?.cover_class||'medium']?.protection??COVER_CLASS_DEFAULTS.medium.protection,
+            protection:source.properties?.cover_base_physical_protection??source.properties?.cover_physical_protection??COVER_CLASS_DEFAULTS[source.properties?.cover_class||'medium']?.protection??COVER_CLASS_DEFAULTS.medium.protection,
         } : null,
         lock:editorSelection.kind==='structure'&&(lockableObjectTypes.has(source?.type)
             ||Array.isArray(source?.properties?.contents)&&!['ground_item','corpse','body'].includes(source?.type)
@@ -16056,6 +17932,10 @@ export function getSelectedLocationEditorAsset() {
 
 function notifyEditorSelection() {
     if (objectEdit?.phase === 'preview') return;
+    if (radiationDraft && !sameEditorSelection(radiationDraft.selection, editorSelection)) {
+        radiationDraft = null;
+        refreshLocationRadiationOverlay();
+    }
     window.dispatchEvent(new CustomEvent('location-editor-selection', {
         detail: getSelectedLocationEditorAsset(),
     }));
@@ -16285,6 +18165,7 @@ function cancelCurrentAssetResizeDrag() {
 function clearEditorSelection() {
     window.stopMapRotationHold?.();
     finishLocationRotationHold(false);
+    finishLocationScaleHold(false);
     if (editorSelection?.kind === 'lamp') applyLocationLighting();
     editorSelection = null;
     editorSelections = [];
@@ -16617,6 +18498,11 @@ export async function finishLocationBrushStroke(cancel = false) {
     } finally {
         if (objectEdit === context) objectEdit = null;
         if (currentLocationData === context.sceneData) {
+            if (change.cells.some(({before, after}) => before.radiation !== after.radiation
+                || !equal(before.objects, after.objects) && [before.objects, after.objects]
+                    .some(items => items?.some(asset => asset?.[ASSET_RADIATION])))) {
+                invalidateLocationRadiation();
+            }
             for (const event of context.events) event();
             editorHistory.setBusy(false);
         }
@@ -17227,11 +19113,86 @@ async function updateSelectedLocationAssetGroupImpl(transform) {
 }
 
 export async function scaleSelectedLocationAssets(grow) {
+    return applyLocationScale(grow ? 1.1 : 1 / 1.1);
+}
+
+function applyLocationScale(factor) {
     return updateSelectedLocationAssetGroup(asset => {
         if (!asset?.resizable) return null;
-        const dimensions = resizedUniformDimensions(asset.dimensions, grow ? 1.1 : 1 / 1.1, asset.kind);
+        const dimensions = resizedUniformDimensions(asset.dimensions, factor, asset.kind);
         return validAssetDimensions(dimensions, asset.kind) ? { dimensions } : null;
     });
+}
+
+function startLocationScaleHold(code, grow) {
+    if (editorHeldScale?.code === code || editorPaste || editorMoveMode || editorRotateMode || editorResizeMode) return;
+    if (editorHeldScale) finishLocationScaleHold(true);
+    const state = { code, identity: getLocationRotationContext(), scene, start: performance.now(), factor: grow ? 1.1 : 1 / 1.1 };
+    editorHeldScale = state;
+    // Предпросмотр строится один раз, а итоговый размер сохраняется одним действием.
+    state.ready = editorScaleSave.then(() => {
+        if (editorHeldScale !== state || state.identity !== getLocationRotationContext()) return;
+        const primary = editorSelection;
+        const entries = editorSelections.map(selection => {
+            editorSelection = selection;
+            return { selection, source:getEditorSource(selection), asset:getPrimaryLocationEditorAsset() };
+        });
+        editorSelection = primary;
+        if (entries.some(({source,asset}) => !source || !asset?.resizable)) {
+            finishLocationScaleHold(false);
+            showNotification('Один из выбранных объектов нельзя масштабировать', 'system');
+            return;
+        }
+        state.preview = createEditorGroupMovePreview(entries);
+        state.assets = entries.map(({asset,source}) => ({...asset, floor:source.type==='floor'}));
+        const sources = new Set(entries.map(({source}) => source));
+        state.hidden = [...locationObjectMeshes,...objectMeshes].filter(mesh => mesh.parent
+            && sources.has(mesh.userData.locationObject || mesh.userData.sourceObject)).map(mesh => [mesh,mesh.parent]);
+        for (const [mesh,parent] of state.hidden) parent.remove(mesh);
+        state.scene.add(state.preview);
+        const redraw = now => {
+            if (state.identity !== getLocationRotationContext()
+                || document.hidden || document.querySelector('dialog[open]')) {
+                finishLocationScaleHold(false);
+                return;
+            }
+            const magnitude = 1.1 ** (1 + Math.max(0,now-state.start-180)/125);
+            state.factor = grow ? magnitude : 1 / magnitude;
+            state.preview.children.forEach((mesh,index) => {
+                const asset = state.assets[index], base = asset.dimensions;
+                const next = resizedUniformDimensions(base,state.factor,asset.kind);
+                mesh.scale.set(next.width/base.width,next.height/base.height,next.depth/base.depth);
+                if (asset.floor) {
+                    const origin = mesh.userData.editorMoveOrigin;
+                    mesh.position.y = getTileHeight(Math.floor(origin.x), Math.floor(origin.z)) + origin.groundOffset
+                        - (next.height-base.height);
+                }
+            });
+            state.frame = requestAnimationFrame(redraw);
+        };
+        redraw(performance.now());
+    }).catch(error => {
+        if (editorHeldScale === state) finishLocationScaleHold(false);
+        showNotification(error.message || 'Не удалось показать масштабирование', 'system');
+    });
+}
+
+function finishLocationScaleHold(commit) {
+    const state = editorHeldScale;
+    if (!state) return false;
+    editorHeldScale = null;
+    if (state.frame != null) cancelAnimationFrame(state.frame);
+    if (state.preview) {
+        state.scene.remove(state.preview);
+        disposeLocationObject(state.preview);
+    }
+    if (state.scene === scene) for (const [mesh,parent] of state.hidden || []) {
+        if (!mesh.parent && (locationObjectMeshes.includes(mesh) || objectMeshes.includes(mesh))) parent.add(mesh);
+    }
+    if (commit) editorScaleSave = state.ready.then(() => {
+        if (state.identity === getLocationRotationContext()) return applyLocationScale(state.factor);
+    }).catch(error => showNotification(error.message || 'Не удалось изменить размер', 'system'));
+    return true;
 }
 
 export async function updateSelectedLocationAssetDetails(...args) {
@@ -17261,6 +19222,59 @@ export async function setSelectedLocationLock({locked,difficulty,jammed}) {
         updateLocationObject(updated);notifyEditorSelection();return true;
     });}catch(error){showNotification(error.message||'Не удалось сохранить замок','system');return false;}
 }
+
+function selectedRadiationSource(input) {
+    const asset = getSelectedEditorSource();
+    if (!asset || editorSelections.length !== 1 || editorSelection.kind === 'lamp') return null;
+    const base = baseAssetDimensions(asset.type, editorSelection.kind);
+    return { power: input.power, radius: input.radius, width: base.width, depth: base.depth };
+}
+
+export function previewSelectedLocationRadiation(input) {
+    const source = input && selectedRadiationSource(input);
+    if (!source && !radiationDraft) return;
+    radiationDraft = source ? { selection: { ...editorSelection }, level: locationViewLevel, source } : null;
+    refreshLocationRadiationOverlay();
+}
+
+export async function saveSelectedLocationRadiation(input) {
+    return runLocationObjectCommand(async () => {
+        const asset = getSelectedEditorSource();
+        if (!asset || editorSelections.length !== 1 || editorSelection.kind === 'lamp') return false;
+        const source = input && selectedRadiationSource(input);
+        if (source && (!Number.isFinite(source.power) || source.power < .1 || source.power > 10
+            || !Number.isInteger(source.radius) || source.radius < 0 || source.radius > 10)) return false;
+        const props = editorSelection.kind === 'structure' ? (asset.properties ??= {}) : asset;
+        if (source) props[ASSET_RADIATION] = source;
+        else delete props[ASSET_RADIATION];
+        return true;
+    });
+}
+export async function setSelectedLocationSurface(material, condition, tint) {
+    return runLocationObjectCommand(async () => {
+        const source = getSelectedEditorSource();
+        if (editorSelection?.kind !== 'structure' || editorSelections.length !== 1
+            || !source || !locationSurfaceOptions(source.type).length
+            || (material && !selectedLocationSurface(source.type, material))
+            || (condition && !SURFACE_STATES.some(([id]) => id === condition))) return false;
+        const surface = material ? selectedLocationSurface(source.type, material)
+            : visualAssetForLocationObject(source.type, source.properties);
+        if (tint && !locationSurfaceTint(surface, {surface_tint: tint})) return false;
+        try {
+            const object = await editorUpdateObject(window.currentLobbyId, source.id, {
+                properties: {surface_material: material || null, surface_state: condition || null, surface_state_manual: true,
+                    ...(tint !== undefined ? {surface_tint: tint || null} : {})},
+            });
+            updateLocationObject(object);
+            notifyEditorSelection();
+            return true;
+        } catch (error) {
+            showNotification(error.message || 'Не удалось сохранить параметры поверхности', 'error');
+            return false;
+        }
+    });
+}
+
 export async function setSelectedLocationCover({coverClass,maxHp,hp,protection}) {
     if (!window.isGM||editorSelections.length!==1||editorSelection?.kind!=='structure'
         ||!COVER_CLASS_DEFAULTS[coverClass]||![maxHp,hp,protection].every(Number.isInteger)
@@ -17282,7 +19296,7 @@ export async function setSelectedLocationCover({coverClass,maxHp,hp,protection})
     }
 }
 async function updateSelectedLocationAssetDetailsImpl({ x, z, height, elevation, intensity, distance,
-    color, wood_color, foliage_color, rotation, dimensions, roofType, buildingId, level, detachRoof } = {}) {
+    color, wood_color, foliage_color, rotation, dimensions, roofType, buildingId, level, detachRoof, openingInfill, tiltX, tiltZ } = {}) {
     const source = getSelectedEditorSource();
     if (!source || !currentLocationData) return false;
     if (!Number.isFinite(x) || !Number.isFinite(z)
@@ -17318,6 +19332,10 @@ async function updateSelectedLocationAssetDetailsImpl({ x, z, height, elevation,
         }
     }
     if (!Number.isFinite(rotation)) return false;
+    if ([tiltX,tiltZ].some(value=>value!==undefined&&(!Number.isFinite(value)||Math.abs(value)>180))) {
+        showNotification('Укажите наклон от −180° до 180°','system');
+        return false;
+    }
     if (editorSelection.kind === 'lamp') {
         const minimumHeight = lampDisplayLevel(source) * STOREY_HEIGHT;
         if (!Number.isFinite(height) || height < minimumHeight || height > minimumHeight + 10
@@ -17333,6 +19351,15 @@ async function updateSelectedLocationAssetDetailsImpl({ x, z, height, elevation,
     }
     if (editorSelection.kind === 'structure') {
         try {
+            const infill = openingHasInfill(source);
+            const openingPatch = typeof openingInfill === 'boolean' && infill !== null && openingInfill !== infill ? {
+                [source.type === 'door' ? 'has_door' : 'has_glass']: openingInfill,
+                is_open: !openingInfill,
+                ...(!openingInfill && properties.locked ? { locked: false } : {}),
+                ...(openingInfill && properties.visual_asset === 'opening' ? { visual_asset: null } : {}),
+                ...(openingInfill && Array.isArray(properties.interactions) && !properties.interactions.includes('toggle_door')
+                    ? { interactions: [...properties.interactions, 'toggle_door'] } : {}),
+            } : {};
             const object = await editorUpdateObject(window.currentLobbyId, source.id, {
                 tile_x: Math.floor(x), tile_y: Math.floor(z),
                 properties: {
@@ -17341,6 +19368,9 @@ async function updateSelectedLocationAssetDetailsImpl({ x, z, height, elevation,
                     rotation: bearingToObjectRotation(rotation),
                     elevation: elevation ?? (source.properties?.roof_section?Number(source.properties.elevation)||0:clampAssetElevation(source.properties?.elevation)),
                     ...colorPatch,
+                    ...openingPatch,
+                    ...(canTiltLocationObject(source)&&tiltX!==undefined&&Math.abs(THREE.MathUtils.degToRad(tiltX)-(Number(properties.tilt_x)||0))>.0001?{tilt_x:THREE.MathUtils.degToRad(tiltX)}:{}),
+                    ...(canTiltLocationObject(source)&&tiltZ!==undefined&&Math.abs(THREE.MathUtils.degToRad(tiltZ)-(Number(properties.tilt_z)||0))>.0001?{tilt_z:THREE.MathUtils.degToRad(tiltZ)}:{}),
                     ...(!asset?.colorChannels && color !== undefined && color.toLowerCase() !== `#${locationObjectMaterialColor(source).getHexString()}`
                         ? { color, material_color_exact: true } : {}),
                     ...(dimensions ? { dimensions } : {}),
@@ -17478,46 +19508,63 @@ async function generateSelectedLocationRoofImpl(settings) {
     const source=getSelectedEditorSource(),buildingId=structureBuildingId(source);
     if(roofEditPending||!buildingId||!window.isGM)return false;
     const epoch=houseSceneEpoch,locationId=currentLocationId,lobbyId=window.currentLobbyId;
+    const peers=(currentLocationData.objects||[]).filter(o=>structureBuildingId(o)===buildingId);
+    const generation=peers.find(o=>o.properties?.building_generation)?.properties.building_generation;
+    const previousMaterial = selectedLocationSurface('roof',source.properties?.surface_material)?.id
+        || generation?.materials?.roof || '';
     if(!settings) {
         const dialog=document.createElement('dialog');dialog.className='modal-content location-building-dialog';
         dialog.style.cssText='max-width:400px;padding:18px;background:#20251d;color:#e7e4ce;';
         dialog.innerHTML=`<form method="dialog" style="display:grid;gap:8px;"><strong>Крыша выбранного здания</strong>
             <label>Тип<select class="form-control" name="type"><option value="gable">Двускатная</option><option value="shed">Односкатная</option><option value="flat">Плоская</option></select></label>
+            ${buildingMaterialSelect('roof', 'Материал крыши', 'roofMaterial')}
             <label>Уклон, °<input class="form-control" name="pitch" type="number" min="0" max="60" value="25" required></label>
             <label>Направление<select class="form-control" name="direction"><option value="south">Юг / С–Ю</option><option value="north">Север / С–Ю</option><option value="east">Восток / В–З</option><option value="west">Запад / В–З</option></select></label>
-            <p>Будут заменены все секции кровли только этого здания. Стены, полы, мебель и остальные здания сохраняются. Ручные изменения существующих секций кровли будут удалены.</p>
+            <p>Крыша будет создана только над верхним этажом выбранного здания. Все прежние секции кровли этого здания и их ручные изменения будут заменены.</p>
+            <p>Для скатной крыши верхние стены будут подогнаны под скаты. Стены нижних этажей, полы, двери, окна, мебель и соседние здания сохраняются.</p>
             <button value="create">Подтвердить замену крыши</button><button value="cancel" formnovalidate>Отмена</button></form>`;
+        const form = dialog.querySelector('form');
+        form.elements.roofMaterial.value = previousMaterial;
         document.body.appendChild(dialog);
-        settings=await new Promise(resolve=>{dialog.addEventListener('close',()=>{const f=dialog.querySelector('form');resolve(dialog.returnValue==='create'?{type:f.elements.type.value,pitch:Number(f.elements.pitch.value),direction:f.elements.direction.value}:null);dialog.remove();},{once:true});dialog.showModal();});
+        settings=await new Promise(resolve=>{
+            dialog.addEventListener('close',()=>{
+                resolve(dialog.returnValue==='create'?{type:form.elements.type.value,pitch:Number(form.elements.pitch.value),
+                    direction:form.elements.direction.value,material:form.elements.roofMaterial.value}:null);
+                dialog.remove();
+            },{once:true});
+            dialog.showModal();
+        });
         if(!settings)return false;
     }
     if(epoch!==houseSceneEpoch)return false;
-    const peers=(currentLocationData.objects||[]).filter(o=>structureBuildingId(o)===buildingId);
-    const bodies=[];
-    for(const level of [...new Set(peers.filter(o=>o.type==='floor').map(structureLevel))].filter(l=>l>=0)) {
-        const floors=peers.filter(o=>o.type==='floor'&&structureLevel(o)===level);
-        const rects=[];
-        for(const f of floors) {
-            const p=structurePose(f);
-            if(Math.abs(Math.sin(2*p.angle))>.0001){showNotification('Сначала выровняйте корпуса по ортогональным осям. Наклонные в плане контуры не поддерживаются.','system');return false;}
-            const width=Math.abs(p.axis.x)*p.width+Math.abs(p.normal.x)*p.depth;
-            const depth=Math.abs(p.axis.z)*p.width+Math.abs(p.normal.z)*p.depth;
-            rects.push({x:p.x-width/2,z:p.z-depth/2,width,depth});
-        }
-        const plan=roofBodiesFromRects(rects,{...settings,level});if(plan.error){showNotification(plan.error,'system');return false;}
-        bodies.push(...plan.bodies.map((b,i)=>({...b,id:`level-${level}-${i}`})));
-    }
+    const footprint=upperRoofFootprints(peers);
+    if(footprint.error){showNotification(footprint.error,'system');return false;}
+    const roofBodies=roofBodiesFromRects(footprint.rects,{...settings,level:footprint.level});
+    if(roofBodies.error){showNotification(roofBodies.error,'system');return false;}
+    const bodies=roofBodies.bodies;
     const reference=Math.max(...peers.filter(o=>o.type==='floor').map(o=>getTileHeight(o.tile_x,o.tile_y)),0);
-    for(const body of bodies)for(const wall of peers.filter(o=>o.type==='wall'&&structureLevel(o)===body.level&&!o.properties?.roof_joint)) {
+    for(const body of bodies)for(const wall of peers.filter(o=>o.type==='wall'&&structureLevel(o)===body.level
+        && !o.properties?.roof_joint && !isInteriorPartition(o))) {
         const p=structurePose(wall);
         if(p.x>=body.x-.2&&p.x<=body.x+body.width+.2&&p.z>=body.z-.2&&p.z<=body.z+body.depth+.2) {
             body.eave=Math.max(body.eave,p.height+Number(wall.properties?.elevation||0)+getTileHeight(wall.tile_x,wall.tile_y)-reference,
                 ...(wall.properties?.roof_wall?.bodies||[]).filter(b=>b.level===body.level).map(b=>b.eave));
         }
     }
-    const plan=planEditableRoofs(peers,bodies,{buildingId,group:`roof-${Date.now()}`,condition:source.properties?.building_generation?.condition||'intact',groundHeight:getTileHeight});
+    const plan=planEditableRoofs(peers,bodies,{buildingId,group:`roof-${Date.now()}`,
+        condition:generation?.condition||'intact',seed:generation?.seed||buildingId,groundHeight:getTileHeight,
+        material:settings.material??previousMaterial});
     if(plan.error){showNotification(plan.error,'system');return false;}
-    for(const wall of peers.filter(o=>o.properties?.generated_floor_spec)) {
+    // Плоская кровля не должна заново формировать обычные стены. Старые
+    // профили скатов верхнего этажа сбрасываем при смене типа крыши.
+    if(settings.type==='flat')plan.walls=plan.walls.filter(({object})=>object.properties?.roof_wall?.bodies?.some(
+        b=>b.type!=='flat'||b.basePlane?.some(v=>Math.abs(v)>.000001)))
+        .map(({object})=>({object,properties:{roof_wall:null,roof_wall_geometry:[],roof_group:null,roof_ground_anchor:null,roof_ground_delta:null}}));
+    for (const object of peers) if (isInteriorPartition(object) && object.properties?.roof_wall) {
+        plan.walls.push({object,properties:{roof_wall:null,roof_wall_geometry:[],roof_group:null,roof_ground_anchor:null,roof_ground_delta:null}});
+    }
+    for(const wall of peers.filter(o=>o.properties?.generated_floor_spec
+        &&o.properties.generated_floor_spec.properties?.roof_enabled!==false)) {
         const spec=JSON.parse(JSON.stringify(wall.properties.generated_floor_spec));
         if(spec.type!=='floor'||!spec.properties)continue;
         spec.properties.roof_enabled=false;
@@ -17876,18 +19923,65 @@ async function placeSelectedLocationAssetImpl(x, z, client = null) {
 let locationSceneLoading = false;
 let finishInitialLocationState = null;
 
-function warmLocationFirstFrame() {
+function warmLocationFirstFrame(signal) {
     const lights = portableLightRenderer;
-    if (!lights) return;
-    Promise.resolve().then(() => {
-        if (lights === portableLightRenderer) return lights.warm(renderer, camera);
-    }).catch(error => console.warn('Не удалось подготовить шейдеры фонарей', error));
+    const fade = locationStoreyFade;
+    const contact = locationContactShadows;
+    const location = currentLocationData;
+    return Promise.resolve().then(async () => {
+        if (signal?.aborted || location !== currentLocationData || !renderer || renderer.isUnavailableRenderer) return;
+        let timeout, cancel, modelFrame = null, waitFinished = false;
+        const interrupted = new Promise(resolve => {
+            cancel = resolve;
+            // При неответившем ассете остаётся прежняя резервная модель персонажа.
+            timeout = setTimeout(resolve, 5000);
+            signal?.addEventListener('abort', cancel, { once: true });
+        });
+        try {
+            const modelsReady = Promise.allSettled(
+                [...characterModels.values()].map(entry => whenLocationModelReady(entry.model)));
+            await Promise.race([interrupted, modelsReady.then(() => new Promise(resolve => {
+                if (waitFinished) { resolve(); return; }
+                // Обычный кадр применяет позы, устройства и видимость новых частей рига.
+                modelFrame = requestAnimationFrame(resolve);
+            }))]);
+        } finally {
+            waitFinished = true;
+            if (modelFrame !== null) cancelAnimationFrame(modelFrame);
+            clearTimeout(timeout);
+            signal?.removeEventListener('abort', cancel);
+        }
+        if (signal?.aborted || location !== currentLocationData) return;
+        if (lights && lights === portableLightRenderer) {
+            await lights.warm(renderer, camera);
+            if (lights === portableLightRenderer) locationRenderBatches?.invalidateStaticInputs();
+        }
+        if (signal?.aborted || fade !== locationStoreyFade || location !== currentLocationData) return;
+        const source = [...characterModels.values()].find(entry => entry.humanAppearanceModel)?.model;
+        if (source && renderer.compileAsync) {
+            const preview = createDragPreviewGhost(source);
+            await renderer.compileAsync(preview, camera, scene);
+        }
+        if (signal?.aborted || fade !== locationStoreyFade || location !== currentLocationData || !fade) return;
+        const views = getLocationBuildingViews();
+        const upperStoreys = locationObjectMeshes.filter(mesh => {
+            const object = mesh.userData.locationObject;
+            if (!object) return false;
+            if (['roof','ceiling'].includes(object.type)) return true;
+            if (structureLevel(object) <= 0) return false;
+            const view = views.get(structureBuildingId(object)) || locationBuildingAt(mesh.position.x, mesh.position.z);
+            return view && view.maxLevel > view.minLevel;
+        });
+        await fade.warm(renderer, camera, scene, [...upperStoreys,...roofMeshes]);
+        if (signal?.aborted || fade !== locationStoreyFade || contact !== locationContactShadows || location !== currentLocationData) return;
+        // Первый полный проход эффекта выполняется под существующим экраном загрузки.
+        await contact?.prepare();
+    }).catch(error => console.warn('Не удалось подготовить шейдеры подлокации', error));
 }
 
 export function prepareInitialLocationFrame(signal, waitForCharacters) {
     if (!waitForCharacters || signal?.aborted) {
-        if (!signal?.aborted) warmLocationFirstFrame();
-        return Promise.resolve();
+        return signal?.aborted ? Promise.resolve() : warmLocationFirstFrame(signal);
     }
     return new Promise(resolve => {
         const finish = () => {
@@ -17895,7 +19989,10 @@ export function prepareInitialLocationFrame(signal, waitForCharacters) {
             signal?.removeEventListener('abort', finish);
             if (finishInitialLocationState === finish) {
                 finishInitialLocationState = null;
-                if (!signal?.aborted) warmLocationFirstFrame();
+                if (!signal?.aborted) {
+                    resolve(warmLocationFirstFrame(signal));
+                    return;
+                }
             }
             resolve();
         };
@@ -17914,24 +20011,38 @@ export function loadLocation(data) {
 
 export async function loadLocationInStages(data, { signal, onProgress } = {}) {
     const loadingScene = scene;
+    const textureLoad = new AbortController();
+    const cancelTexture = () => textureLoad.abort();
+    if (signal?.aborted) cancelTexture();
+    else signal?.addEventListener('abort', cancelTexture, { once: true });
     locationSceneLoading = true;
     try {
-        const stages = buildLocationStages(data);
+        const texture = { image: null };
+        texture.ready = prepareLocationTerrainPixelImage(data.tiles_data, 32, { signal: textureLoad.signal })
+            .then(image => { texture.image = image; });
+        const stages = buildLocationStages(data, true, texture);
         while (!signal?.aborted && scene === loadingScene) {
             const step = stages.next();
             if (step.done) return true;
-            onProgress?.(step.value);
+            const {ready, ...progress} = step.value;
+            onProgress?.(progress);
             // Allow the progress indicator to paint and the cancel button to receive input.
             await new Promise(resolve => requestAnimationFrame(() => setTimeout(resolve, 0)));
+            if (ready) await ready;
         }
         stages.return();
         return false;
     } finally {
+        cancelTexture();
+        signal?.removeEventListener('abort', cancelTexture);
         if (scene === loadingScene) { locationSceneLoading = false; window.dispatchEvent(new Event('map-surface-changed')); }
     }
 }
 
-function* buildLocationStages(data) {
+function* buildLocationStages(data, waitForTerrainRelief = false, texture = null) {
+    clearMovementPreview();
+    dragPreviewMaterial?.dispose();
+    dragPreviewMaterial = null;
     locationCrowFlight?.dispose();
     locationCrowFlight = null;
     portableLightRenderer?.dispose();portableLightRenderer=null;
@@ -17995,6 +20106,7 @@ function* buildLocationStages(data) {
     let hasSeasonalSurface = false;
     locationTerrainMaterials = createTerrainMaterialLayer(THREE, {
         winterTextureArray: renderer.capabilities?.isWebGL2 === true,
+        baseTextureArray: renderer.capabilities?.isWebGL2 === true,
         onSeasonalSurface() {
             hasSeasonalSurface = true;
             portableLightRenderer?.useSeasonalTerrain();
@@ -18019,6 +20131,7 @@ function* buildLocationStages(data) {
     clearAllCharacters();
     disposeSceneObjects(child => child.isLight || child === highlightBox || child === locationLightGroup
         || child.userData.locationWeather || child === locationDirectionalLight?.target);
+    pendingGrenadeMeshes.clear();
     clearUnusedLocationModels();
     grassDetailGroup = null;
     portableLightRenderer=createPortableLightRenderer(THREE,scene);portableLightRenderer.prepare();
@@ -18128,7 +20241,10 @@ function* buildLocationStages(data) {
     locationTileMesh.castShadow = false;
     locationTileMesh.receiveShadow = true;
     locationTileMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
-    locationTileMesh.userData.tileByInstance = [];
+    locationTileMesh.terrainTileSlots = createTerrainTileSlots(locationTileMesh);
+    waterTileMesh.terrainTileSlots = createTerrainTileSlots(waterTileMesh, [
+        waterBoxGeometry.getAttribute('waterSideMask'), waterBoxGeometry.getAttribute('waterCornerDrops'),
+    ]);
     for (let y = 0; y < gridHeight; y++) {
         for (let x = 0; x < gridWidth; x++) {
             const tile = data.tiles_data[y][x];
@@ -18144,12 +20260,14 @@ function* buildLocationStages(data) {
     tileCubes = [locationTileMesh, waterTileMesh];
     scene.add(locationTileMesh, waterTileMesh);
     markLoadStage('tileMeshesMs');
-    yield { percent: 40, detail: 'Собираем рельеф и текстуры.' };
+    yield { percent: 40, detail: 'Собираем рельеф и текстуры.', ready: texture?.ready };
     loadStageAt = performance.now();
     rebuildSmoothTerrainMesh();
-    rebuildLocationTerrainSurface();
+    const preparedImage = texture?.image?.matches(data.tiles_data) ? texture.image : null;
+    rebuildLocationTerrainSurface(false, false, preparedImage);
+    if (texture) texture.image = null;
     const reliefLocation = currentLocationData;
-    void loadLocalTerrainRelief(TERRAIN_MATERIALS).then(loaded => {
+    const terrainReliefReady = loadLocalTerrainRelief(TERRAIN_MATERIALS).then(loaded => {
         if (loaded && currentLocationData === reliefLocation) queueTerrainRefresh([], { surface: true });
     });
     const terrainWorkMs = performance.now() - loadStageAt;
@@ -18177,6 +20295,7 @@ function* buildLocationStages(data) {
         data.objects.forEach(object => addLocationObjectMesh(object, false));
     }
     rebuildLocationRoofs();
+    if (Number(combatState?.location_id) === Number(data.id)) syncPendingGrenadeVisuals(combatState);
     markLoadStage('objectsAndRoofsMs');
     yield { percent: 80, detail: 'Настраиваем освещение.' };
     loadStageAt = performance.now();
@@ -18207,7 +20326,11 @@ function* buildLocationStages(data) {
         locationLoadTrace.loadMs = +Object.values(locationLoadTrace.stages).reduce((sum, ms) => sum + ms, 0).toFixed(1);
         locationLoadTrace.loadedAt = performance.now();
     }
-    yield { percent: 88, detail: 'Подготавливаем освещение.' };
+    yield { percent: 88, detail: 'Подготавливаем освещение.', ready: waitForTerrainRelief ? terrainReliefReady : null };
+    // Готовим дождь по окончательным высотам. Финишная загрузка рельефа
+    // иначе сбросит кэш и перенесёт расчёт на первый кадр ливня.
+    if (waitForTerrainRelief) flushPendingTerrainRefresh();
+    if (!renderer.isUnavailableRenderer) locationWeather?.warm(terrainSurfaceMesh?.geometry);
     let skyFloor = 0;
     for (const row of data.tiles_data) {
         for (const tile of row) skyFloor = Math.max(skyFloor, Number(tile.height) || 0);
@@ -18270,11 +20393,11 @@ function refreshTerrainFoundation() {
     return true;
 }
 
-function terrainEditTouchesWater(changed) {
+function terrainEditTouchesWater(changed, radius = 1) {
     const tiles = currentLocationData.tiles_data;
     return changed.some(({ x, z }) => {
-        for (let dz = -1; dz <= 1; dz++) {
-            for (let dx = -1; dx <= 1; dx++) {
+        for (let dz = -radius; dz <= radius; dz++) {
+            for (let dx = -radius; dx <= radius; dx++) {
                 if (['water', 'shallow_water'].includes(tiles[z + dz]?.[x + dx]?.terrain)) return true;
             }
         }
@@ -18558,7 +20681,7 @@ function createLocationGroundMaterial(polygonOffset = false) {
     return material;
 }
 
-function rebuildLocationTerrainSurface(preserveTexture = false, reuseMaterial = false) {
+function rebuildLocationTerrainSurface(preserveTexture = false, reuseMaterial = false, preparedImage = null) {
     updateRoofVisibility.lastState = null;
     const reusableMesh = preserveTexture && reuseMaterial ? terrainSurfaceMesh : null;
     if (terrainSurfaceMesh && !reusableMesh) {
@@ -18577,7 +20700,7 @@ function rebuildLocationTerrainSurface(preserveTexture = false, reuseMaterial = 
     const width = currentLocationData.grid_width;
     const height = currentLocationData.grid_height;
     if (!terrainSurfaceTexture) {
-        const image = createLocationTerrainPixels(tiles, 32, true);
+        const image = preparedImage || createLocationTerrainPixels(tiles, 32, true);
         const isPowerOfTwo = value => value > 0 && (value & (value - 1)) === 0;
         const terrainMipmaps = renderer.capabilities?.isWebGL2
             || (isPowerOfTwo(image.width) && isPowerOfTwo(image.height));
@@ -18751,9 +20874,14 @@ function rebuildWaterDetailGroup() {
     waterDetailGroup = createWaterDetailGroup(THREE, tiles, waterRegions, settings?.natural_detail, {
         addModels: addNaturalSwampModels,
         shallowLevel: (x, z) => getHeight(x, z) + SHALLOW_WATER_OFFSET,
+        groundHeight: createTerrainSurfaceHeightSampler(tiles, {
+            rendered: true, limitRelief: locationGroundReliefLimit(),
+        }),
+        bankGeometries: [waterBankMesh?.geometry, sandBankMesh?.geometry],
         surfaceGeometry: waterSurfaceMesh?.geometry,
         compactPools: waterSurfaceMesh?.userData.compactPools,
     });
+    waterDetailGroup.name = 'location-water-detail';
     attachStaticLightFieldToRoot(waterDetailGroup, 0);
     scene.add(waterDetailGroup);
 }
@@ -18775,8 +20903,16 @@ function addNaturalSwampModels(parent, id, placements, pose) {
         }
         const dummy = new THREE.Object3D(), matrix = new THREE.Matrix4();
         const tint = new THREE.Color();
+        const correctedMaterials = new Set();
         model.traverse(part => {
             if (!part.isMesh) return;
+            if (asset.visual.encodeSRGBOutput || asset.visual.colorGain) {
+                for (const material of [].concat(part.material)) {
+                    if (correctedMaterials.has(material)) continue;
+                    correctedMaterials.add(material);
+                    applyImportedLocationMaterialFinish(material, asset.visual);
+                }
+            }
             for (const area of byArea.values()) {
                 const mesh = new THREE.InstancedMesh(part.geometry, part.material, area.length);
                 area.forEach((item, index) => {
@@ -18794,7 +20930,7 @@ function addNaturalSwampModels(parent, id, placements, pose) {
         });
         attachStaticLightFieldToRoot(root, 0);
         locationWaterReflection?.invalidate();
-    }, error => console.warn('Не удалось загрузить модель болотного декора', error));
+    }, error => console.warn('Не удалось загрузить модель природного декора', id, error));
 }
 
 export function getLocationGrassDiagnostics() {
@@ -18988,10 +21124,18 @@ function rebuildGrassDetailMesh(changedTiles = null) {
     }
 }
 
-function updateTileInstance(instanceId, x, z, tile) {
-    const height = getTileHeight(x, z);
+function updateTileInstance(cell, x, z, tile) {
     const isWater = tile.terrain === 'water';
+    const activeMesh = isWater ? waterTileMesh : locationTileMesh;
+    const inactiveMesh = isWater ? locationTileMesh : waterTileMesh;
+    inactiveMesh.terrainTileSlots.remove(cell);
     const isSmooth = isSmoothTerrainTile(currentLocationData.tiles_data, x, z);
+    if (isSmooth) {
+        activeMesh.terrainTileSlots.remove(cell);
+        return;
+    }
+    const slot = activeMesh.terrainTileSlots.add(cell, x, z);
+    const height = getTileHeight(x, z);
     const waterKind = waterRegions.get(`${x},${z}`) || 'grass';
     const renderedHeight = isWater
         ? Math.max(0.05, waterLevelForTile(tile, waterKind) - 0.01)
@@ -19000,26 +21144,20 @@ function updateTileInstance(instanceId, x, z, tile) {
         isWater ? renderedHeight / 2 : (height + terrainFoundationY) / 2, z + 0.5);
     tileInstanceTransform.scale.set(1, renderedHeight, 1);
     tileInstanceTransform.updateMatrix();
-    const activeMesh = isWater ? waterTileMesh : locationTileMesh;
-    const inactiveMesh = isWater ? locationTileMesh : waterTileMesh;
-    waterTileMesh.geometry.getAttribute('waterSideMask').setX(instanceId,
-        waterExposedSideMask(currentLocationData.tiles_data, x, z, true));
     if (isWater) {
+        waterTileMesh.geometry.getAttribute('waterSideMask').setX(slot,
+            waterExposedSideMask(currentLocationData.tiles_data, x, z, true));
         const drops = waterSideCornerDrops(currentLocationData.tiles_data,
             x, z, waterRegions, renderedHeight);
-        waterTileMesh.geometry.getAttribute('waterCornerDrops').setXYZW(instanceId, ...drops);
+        waterTileMesh.geometry.getAttribute('waterCornerDrops').setXYZW(slot, ...drops);
     }
-    if (!isSmooth) activeMesh.setMatrixAt(instanceId, tileInstanceTransform.matrix);
+    activeMesh.setMatrixAt(slot, tileInstanceTransform.matrix);
+    activeMesh.boundingBox = null;
+    activeMesh.boundingSphere = null;
     const color = new THREE.Color(isWater ? WATER_SIDE_COLORS[waterKind]
         : terrainColors[tile.terrain] || 0x3a5f0b);
     if (!isWater) color.multiplyScalar(darknessFactorAt(x, z));
-    activeMesh.setColorAt(instanceId, color);
-    tileInstanceTransform.scale.set(0, 0, 0);
-    tileInstanceTransform.updateMatrix();
-    inactiveMesh.setMatrixAt(instanceId, tileInstanceTransform.matrix);
-    if (isSmooth) activeMesh.setMatrixAt(instanceId, tileInstanceTransform.matrix);
-    activeMesh.userData.tileByInstance ??= [];
-    activeMesh.userData.tileByInstance[instanceId] = { x, z };
+    activeMesh.setColorAt(slot, color);
 }
 
 function rebuildTileObjects(tileX, tileZ) {
@@ -19141,6 +21279,7 @@ export function applyLocationTilesUpdate(locationId, updates) {
     let waterDetailChanged = false;
     let lightChanged = false;
     let movementSurfaceChanged = false;
+    let radiationChanged = false;
     const changed = [];
     for (const upd of updates) {
         let tile = currentLocationData.tiles_data[upd.z][upd.x];
@@ -19162,6 +21301,9 @@ export function applyLocationTilesUpdate(locationId, updates) {
         const previousHeight = getTileHeight(upd.x, upd.z);
         const objectsChanged = (upd.state !== undefined || upd.objects !== undefined)
             && !equal(tile.objects || [], (upd.state ? upd.state.objects : upd.objects) || []);
+        radiationChanged ||= ((upd.state?.radiation ?? upd.radiation ?? tile.radiation) !== tile.radiation)
+            || objectsChanged && [previousObjects, upd.state?.objects ?? upd.objects]
+                .some(items => items?.some(asset => asset?.[ASSET_RADIATION]));
         if (objectsChanged && (
             tile.objects?.some(obj => ['campfire', 'anomaly'].includes(obj.type))
             || (upd.state?.objects || upd.objects)?.some(obj => ['campfire', 'anomaly'].includes(obj.type))
@@ -19205,6 +21347,7 @@ export function applyLocationTilesUpdate(locationId, updates) {
         if (movementSurfaceChanged) invalidateMovementMapCache();
         return;
     }
+    if (radiationChanged || heightChanged && radiationOverlay) invalidateLocationRadiation();
     for(const {x,z} of changed)locationWaterProfiles?.updateRegion(x,z);
     const foundationChanged = refreshTerrainFoundation();
     const tilesNeedSmooth = updateTileCubes(changed);
@@ -19217,7 +21360,7 @@ export function applyLocationTilesUpdate(locationId, updates) {
         water: (heightChanged || waterTopologyChanged || waterShoreChanged) &&
             (waterTopologyChanged || (waterShoreChanged && waterSurfaceMesh?.geometry.hasAttribute('waterDepth'))
                 || terrainEditTouchesWater(changed)),
-        waterDetail: waterDetailChanged,
+        waterDetail: waterDetailChanged || (terrainChanged && terrainEditTouchesWater(changed, WATER_CONTEXT_RADIUS)),
         grid: heightChanged || waterTopologyChanged,
         // Slope probes can cross onto a neighboring water tile as well as land.
         grass: terrainChanged || grassSubtypeChanged || heightChanged,
@@ -19477,6 +21620,7 @@ export function applyLocationBrush(centerX, centerZ, updates, radius) {
         water: (heightChanged || waterTopologyChanged || waterShoreChanged) &&
             (waterTopologyChanged || (waterShoreChanged && waterSurfaceMesh?.geometry.hasAttribute('waterDepth'))
                 || terrainEditTouchesWater(changed)),
+        waterDetail: terrainChanged && terrainEditTouchesWater(changed, WATER_CONTEXT_RADIUS),
         grid: heightChanged || waterTopologyChanged,
         grass: terrainChanged || grassSubtypeChanged || heightChanged,
         roofs: heightChanged && terrainEditTouchesRoof(changed),
@@ -19596,20 +21740,31 @@ function setupCharacterDragging() {
         else if (canvas.style.cursor === 'grab') canvas.style.cursor = 'default';
     }
 
+    let characterHoverPointer = null;
+    recheckLocationHover = () => {
+        if (!characterHoverPointer || isDraggingCharacter || locationCameraKeys.size) return;
+        const { x, y } = characterHoverPointer;
+        const obj = getCharacterAtScreen(x, y, true);
+        setHoveredCharacter(obj?.userData.characterId ?? null);
+    };
+
     const onMouseMove = (e) => {
+        if((e.buttons&6)||locationCameraKeys.size){cancelLocationHover?.();return;}
+        if (window.locationScoutView) return;
         if (pendingCharacterPlacement?.gmRelocation || pendingCombatAction?.trapTarget) return;
         if(pendingStationPlacement){updateStationPreview(e.clientX,e.clientY);return;}
         if (pendingFacingSelection) {
             updateFacingPreview(e.clientX, e.clientY);
             return;
         }
-        if (!isDraggingCharacter) {
-            const obj = getCharacterAtScreen(e.clientX, e.clientY, true);
-            setHoveredCharacter(obj?.userData.characterId ?? null);
-        }
-
-        if (armedMoveCharacterId && !isDraggingCharacter) {
-            updateMovementPreview(e.clientX, e.clientY);
+        if (isDraggingCharacter) return;
+        if (armedMoveCharacterId) {
+            cancelLocationHover?.();
+            navigationPointer = { x: e.clientX, y: e.clientY };
+            scheduleMovementPreview();
+        } else if (!firstPersonView) {
+            characterHoverPointer = { x: e.clientX, y: e.clientY };
+            recheckLocationHover();
         }
         if (pendingCombatAction) {
             updateAttackPreview(e.clientX, e.clientY);
@@ -19648,13 +21803,12 @@ function setupCharacterDragging() {
                 if (structureHoverLastObjectId !== structure.id) {
                     structureHoverLastObjectId = structure.id;
                 }
-                const entries = getStructureActions(structure)
-                    .filter((actionKey) => isStructureActionAllowed(structure, actionKey, pendingStructureAction.actorCharacterId));
+                const entries = getStructureMenuEntries(structure);
                 if (entries.length > 0) {
                     hoveredStructureObjectId = structure.id;
                     canvas.style.cursor = 'pointer';
                     if (structureActionMenuState?.objectId !== structure.id) {
-                        showStructureActionMenu(e.clientX, e.clientY, structure);
+                        showStructureActionMenu(e.clientX, e.clientY, structure, entries);
                     }
                 } else {
                     hoveredStructureObjectId = null;
@@ -19668,16 +21822,32 @@ function setupCharacterDragging() {
             }
         }
     };
-    const onMouseMoveProfiled = (event) => {
+    const runMouseMove = event => {
         const profile = locationPointerProfile;
         if (!profile) return onMouseMove(event);
-        profile.count('canvasMouseEvents');
         return profile.measure('characterHandlerMs', () => onMouseMove(event));
+    };
+    const hover = createFrameHover(runMouseMove,{busy:()=>!locationActive||document.hidden
+        ||locationCameraKeys.size>0||isDraggingCharacter});
+    cancelLocationHover?.();
+    cancelLocationHover=()=>{
+        hover.clear();
+        characterHoverPointer = null;
+        setHoveredCharacter(null);
+    };
+    const onMouseMoveProfiled = event => {
+        locationPointerProfile?.count('canvasMouseEvents');
+        if((event.buttons&6)||locationCameraKeys.size){cancelLocationHover();return;}
+        if(!pendingCharacterPlacement&&!pendingCombatAction&&!pendingStationPlacement&&!pendingFacingSelection
+            &&!armedMoveCharacterId&&!pendingObjectMoveId&&!pendingStructureAction&&!isDraggingCharacter){
+            hover.push(event);return;
+        }
+        hover.clear();runMouseMove(event);
     };
     canvas.addEventListener('mousemove', onMouseMoveProfiled);
     handlers.canvas.mousemove = onMouseMoveProfiled;
     handlers.canvas.mouseleave = (event) => {
-        setHoveredCharacter(null);
+        cancelLocationHover();
         if (!structureActionMenu?.contains(event.relatedTarget)) clearTerrainClimbTarget();
     };
     canvas.addEventListener('mouseleave', handlers.canvas.mouseleave);
@@ -19781,7 +21951,7 @@ function setupCharacterDragging() {
             if (canInteractWithCharacter(pendingStructureAction.actorCharacterId, charId)) {
                 showCharacterInteractionMenu(e.clientX, e.clientY, charId);
             } else {
-                showNotification('Взаимодействовать можно с соседним персонажем', 'system');
+                showNotification('Для взаимодействия подойдите на расстояние до 2 м на том же этаже', 'system');
             }
             return;
         }
@@ -19815,6 +21985,8 @@ function setupCharacterDragging() {
             startZ: entry.posY,
             startFloor: entry.floorLevel || 0,
             planeY,
+            storeys: hasStoreyNavigation(),
+            simplePreview: combatState?.status !== 'active',
             destination: null,
         };
         clearMovementPreview();
@@ -19829,33 +22001,36 @@ function setupCharacterDragging() {
     canvas.addEventListener('pointerdown', onPointerDown);
     handlers.canvas.charPointerDown = onPointerDown;
 
-    // pointermove - перемещение
-    const onPointerMove = (e) => {
-        if (!isDraggingCharacter || !dragCharacter) return;
+    const updateDragPreview = (clientX, clientY) => {
         const entry = characterModels.get(dragCharacter.characterId);
         if (!entry) return;
-        e.preventDefault();
-        const rect = canvas.getBoundingClientRect();
-        mouse.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
-        mouse.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
-        raycaster.setFromCamera(mouse, camera);
-        const plane = new THREE.Plane(new THREE.Vector3(0, 1, 0), -dragCharacter.planeY);
-        const intersectPoint = new THREE.Vector3();
-        if (!raycaster.ray.intersectPlane(plane, intersectPoint)) return;
-        const hit = hasStoreyNavigation() ? getMovementPointerPoint(e.clientX, e.clientY, entry) : null;
-        const point = hit || intersectPoint;
+        const { storeys, simplePreview } = dragCharacter;
+        const point = storeys ? getMovementPointerPoint(clientX, clientY, entry)
+            : getPointerWorldPoint(clientX, clientY, dragCharacter.planeY);
+        if (!point) return;
         const { x, y } = movementPointerPosition({ x: point.x + dragCharacter.offsetX, z: point.z + dragCharacter.offsetZ });
-        const level = hit ? movementTargetLevel : dragCharacter.startFloor;
+        const level = storeys ? movementTargetLevel : dragCharacter.startFloor;
         if (x === dragCharacter.startX && y === dragCharacter.startZ && level === dragCharacter.startFloor) {
             dragCharacter.destination = null;
             if (movementPreviewGhost) movementPreviewGhost.visible = false;
             return;
         }
         dragCharacter.destination = { x, y, floor_level: level };
-        const height = hit?.y ?? getTileHeight(x, y) + level * STOREY_HEIGHT;
-        const preview = ensureMovementPreviewGhost(entry.model);
+        const height = storeys ? point.y : getTileHeight(x, y) + level * STOREY_HEIGHT;
+        const preview = ensureMovementPreviewGhost(entry.model, simplePreview);
         preview.visible = true;
         preview.position.set(x + .5, height, y + .5);
+    };
+    const onPointerMove = (e) => {
+        const drag = dragCharacter;
+        if (!isDraggingCharacter || !drag) return;
+        e.preventDefault();
+        drag.pointer = { x: e.clientX, y: e.clientY };
+        if (drag.frame != null) return;
+        drag.frame = requestAnimationFrame(() => {
+            drag.frame = null;
+            if (dragCharacter === drag) updateDragPreview(drag.pointer.x, drag.pointer.y);
+        });
     };
     canvas.addEventListener('pointermove', onPointerMove);
     handlers.canvas.charPointerMove = onPointerMove;
@@ -19867,6 +22042,11 @@ function setupCharacterDragging() {
             return;
         }
         e.preventDefault();
+        if (dragCharacter.frame != null) cancelAnimationFrame(dragCharacter.frame);
+        if (!cancelled && dragCharacter.pointer
+            && (dragCharacter.frame != null || e.clientX !== dragCharacter.pointer.x || e.clientY !== dragCharacter.pointer.y)) {
+            updateDragPreview(e.clientX, e.clientY);
+        }
         const { characterId, startX, startZ, startFloor, destination } = dragCharacter;
         const entry = characterModels.get(characterId);
         if (!cancelled && destination && entry?.posX === startX && entry.posY === startZ && (entry.floorLevel || 0) === startFloor) {
@@ -19957,7 +22137,7 @@ function setupCharacterDragging() {
             }
             return;
         }
-        if (pendingStructureAction && combatState?.status === 'active') {
+        if (pendingStructureAction) {
             showStructureActionMenu(e.clientX, e.clientY, locationObject.userData.locationObject);
             return;
         }
@@ -19973,6 +22153,10 @@ function setupCharacterDragging() {
     const onKeyDown = (e) => {
         if (e.target?.isContentEditable || isKeyboardInputTarget(e.target)
             || Array.from(document.querySelectorAll('.modal')).some(modal => modal.getClientRects().length)) return;
+        if (e.key === 'Escape' && finishLocationScaleHold(false)) {
+            e.preventDefault(); e.stopImmediatePropagation();
+            return;
+        }
         if(pendingStationPlacement && e.code === 'Escape') {
             e.preventDefault();e.stopImmediatePropagation();
             if(!pendingStationPlacement.busy)clearStationPlacement();
@@ -20002,14 +22186,14 @@ function setupCharacterDragging() {
             && !isKeyboardInputTarget(e.target) && !e.altKey && !e.ctrlKey && !e.metaKey
             && !Array.from(document.querySelectorAll('.modal')).some(modal => modal.getClientRects().length)) {
             const scaleUp = e.code === 'NumpadAdd' || e.code === 'Equal' || e.key === '+' || e.key === '=';
-            const scaleDown = e.code === 'NumpadSubtract' || e.key === '-';
+            const scaleDown = ['Minus','NumpadSubtract'].includes(e.code) || e.key === '-';
             if (e.code === 'KeyH' || e.code === 'Delete' || scaleUp || scaleDown) {
                 e.preventDefault();
                 e.stopImmediatePropagation();
                 if (e.repeat) return;
                 if (e.code === 'KeyH') toggleSelectedLocationAssetsHidden();
                 else if (e.code === 'Delete') deleteSelectedLocationAsset();
-                else scaleSelectedLocationAssets(scaleUp);
+                else startLocationScaleHold(e.code, scaleUp);
                 return;
             }
         }
@@ -20124,6 +22308,7 @@ function setupCharacterDragging() {
     document.addEventListener('keydown', onKeyDown);
     handlers.document.keydown = onKeyDown;
     const onKeyUp = (e) => {
+        if (editorHeldScale?.code === e.code) finishLocationScaleHold(true);
         if (['KeyW', 'KeyA', 'KeyS', 'KeyD'].includes(e.code)) locationCameraKeys.delete(e.code);
         if (editorRotateMode && editorGroupRotatePivot
             && ['ControlLeft', 'ControlRight'].includes(e.code) && editorGroupRotateWithPivot) {
@@ -20132,7 +22317,9 @@ function setupCharacterDragging() {
         }
     };
     const onWindowBlur = () => {
+        finishLocationScaleHold(false);
         locationCameraKeys.clear();
+        cancelLocationHover?.();
         if (editorRotateMode && editorGroupRotateWithPivot) {
             editorGroupRotateWithPivot = false;
             updateBuildPreview();
@@ -20208,6 +22395,7 @@ export function setupLocationEditing() {
 
     const onPointerMove = (e) => {
         if (!locationActive) return;
+        if (isDraggingCharacter) return;
         if(e.buttons&2)return;
         if (pendingCharacterPlacement?.gmRelocation) {
             pendingCharacterPlacement.previewPointer = { x:e.clientX, y:e.clientY, overCanvas:e.target===canvas };
@@ -20275,7 +22463,7 @@ export function setupLocationEditing() {
                 Высота: ${tile.height}<br>
                 ${window.locationEditorTool==='terrain'&&terrainBrushMode()!=='terrain'&&locationViewLevel===0
                     ? `Проходимость: ${tile.difficult_surface===true?'×2 вручную':tile.difficult_surface===false?'×1 вручную':'автоматически'}<br>` : ''}
-                ${radiationTooltipLine(tile.radiation)}
+                ${locationTileRadiationLine(tile.radiation, x, z)}
             `;
             locInfo.style.display = 'block';
             if (houseDrawStart && houseDrawPointerId === e.pointerId) {
@@ -20334,6 +22522,7 @@ export function setupLocationEditing() {
     const onPointerDown = (e) => {
         if(window.locationScoutView)return;
         if (!locationActive) return;
+        finishLocationScaleHold(false);
         if (document.activeElement?.closest?.('#location-floor-menu')) document.activeElement.blur();
         if (e.button !== 0) return;
         if (e.target !== canvas) return;
@@ -21064,6 +23253,7 @@ export function setLocationEditMode(enabled) {
     });
     if (fogIsActive()) applyFogOfWar();
     if (darknessEditorOverlay) darknessEditorOverlay.visible = darknessOverlayRequested && enabled;
+    refreshLocationRadiationOverlay();
     if (!enabled) {
         houseShellDialog?.close();
         clearBuildingShellPreview();
@@ -21080,8 +23270,11 @@ export function setLocationEditMode(enabled) {
         const tile = currentLocationData.tiles_data[z]?.[x];
         if (tile) updateHighlight(x, z, tile.height);
     }
-    const btn = document.getElementById('edit-toggle');
-    if (btn) btn.style.background = enabled ? '#4a6fa5' : '';
+    const btn = document.getElementById('edit-location-btn');
+    if (btn) {
+        btn.style.background = enabled ? '#4a6fa5' : '#465261';
+        btn.setAttribute('aria-pressed', String(enabled));
+    }
     const locCheckbox = document.getElementById('loc-edit-toggle-checkbox');
     if (locCheckbox) locCheckbox.checked = enabled;
     document.getElementById('panel-tools')?.classList.toggle('location-editor-idle', !enabled);
@@ -21192,12 +23385,12 @@ export function setLocationBrushObjectScale(scale) {
     if (span) span.textContent = brushObjectScale.toFixed(2);
 }
 export function setLocationBrushObjectRotation(rot, refreshPreview = true) {
-    const degrees = parseInt(rot, 10) || 0;
-    brushObjectRotation = ((degrees % 360) + 360) % 360;
+    const degrees = Number(rot);
+    brushObjectRotation = Number.isFinite(degrees) ? normalizedBearing(degrees) : 0;
     const input = document.getElementById('loc-obj-rotation');
     if (input) input.value = String(brushObjectRotation);
     const span = document.getElementById('loc-obj-rotation-value');
-    if (span) span.textContent = brushObjectRotation + '°';
+    if (span) span.textContent = `${Number(brushObjectRotation.toFixed(3))}°`;
     syncLocationPlacementAngle();
     if (refreshPreview) updateBuildPreview();
 }
@@ -21212,34 +23405,6 @@ export function updateHighlightByCoords(x, z) {
     if (tile) updateHighlight(x, z, tile.height);
 }
 
-export function addDeleteLocationButton(callback) {
-    let btn = document.getElementById('delete-location-btn');
-    if (btn) btn.remove();
-    btn = document.createElement('button');
-    btn.id = 'delete-location-btn';
-    btn.textContent = '🗑️';
-    btn.style.position = 'absolute';
-    btn.style.top = '20px';
-    btn.style.right = '165px';
-    btn.style.zIndex = '20';
-    btn.style.background = '#dc3545';
-    btn.style.color = 'white';
-    btn.style.border = 'none';
-    btn.style.padding = '8px 12px';
-    btn.style.borderRadius = '8px';
-    btn.style.cursor = 'pointer';
-    btn.style.fontSize = '18px';
-    btn.style.lineHeight = '1';
-    btn.style.display = 'block';
-    btn.title = 'Удалить локацию';
-    btn.onclick = callback;
-    document.getElementById('location-container').appendChild(btn);
-    return btn;
-}
-export function setDeleteButtonVisible(visible) {
-    const btn = document.getElementById('delete-location-btn');
-    if (btn) btn.style.display = visible ? 'block' : 'none';
-}
 export function addEditLocationButton(callback) {
     let btn = document.getElementById('edit-location-btn');
     if (btn) btn.remove();
@@ -21248,9 +23413,9 @@ export function addEditLocationButton(callback) {
     btn.textContent = '✏️';
     btn.style.position = 'absolute';
     btn.style.top = '20px';
-    btn.style.right = '218px';
+    btn.style.right = '168px';
     btn.style.zIndex = '20';
-    btn.style.background = '#4a6fa5';
+    btn.style.background = '#465261';
     btn.style.color = 'white';
     btn.style.border = 'none';
     btn.style.padding = '8px 12px';
@@ -21259,16 +23424,15 @@ export function addEditLocationButton(callback) {
     btn.style.fontSize = '18px';
     btn.style.lineHeight = '1';
     btn.style.display = 'block';
-    btn.title = 'Редактировать локацию';
+    btn.title = 'Редактор карты';
+    btn.setAttribute('aria-label', btn.title);
+    btn.setAttribute('aria-controls', 'panel-tools');
+    btn.setAttribute('aria-pressed', 'false');
+    btn.type = 'button';
     btn.onclick = callback;
     document.getElementById('location-container').appendChild(btn);
     return btn;
 }
-export function setEditButtonVisible(visible) {
-    const btn = document.getElementById('edit-location-btn');
-    if (btn) btn.style.display = visible ? 'block' : 'none';
-}
-
 function getLocationViewToggleGroup() {
     let group = document.getElementById('location-view-toggle-group');
     if (!group) {
@@ -21279,12 +23443,120 @@ function getLocationViewToggleGroup() {
     group.style.position = 'absolute';
     group.style.top = '20px';
     const exitWidth = document.getElementById('exit-location-btn')?.getBoundingClientRect().width || 129;
-    group.style.right = window.isGM ? '271px' : `${Math.ceil(exitWidth) + 28}px`;
+    group.style.right = `${Math.ceil(exitWidth) + (window.isGM ? 78 : 28)}px`;
     group.style.zIndex = '20';
     group.style.display = 'flex';
     group.style.alignItems = 'center';
     group.style.gap = '8px';
     return group;
+}
+
+function getLocationCreatureRoster() {
+    if (window.locationScoutView) return [];
+    const entries = [...characterModels.values()];
+    if (window.isGM) return entries;
+    if (!getCurrentUserId()) return [];
+    const sources = getFogVisionSources().filter(entry => !entry.gmHidden);
+    return entries.filter(entry => isCharacterVisibleToPlayer(entry, sources, false));
+}
+
+export function addLocationCreatureRoster() {
+    locationCreatureRoster?.destroy();
+    locationCreatureRoster = null;
+    if (window.locationScoutView) return;
+    const group = getLocationViewToggleGroup();
+    const launcher = document.createElement('button');
+    launcher.type = 'button';
+    launcher.className = 'menu-item location-room-control';
+    launcher.textContent = 'Существа';
+    launcher.setAttribute('aria-haspopup', 'dialog');
+    launcher.setAttribute('aria-controls', 'location-creature-roster');
+    launcher.setAttribute('aria-expanded', 'false');
+
+    const dialog = document.createElement('dialog');
+    dialog.id = 'location-creature-roster';
+    dialog.className = 'modal-content location-creature-roster';
+    dialog.setAttribute('aria-labelledby', 'location-creature-roster-title');
+    dialog.innerHTML = `
+        <header>
+            <h2 id="location-creature-roster-title">Существа на локации</h2>
+            <button type="button" class="location-room-close" aria-label="Закрыть список существ" autofocus>×</button>
+        </header>
+        <ul></ul>
+        <p role="status" hidden>Видимых существ нет.</p>`;
+    const list = dialog.querySelector('ul');
+    const empty = dialog.querySelector('p');
+    const close = dialog.querySelector('header button');
+    let rendered = '';
+
+    function refresh() {
+        if (!dialog.open) return;
+        const rows = getLocationCreatureRoster().map(entry => {
+            const level = entry.renderFloorLevel ?? entry.floorLevel ?? 0;
+            const details = [level === 0 ? 'Наземный этаж' : `Этаж ${level}`,
+                `Клетка ${Math.floor(entry.posX)}, ${Math.floor(entry.posY)}`];
+            if (entry.gmHidden) details.push('Скрыто ГМом');
+            else if (entry.camouflaged) details.push('Маскировка');
+            return { id: entry.characterId, name: entry.name, details: details.join(' · ') };
+        }).sort((a, b) => a.name.localeCompare(b.name, 'ru') || a.id - b.id);
+        const signature = JSON.stringify(rows);
+        if (signature === rendered) return;
+        rendered = signature;
+        const focusedId = document.activeElement?.dataset.creatureId;
+        const scrollTop = list.scrollTop;
+        let focused = null;
+        list.replaceChildren(...rows.map(row => {
+            const item = document.createElement('li');
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.dataset.creatureId = row.id;
+            button.title = 'Навести камеру';
+            const name = document.createElement('strong');
+            name.textContent = row.name;
+            const details = document.createElement('small');
+            details.textContent = row.details;
+            const icon = document.createElement('span');
+            icon.setAttribute('aria-hidden', 'true');
+            icon.textContent = '◎';
+            button.append(name, details, icon);
+            item.append(button);
+            if (String(row.id) === focusedId) focused = button;
+            return item;
+        }));
+        empty.hidden = rows.length > 0;
+        list.hidden = rows.length === 0;
+        list.scrollTop = scrollTop;
+        if (focusedId !== undefined) (focused ?? close).focus({ preventScroll: true });
+    }
+
+    list.onclick = event => {
+        const id = event.target.closest('button[data-creature-id]')?.dataset.creatureId;
+        if (id === undefined) return;
+        const entry = getLocationCreatureRoster().find(item => String(item.characterId) === id);
+        if (!entry) {
+            refresh();
+            return;
+        }
+        dialog.close();
+        focusLocationCharacter(entry);
+    };
+    close.onclick = () => dialog.close();
+    dialog.addEventListener('close', () => launcher.setAttribute('aria-expanded', 'false'));
+    launcher.onclick = () => {
+        dialog.showModal();
+        launcher.setAttribute('aria-expanded', 'true');
+        refresh();
+    };
+    group.append(launcher);
+    document.getElementById('location-container').append(dialog);
+    locationCreatureRoster = {
+        refresh,
+        destroy() {
+            dialog.close();
+            dialog.remove();
+            launcher.remove();
+        },
+    };
 }
 
 export function addLocationGridButton() {
@@ -21314,7 +23586,7 @@ export function addLocationGridButton() {
     sync();
     const group = getLocationViewToggleGroup();
     group.appendChild(btn);
-    for (const id of ['actions-toggle', 'chat-toggle', 'common-tools-toggle']) {
+    for (const id of ['actions-toggle', 'chat-toggle', 'common-tools-toggle', 'characters-toggle', 'participants-toggle']) {
         const launcher = document.getElementById(id);
         if (launcher) group.appendChild(launcher);
     }
@@ -21334,14 +23606,20 @@ export function addLocationRoofButton() {
     btn.style.cursor = 'pointer';
     btn.style.fontSize = '18px';
     btn.style.lineHeight = '1';
+    const modes = {
+        auto: { label: 'Автоматически', next: 'hidden', background: '#3d7959', decoration: 'none' },
+        hidden: { label: 'Скрыты', next: 'storey', background: '#465261', decoration: 'line-through' },
+        storey: { label: 'По этажам', next: 'auto', background: '#426482', decoration: 'underline' },
+    };
     const sync = () => {
-        btn.style.background = locationRoofsVisible ? '#3d7959' : '#465261';
-        btn.title = locationRoofsVisible ? 'Скрыть крыши' : 'Показать крыши';
-        btn.setAttribute('aria-label', btn.title);
-        btn.setAttribute('aria-pressed', String(locationRoofsVisible));
+        const mode = modes[locationRoofMode];
+        btn.style.background = mode.background;
+        btn.style.textDecoration = mode.decoration;
+        btn.setAttribute('aria-label', `Крыши · ${mode.label}`);
+        btn.title = `Крыши · ${mode.label}. Следующий режим · ${modes[mode.next].label}`;
     };
     btn.onclick = () => {
-        locationRoofsVisible = !locationRoofsVisible;
+        locationRoofMode = modes[locationRoofMode].next;
         updateRoofVisibility();
         sync();
     };
@@ -21366,24 +23644,22 @@ export function addLocationFloorMenu() {
         select.blur();
     };
     label.appendChild(select);
+    const stepFloor = (button, direction) => {
+        setLocationViewLevel(locationViewLevel + direction);
+        button.blur();
+    };
     const down = document.createElement('button');
     down.type = 'button';
     down.textContent = '−';
     down.dataset.floorDown = '';
     down.setAttribute('aria-label', 'Этаж ниже');
-    down.onclick = () => {
-        setLocationViewLevel(locationViewLevel - 1);
-        down.blur();
-    };
+    bindRepeatedStep(down, { step: () => stepFloor(down, -1) });
     const up = document.createElement('button');
     up.type = 'button';
     up.textContent = '+';
     up.dataset.floorUp = '';
     up.setAttribute('aria-label', 'Этаж выше');
-    up.onclick = () => {
-        setLocationViewLevel(locationViewLevel + 1);
-        up.blur();
-    };
+    bindRepeatedStep(up, { step: () => stepFloor(up, 1) });
     menu.append(down, label, up);
     if (window.isGM) {
         const actions = document.createElement('div');
@@ -21418,6 +23694,8 @@ export function addLocationFloorMenu() {
 }
 
 export function destroyLocationScene() {
+    cancelScoutPointSelection?.();
+    window.locationScoutView = null;
     if (animationFrameId !== null) {
         cancelAnimationFrame(animationFrameId);
         animationFrameId = null;
@@ -21425,6 +23703,7 @@ export function destroyLocationScene() {
     cancelCharacterPlacement();
     stopFirstPersonView({ restore: false });
     clearStationPlacement();document.getElementById('station-tools-modal')?.remove();
+    document.getElementById('station-repair-modal')?.closeRepair?.();
     locationWeather?.dispose(); locationWeather = null;
     locationWaterReflection?.dispose(); locationWaterReflection = null;
     locationCrowFlight?.dispose(); locationCrowFlight = null;
@@ -21439,6 +23718,7 @@ export function destroyLocationScene() {
     locationSceneLoading = false;
     locationRenderBatches?.dispose();
     locationRenderBatches = null;
+    locationPropOcclusion = null;
     locationStoreyFade?.dispose();
     locationStoreyFade = null;
     locationShadowPass?.dispose();
@@ -21466,6 +23746,18 @@ export function destroyLocationScene() {
     pendingTerrainRefresh = null;
     locationProfiler?.destroy();
     locationProfiler = null;
+    locationFrameDiagnostics?.destroy();
+    locationFrameDiagnostics = null;
+    locationGraphicsSettings?.remove();
+    locationGraphicsSettings = null;
+    locationCreatureRoster?.destroy();
+    locationCreatureRoster = null;
+    locationGrassDistance = 0;
+    locationCharacterCulling?.dispose();locationCharacterCulling=null;
+    locationCharacterLod?.dispose();locationCharacterLod=null;
+    cancelLocationHover?.();cancelLocationHover=null;
+    recheckLocationHover = null;
+    locationHoverNeedsCheck = false;
     locationContactShadows?.dispose();
     locationContactShadows = null;
     locationPointerProfile = null;
@@ -21563,6 +23855,8 @@ export function destroyLocationScene() {
     containerInteractionState = null;
     armedMoveCharacterId = null;
     clearMovementPreview();
+    dragPreviewMaterial?.dispose();
+    dragPreviewMaterial = null;
     clearAttackPreview();
     clearStructureMovePreview();
     clearStructureActionMenu();
@@ -21604,11 +23898,16 @@ export function destroyLocationScene() {
         objectMeshes = [];
         anomalyEffectMeshes = [];
         combatAreaMeshes = [];
+        pendingGrenadeMeshes.clear();
         crystalCloudMeshes.clear();
         locationObjectMeshes = [];
         roofMeshes = [];
         darknessEditorOverlay = null;
         darknessOverlayRequested = false;
+        radiationOverlay = null;
+        radiationIndex = null;
+        radiationDraft = null;
+        showRadiationSources = false;
         highlightBox = null;
         scene = null;
     }

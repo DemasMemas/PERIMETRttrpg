@@ -113,7 +113,7 @@ def _validate_saved_selection(actor, selection):
         ).first()
         if not target or not target.character:
             raise ConflictError('Пациент покинул локацию')
-        if not CombatService._is_adjacent(actor, target):
+        if not CombatService._can_reach_interaction(actor, target):
             raise ConflictError('Пациент больше не находится рядом')
         if request_id:
             CharacterInteractionService.validate_treatment(request_id, actor, target)

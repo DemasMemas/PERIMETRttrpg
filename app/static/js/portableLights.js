@@ -22,38 +22,76 @@ export function usesNightVision(data) {
         && module.active!==false && module.enabled!==false && !module.raised && (module.lightPower?.uses_left??10)>0);
 }
 
+const portableOptionsByDevice = new Map();
+
 export async function renderPortableLights(container,characterId,data,operate,isCurrent=()=>true,canEdit=true) {
     const result=await Server.getPortableLights(characterId);
     if (!isCurrent() || !result.lights.length) return;
     const root=document.createElement('section');root.className='loadout-group portable-lights';
-    const heading=document.createElement('h4');heading.textContent='Приборы, свет и ПНВ';root.append(heading);
-    const active=window.locationCombatState?.status==='active';
-    const ownTurn=canEdit && (!active || window.locationCombatState?.current_character?.character_id===characterId);
+    const heading=document.createElement('h4');heading.textContent='Свет, ПНВ и КПК';root.append(heading);
+    const active = Boolean(result.combat);
+    const ownTurn = canEdit && (!active || result.combat.is_current_turn);
+    const costLabel = cost => active && Number.isFinite(cost) ? ` · ${cost} ОД` : '';
     for (const light of result.lights) {
         const row=document.createElement('div');row.className='portable-light-row';
         row.dataset.lightId=light.id || JSON.stringify(light.path);
+        const identity=document.createElement('div');identity.className='portable-light-info';
         const caption=document.createElement('strong');
-        const mount=light.mount_available===false?'крепление недоступно':{hand:'в руке',head:'на голове',belt:'на поясе',taped:'на оружии',weapon:'модуль оружия'}[light.binding?.mount];
-        caption.textContent=light.kind==='pda'
-            ? `${light.name} · ${Number(light.pda_state?.charge_percent??100).toFixed(1)}% · ${light.pda_state?.on?'включён':'выключен'}`
+        caption.textContent=light.name;
+        const status=document.createElement('small');
+        const hand = {both:'Обе руки', right:'Правая рука', left:'Левая рука'}[light.hands];
+        const mount = light.mount_available === false ? 'Крепление недоступно' : hand
+            || {head:'На голове', nvg:'На голове', belt:'На поясе', taped:'На оружии', weapon:'Модуль оружия'}[light.binding?.mount]
+            || 'В инвентаре';
+        status.textContent=light.kind==='pda'
+            ? `${Number(light.pda_state?.charge_percent??100).toFixed(1)}% заряда · ${light.pda_state?.on?'включён':'выключен'}`
             : light.kind==='glow'
-            ? `${light.name} · ${light.activated?`${Math.ceil((light.remaining_seconds||0)/60)} мин осталось`:'не активирована'}${mount?` · ${mount}`:''}`
-            : `${light.name} · ${light.uses_left}/10${mount?` · ${mount}`:''}${light.binding?` · ${light.binding.on?'включён':'выключен'}`:''}`;
-        row.append(caption);
-        if (light.blocked_reason) {caption.textContent+=light.burned?' · сгорел':' · подавлен артефактом';caption.title=light.blocked_reason;}
+            ? `${light.activated?`${Math.ceil((light.remaining_seconds||0)/60)} мин осталось`:'Не активирована'}`
+            : `Заряд ${light.uses_left}/10${light.binding?` · ${light.binding.on?'включён':'выключен'}`:''}`;
+        status.textContent = `${mount} · ${status.textContent}`;
+        if (light.blocked_reason) {
+            status.textContent+=light.burned?' · сгорел':' · подавлен артефактом';
+            status.title=light.blocked_reason;
+            row.dataset.powerState='blocked';
+        }
+        const actions=document.createElement('div');actions.className='portable-light-actions';
+        identity.append(caption,status);row.append(identity,actions);
+        let optionsGroup;
         const button=(text,operation,extra={},disabled=false)=>{
             const control=document.createElement('button');control.type='button';control.className='btn btn-sm btn-secondary';
-            control.textContent=text;control.disabled=disabled || !ownTurn || Boolean(light.burned&&!['stow','pda_stow'].includes(operation))
+            control.textContent=text;control.disabled=disabled || !ownTurn || Boolean(light.burned&&!['stow','pda_hold','pda_stow'].includes(operation))
                 || Boolean(light.blocked_reason && ['toggle','pda_toggle'].includes(operation) && !(light.kind==='pda'?light.pda_state?.on:light.binding?.on));
             control.dataset.lightOperation=operation;
-            control.onclick=()=>operate({operation,path:light.path,source_id:light.id??null,...extra});row.append(control);
+            control.onclick=()=>operate({operation,path:light.path,source_id:light.id??null,...extra});actions.append(control);
             return control;
+        };
+        const takeButtons = (label, skipCurrent = false) => {
+            for (const [hand, side] of [['right', 'в правую'], ['left', 'в левую']]) {
+                if (skipCurrent && light.hands === hand) continue;
+                button(`${label} ${side}${costLabel(light.hand_costs?.[hand])}`, 'prepare', {mount: 'hand', hand});
+            }
         };
         const optionRow=(select,control)=>{
             const options=document.createElement('div');options.className='portable-light-options';
-            options.append(select,control);row.append(options);
+            if (light.kind==='glow') {
+                options.append(select,control);row.append(options);
+                return;
+            }
+            if (!optionsGroup) {
+                const key=`${characterId}:device-options:${row.dataset.lightId}`;
+                optionsGroup=document.createElement('details');optionsGroup.className='portable-light-settings';
+                const summary=document.createElement('summary');
+                summary.textContent=light.kind==='pda'?'Батарейка':'Питание и крепление';
+                optionsGroup.open=portableOptionsByDevice.get(key) ?? (light.kind==='pda'
+                    ? light.pda_state?.charge_percent<=0 : light.uses_left<=0);
+                optionsGroup.addEventListener('toggle',()=>portableOptionsByDevice.set(key,optionsGroup.open));
+                optionsGroup.append(summary);row.append(optionsGroup);
+            }
+            options.append(select,control);optionsGroup.append(options);
         };
         if(light.kind==='pda'){
+            if (light.held_pda) button(`Убрать КПК${costLabel(1)}`, 'pda_stow');
+            else button(`Взять КПК двумя руками${costLabel(light.hand_action_points)}`, 'pda_hold');
             button(`${light.pda_state?.on?'Выключить':'Включить'}${active?' · 1 ОД':''}`,
                 'pda_toggle',{},!light.pda_state?.on && (light.pda_state?.charge_percent??100)<=0);
             if(!light.burned&&result.batteries.length){
@@ -79,24 +117,47 @@ export async function renderPortableLights(container,characterId,data,operate,is
             color.setAttribute('aria-label', `Цвет свечения: ${light.name}`);
             for (const [value,label] of glowColors) color.add(new Option(label,value));
             rememberEquipmentChoice(color,`${characterId}:glow-color:${row.dataset.lightId}`);
-            const cost=light.binding?.mount==='belt'?' · 1 ОД':' · 1 ОД + достать';
-            const ignite=button(`Активировать${active?cost:''}`,'ignite');
-            ignite.onclick=()=>operate({operation:'ignite',path:light.path,source_id:light.id??null,color:color.value});
+            const mounted = light.binding?.mount === 'belt';
+            const side = document.createElement('select');
+            side.className = 'form-control';
+            side.setAttribute('aria-label', 'Рука для ХИС');
+            for (const [hand, label] of [['right', 'Правая рука'], ['left', 'Левая рука']]) side.add(new Option(label, hand));
+            if (light.hands === 'left') side.value = 'left';
+            rememberEquipmentChoice(side, `${characterId}:glow-hand:${row.dataset.lightId}`);
+            const ignite = button('Активировать', 'ignite');
+            const setPrice = () => {
+                const cost = mounted ? light.ignite_action_points : light.ignite_hand_costs?.[side.value];
+                ignite.textContent = `Активировать${costLabel(cost)}`;
+            };
+            side.onchange = setPrice;
+            setPrice();
+            ignite.onclick=()=>operate({operation:'ignite',path:light.path,source_id:light.id??null,color:color.value,
+                ...(mounted ? {} : {hand: side.value})});
             optionRow(color,ignite);
+            if (!mounted) color.after(side);
         }
         if (light.binding) {
+            if (light.kind !== 'glow' || light.remaining_seconds > 0) {
+                if (light.binding.mount === 'hand') takeButtons('Переложить', true);
+                else if (light.binding.mount === 'belt') takeButtons('Взять');
+            }
             if(light.kind!=='glow')button(`${light.binding.on?'Выключить':'Включить'}${active?' · 1 ОД':''}`,'toggle',{},!light.binding.on && (light.uses_left<=0||light.mount_available===false));
             if (!['weapon','nvg'].includes(light.binding.mount)) button(`Убрать${active?' · 1 ОД':''}`,'stow');
             if(light.binding.mount==='hand'&&light.belt_mount)button(`На пояс${active?' · 3 ОД':''}`,'prepare',{mount:'belt'});
         } else {
             if(light.kind==='glow'){
-                if(light.remaining_seconds>0)button('Взять горящий источник','prepare',{mount:'hand'});
+                if(light.remaining_seconds>0) takeButtons('Взять');
                 if(light.belt_mount&&(!light.activated||light.remaining_seconds>0))button(`На пояс${active?' · 3 ОД':''}`,'prepare',{mount:'belt'});
                 root.append(row);continue;
             }
-            const mount=light.kind==='head'||light.visor_mount?'head':light.kind==='module'?'weapon':'hand';
-            button(mount==='head'?'Надеть':mount==='weapon'?'Подготовить модуль':'Взять в руку','prepare',
-                {mount,...(mount==='weapon'?{weapon_index:light.path[1]}:{})});
+            const mount=light.kind==='head'||light.head_mount||light.visor_mount?'head':light.kind==='module'?'weapon':'hand';
+            if (mount === 'hand') takeButtons('Взять');
+            else {
+                const prepare = button(mount==='head'?(light.head_visual?'Подготовить фонарь':'Надеть'):'Подготовить модуль','prepare',
+                    {mount,...(mount==='weapon'?{weapon_index:light.path[1]}:{})},
+                    mount==='head' && light.head_prepare_available===false);
+                if (mount==='head' && light.head_mount_reason) prepare.title = light.head_mount_reason;
+            }
             if(light.belt_mount)button(`На пояс${active?' · 3 ОД':''}`,'prepare',{mount:'belt'});
             if (!light.visor_mount && !['head','module'].includes(light.kind) && (data.weapons || []).length) {
                 const weapons=document.createElement('select');weapons.className='form-control';weapons.setAttribute('aria-label','Оружие для фонаря');
@@ -122,16 +183,57 @@ export async function renderPortableLights(container,characterId,data,operate,is
     container.append(root);
 }
 
+function cachePortableArrayUploads(gl, buffers) {
+    const restorers = [];
+    for (const name of ['uniform1fv', 'uniform2fv', 'uniform4fv']) {
+        const upload = gl[name];
+        if (typeof upload !== 'function') continue;
+        const uploaded = new WeakMap();
+        function uploadIfChanged(location, value) {
+            const buffer = arguments.length === 2 && location ? buffers.get(value) : null;
+            if (!buffer) {
+                if (location) uploaded.delete(location);
+                return upload.apply(this, arguments);
+            }
+            const previous = uploaded.get(location);
+            if (previous?.buffer === buffer && previous.revision === buffer.revision) return;
+            upload.call(this, location, value);
+            if (previous) {
+                previous.buffer = buffer;
+                previous.revision = buffer.revision;
+            } else uploaded.set(location, {buffer, revision: buffer.revision});
+        }
+        gl[name] = uploadIfChanged;
+        restorers.push(() => { if (gl[name] === uploadIfChanged) gl[name] = upload; });
+    }
+    return () => restorers.forEach(restore => restore());
+}
+
 // Динамический свет не пересчитывает статическое поле сцены при каждом шаге.
 export function createPortableLightRenderer(THREE,scene) {
     const lights=new Map();
     const materials=new Map(),spotPool=[];
     const emitterGeometry = new WeakMap();
     let emitterPoint, emitterDirection, airGeometry, airMaterial, airDirection, airUp;
+    const maxShadowLights = 8;
+    const maxPackedShadowLights = 14;
+    const spotShadowSize = 512;
+    const prewarmedSpots = 4;
+    const maxPointLights = 4;
     const extraCapacity=24;
     let extraSources=[],extraUniforms=null,extraVector=null,lastSelection=null;
-    let keepSpotSlots = false, textureBudget = 0, seasonalTerrain = false;
+    const sharedUniformBuffers = new WeakMap();
+    let uniformUploadContext, restoreUniformUploads;
+    let textureBudget = 16, prewarmSupported = false, seasonalTerrain = false, separateTerrainTextures = false;
     let renderContext = null, warmingLayout = null, materialVersion = 0;
+    let spotDepthAtlas = null;
+    const spotDepthUniforms = {
+        portableSpotDepth: { value: null },
+        portableSpotLayers: {value: new Float32Array(maxPackedShadowLights).fill(-1), revision: 0},
+    };
+    const nextSpotLayers = new Float32Array(maxPackedShadowLights);
+    sharedUniformBuffers.set(spotDepthUniforms.portableSpotLayers.value, spotDepthUniforms.portableSpotLayers);
+    const uploadedSpotLayers = new Set();
     let shadowViewProjection, shadowViewSample, shadowViewFrustum, shadowInfluence;
     const warmedLayouts = new Set();
     // Трубки лежат вплотную к полу или ткани, поэтому спад вблизи мягче, чем у точечной лампы.
@@ -168,18 +270,34 @@ export function createPortableLightRenderer(THREE,scene) {
             float fade = 1.0 - smoothstep(0.65, 1.0, distanceToLight / range);
             return 0.62 * fade / (1.0 + 0.28 * distanceToLight * distanceToLight);
         }`;
+    function makeExtraUniform(components) {
+        const uniform = {value: new Float32Array(extraCapacity * components), revision: 0, needsUpdate: false};
+        sharedUniformBuffers.set(uniform.value, uniform);
+        return uniform;
+    }
+    function writeExtraVector(uniform, index, x, y, z, w) {
+        const offset = index * 4, {value} = uniform;
+        value[offset] = x;
+        value[offset + 1] = y;
+        value[offset + 2] = z;
+        value[offset + 3] = w;
+    }
     const previousBeforeRender=scene.onBeforeRender;
     const beforeRender=function(renderer,renderScene,camera,...rest){
         previousBeforeRender?.call(this,renderer,renderScene,camera,...rest);
+        if (!extraSources.length) return;
+        const {portableExtraPosition, portableExtraDirection} = extraUniforms;
         for (let i=0;i<extraSources.length;i++) {
             const entry=extraSources[i],{source}=entry;
             const {x,y,z,targetX,targetY,targetZ}=sourcePose(entry);
             extraVector.set(x,y,z).applyMatrix4(camera.matrixWorldInverse);
-            extraUniforms.portableExtraPosition.value[i].set(extraVector.x,extraVector.y,extraVector.z,source.range||20);
+            writeExtraVector(portableExtraPosition, i, extraVector.x, extraVector.y, extraVector.z, source.range || 20);
             const mode = source.radial ? source.ignition_aura ? 0 : -1 : 1;
             if (mode > 0) extraVector.set(x-targetX,y-targetY,z-targetZ).transformDirection(camera.matrixWorldInverse);
-            extraUniforms.portableExtraDirection.value[i].set(extraVector.x,extraVector.y,extraVector.z,mode);
+            writeExtraVector(portableExtraDirection, i, extraVector.x, extraVector.y, extraVector.z, mode);
         }
+        portableExtraPosition.revision++;
+        portableExtraDirection.revision++;
     };
     function attachBeamMaterial(material) {
         if(!material || !(material.isMeshStandardMaterial||material.isMeshPhongMaterial||material.isMeshLambertMaterial))return;
@@ -190,6 +308,8 @@ export function createPortableLightRenderer(THREE,scene) {
         const hook=(shader,renderer)=>{
             previous?.call(material,shader,renderer);
             Object.assign(shader.uniforms,extraUniforms);
+            const packedSpots = Boolean(spotDepthAtlas);
+            if (packedSpots) Object.assign(shader.uniforms, spotDepthUniforms);
             const terrainLighting = shader.fragmentShader.includes('vTerrainMaterialNormal');
             for(const stage of ['vertexShader','fragmentShader']){
                 if(!shader[stage]?.includes('#include <lights_pars_begin>'))continue;
@@ -242,7 +362,13 @@ export function createPortableLightRenderer(THREE,scene) {
                         #include <shadowmap_pars_fragment>
                         #if defined( USE_SHADOWMAP ) && NUM_SPOT_LIGHT_SHADOWS > 0
                         ${beamShadowBias}
-                        float portableSpotShadow(sampler2D depthMap, vec2 size, float bias, vec4 projected, bool portable) {
+                        ${packedSpots ? `uniform highp sampler2DArray portableSpotDepth;
+                        uniform float portableSpotLayers[${maxPackedShadowLights}];
+                        float portableSpotCompare(float layer, vec2 uv, float depth) {
+                            return step(depth, unpackRGBAToDepth(texture(portableSpotDepth, vec3(uv, layer))));
+                        }` : ''}
+                        float portableSpotShadow(${packedSpots ? 'float layer' : 'sampler2D depthMap'}, vec2 size, float bias, vec4 projected, bool portable) {
+                            ${packedSpots ? 'if (layer < 0.0) return 1.0;' : ''}
                             vec3 coord = projected.xyz / projected.w;
                             float depth = coord.z + (portable ? portableBeamDepthBias(bias, projected.w) : bias);
                             if (any(lessThan(coord.xy, vec2(0.0))) || any(greaterThan(coord.xy, vec2(1.0))) || depth > 1.0) return 1.0;
@@ -250,16 +376,18 @@ export function createPortableLightRenderer(THREE,scene) {
                             vec2 texel = 1.0 / size;
                             vec2 uv = (floor(pixel) + 0.5) * texel;
                             vec2 weight = fract(pixel);
-                            float bottom = mix(texture2DCompare(depthMap, uv, depth),
-                                texture2DCompare(depthMap, uv + vec2(texel.x, 0.0), depth), weight.x);
-                            float top = mix(texture2DCompare(depthMap, uv + vec2(0.0, texel.y), depth),
-                                texture2DCompare(depthMap, uv + texel, depth), weight.x);
+                            ${['vec2(0.0)', 'vec2(texel.x, 0.0)', 'vec2(0.0, texel.y)', 'texel'].map((offset, index) =>
+                                `float tap${index} = ${packedSpots ? 'portableSpotCompare(layer' : 'texture2DCompare(depthMap'}, uv + ${offset}, depth);`).join('\n')}
+                            float bottom = mix(tap0, tap1, weight.x);
+                            float top = mix(tap2, tap3, weight.x);
                             return mix(bottom, top, weight.y);
                         }
                         #endif`);
                     directLights=directLights.replace(
                         /getShadow\( spotShadowMap\[ i \], (\w+)\.shadowMapSize, \1\.shadowBias, \1\.shadowRadius, (vSpot\w+Coord\[ i \]) \)/g,
-                        'portableSpotShadow( spotShadowMap[ i ], $1.shadowMapSize, $1.shadowBias, $2, spotLight.decay < 0.0 )');
+                        packedSpots
+                            ? 'portableSpotShadow( portableSpotLayers[ UNROLLED_LOOP_INDEX ], $1.shadowMapSize, $1.shadowBias, $2, spotLight.decay < 0.0 )'
+                            : 'portableSpotShadow( spotShadowMap[ i ], $1.shadowMapSize, $1.shadowBias, $2, spotLight.decay < 0.0 )');
                 }
                 if(evaluateDirect && shader.fragmentShader.includes('#include <lights_fragment_begin>')){
                     const geometry=modernLights?'geometryPosition':'geometry.position';
@@ -311,10 +439,10 @@ export function createPortableLightRenderer(THREE,scene) {
             }
         };
         material.onBeforeCompile=hook;
-        material.customProgramCacheKey=()=>`${previousKey?.call(material)||''}:portable-beam-v17`;
+        material.customProgramCacheKey=()=>`${previousKey?.call(material)||''}:portable-beam-v18:${Boolean(spotDepthAtlas)}`;
         // Профиль и uniform-объекты общие для сцены: объединение её статических
         // деталей безопасно и при выключенных, и при включённых фонарях.
-        material.userData.portableLightBeam={batchKey:`portable-beam-v17:${scene.id}`,
+        material.userData.portableLightBeam={batchKey:`portable-beam-v18:${scene.id}`,
             compile:hook,previousCompile:previous};
         materials.set(material,{hook,previous,previousKey,previousBatch});material.needsUpdate=true;
         materialVersion += 1;
@@ -332,13 +460,13 @@ export function createPortableLightRenderer(THREE,scene) {
         materials.delete(material);material.needsUpdate=true;return true;
     }
     function shadowSettings(light) {
-        light.castShadow=true;light.shadow.mapSize.set(512,512);light.shadow.camera.near=.08;
+        light.castShadow=true;light.shadow.mapSize.set(spotShadowSize,spotShadowSize);light.shadow.camera.near=.08;
         light.shadow.bias=-.0002;light.shadow.normalBias=.015;light.shadow.autoUpdate=false;
     }
     function idle(entry) {
         // Сохраняем число прожекторов и теней в ключе программы. Нулевая
         // яркость отключает вклад в освещение, карта тени не обновляется.
-        entry.active=false;entry.light.intensity=0;entry.light.visible=keepSpotSlots;entry.emitter=null;
+        entry.active=false;entry.light.intensity=0;entry.light.visible=false;entry.emitter=null;
         entry.light.shadow.portableOwner = null;
         entry.shadowPose = null;
         if (entry.air) entry.air.visible = false;
@@ -347,28 +475,36 @@ export function createPortableLightRenderer(THREE,scene) {
     }
     function refreshSpotSlots() {
         const hasRadialLight = [...lights.values()].some(({light}) => light.isPointLight);
-        const keep = keepSpots(hasRadialLight);
-        if (keep === keepSpotSlots) return;
-        keepSpotSlots = keep;
-        for (const {light, active} of spotPool) light.visible = keepSpotSlots || active;
+        const activeSpots = spotPool.filter(entry => entry.active).length;
+        let idleSlots = spotLayoutCount(activeSpots, hasRadialLight) - activeSpots;
+        for (const {light, active} of spotPool) {
+            light.visible = active || idleSlots > 0;
+            if (light.visible && !active) idleSlots--;
+        }
     }
     function keepSpots(hasRadialLight) {
         // Подготавливаем один вариант для всех четырёх мест при входе.
         // Иначе первые включения последовательно компилируют четыре набора материалов.
-        return textureBudget >= 16 && (!seasonalTerrain || textureBudget >= 32) && !hasRadialLight;
+        return prewarmSupported && textureBudget >= 16 && (!seasonalTerrain || textureBudget >= 32) && !hasRadialLight;
+    }
+    function spotLayoutCount(active, hasRadialLight) {
+        // Пустые места не рисуют карту тени. Группировка избавляет от повторной
+        // компиляции материалов при включении каждого следующего фонаря.
+        if (spotDepthAtlas && active > prewarmedSpots) return active <= maxShadowLights ? maxShadowLights : maxPackedShadowLights;
+        return keepSpots(hasRadialLight) ? Math.max(prewarmedSpots, active) : active;
     }
     function prepare() {
         if(spotPool.length)return;
         extraVector=new THREE.Vector3();
-        extraUniforms={portableExtraCount:{value:0},
-            portableExtraCone:{value:Array.from({length:extraCapacity},()=>new THREE.Vector2())}};
+        extraUniforms={portableExtraCount:{value:0}, portableExtraCone:makeExtraUniform(2)};
         for(const name of ['Position','Direction','Color']){
-            extraUniforms['portableExtra'+name]={value:Array.from({length:extraCapacity},()=>new THREE.Vector4())};
+            extraUniforms['portableExtra'+name]=makeExtraUniform(4);
         }
         scene.onBeforeRender=beforeRender;
-        for(let index=0;index<4;index++){
+        for(let index=0;index<maxPackedShadowLights;index++){
             // Отрицательный decay включает общий профиль затухания видимого луча.
             const light=new THREE.SpotLight('#fff4d8',0,20,beamAngle({}),beamPenumbra,-1);
+            light.userData.portableSpotLayer = index;
             shadowSettings(light);
             scene.add(light,light.target);
             const entry={light,source:null,active:false};idle(entry);spotPool.push(entry);
@@ -388,10 +524,11 @@ export function createPortableLightRenderer(THREE,scene) {
         const signature = rig.userData.characterAppearanceSignature;
         const cached = entry.emitter;
         if (cached?.rig === rig && cached.key === key && cached.signature === signature) return cached.mesh;
-        const part = rig.getObjectByName('belt_gear_device_' + key) || rig.getObjectByName('gear_device_' + key);
+        const fitted = rig.userData.characterDeviceModels?.[key] || key;
+        const part = rig.getObjectByName('belt_gear_device_' + key) || rig.getObjectByName('gear_device_' + fitted);
         let mesh = null;
         part?.traverse(child => {
-            if (child.isMesh && child.visible && child.material.name === 'device_' + key + '_emitter') mesh = child;
+            if (child.isMesh && child.visible && child.material.name === 'device_' + fitted + '_emitter') mesh = child;
         });
         entry.emitter = { rig, key, signature, mesh };
         return mesh;
@@ -418,8 +555,13 @@ export function createPortableLightRenderer(THREE,scene) {
         const index = geometry.getAttribute('skinIndex').getX(0);
         const bone = mesh.skeleton.bones[index];
         bone.updateWorldMatrix(true, false);
-        if (axis) axis.set(0, 0, 1).transformDirection(mesh.bindMatrix)
-            .transformDirection(mesh.skeleton.boneInverses[index]).transformDirection(bone.matrixWorld);
+        if (axis) {
+            const lens = geometry.userData.handheldLightAxis;
+            if (lens) axis.copy(lens);
+            else axis.set(0, 0, 1);
+            axis.transformDirection(mesh.bindMatrix)
+                .transformDirection(mesh.skeleton.boneInverses[index]).transformDirection(bone.matrixWorld);
+        }
         return emitterPoint.applyMatrix4(mesh.bindMatrix)
             .applyMatrix4(mesh.skeleton.boneInverses[index]).applyMatrix4(bone.matrixWorld);
     }
@@ -434,7 +576,8 @@ export function createPortableLightRenderer(THREE,scene) {
         const yaw = modelEntry?.positionAnimation?.followPathFacing ? model.rotation.y : null;
         const dx = yaw === null ? fx / length : Math.sin(yaw);
         const dz = yaw === null ? fz / length : Math.cos(yaw);
-        const handheld = source.visual_model === 'flashlight_hand' && !source.radial;
+        const handheld = source.mount === 'hand' && !source.radial;
+        const handSide = source.hand === 'left' ? 1 : -1;
         const axis = handheld ? (emitterDirection ??= new THREE.Vector3()) : null;
         const emitter = emitterPosition(entry, axis);
         if (source.radial) {
@@ -444,7 +587,7 @@ export function createPortableLightRenderer(THREE,scene) {
             const height = source.ignition_aura ? source.mount_height ?? (heights[posture] ?? heights.standing)
                 : heights[posture] ?? heights.standing;
             const forward = source.ignition_aura ? 0 : posture === 'prone' ? .68 : .45;
-            const side = source.ignition_aura ? 0 : belt ? .18 : .35;
+            const side = source.ignition_aura ? 0 : belt ? .18 : .30 * handSide;
             const x = model.position.x + forward * dx + side * dz;
             const y = model.position.y + height;
             const z = model.position.z + forward * dz - side * dx;
@@ -453,9 +596,10 @@ export function createPortableLightRenderer(THREE,scene) {
         const height=({head:{standing:1.65,sitting:1.15,prone:.32},belt:{standing:1,sitting:.65,prone:.22}}[source.mount]?.[posture]
             ??{standing:1.2,sitting:.8,prone:.28}[posture]??1.2);
         const offset=posture==='prone'?({head:.80,belt:.42}[source.mount]??.74):.35;
-        const x=emitter?.x ?? model.position.x+offset*dx;
+        const side = handheld ? .30 * handSide : 0;
+        const x=emitter?.x ?? model.position.x+offset*dx+side*dz;
         const y=emitter?.y ?? model.position.y+height;
-        const z=emitter?.z ?? model.position.z+offset*dz;
+        const z=emitter?.z ?? model.position.z+offset*dz-side*dx;
         const range=source.range||20;
         if (emitter && axis) return { x, y, z,
             targetX: x + range * axis.x, targetY: y + range * axis.y, targetZ: z + range * axis.z };
@@ -497,17 +641,21 @@ export function createPortableLightRenderer(THREE,scene) {
                     varying vec3 entryPoint;
                     ${beamFalloff}
                     ${beamShadowBias}
-                    float densityAt(vec3 point) {
+                    float shadowClearance(vec3 point) {
                         if (hasOccluders) {
                             vec4 shadowPosition = shadowProjection * vec4(point, 1.0);
                             if (shadowPosition.w > 0.0) {
                                 vec3 coord = shadowPosition.xyz / shadowPosition.w;
                                 if (all(greaterThanEqual(coord.xy, vec2(0.0))) && all(lessThanEqual(coord.xy, vec2(1.0)))) {
                                     float depth = unpackRGBAToDepth(texture2D(occluders, coord.xy));
-                                    if (coord.z + portableBeamDepthBias(shadowBias, shadowPosition.w) > depth) return 0.0;
+                                    float clear = depth - coord.z - portableBeamDepthBias(shadowBias, shadowPosition.w);
+                                    return clear * shadowPosition.w * shadowPosition.w;
                                 }
                             }
                         }
+                        return 1.0;
+                    }
+                    float densityAt(vec3 point) {
                         float distanceAlong = point.y;
                         float edge = 1.0 - smoothstep(${1 - beamPenumbra}, 1.0, length(point.xz) / max(distanceAlong, 0.001));
                         return edge * smoothstep(0.0, 0.015, distanceAlong) * portableBeamFalloff(distanceAlong);
@@ -525,11 +673,16 @@ export function createPortableLightRenderer(THREE,scene) {
                             exitDistance = min(cap, (-b + sqrt(max(0.0, b * b - a * c))) / a);
                         }
                         vec3 span = ray * max(0.0, exitDistance);
+                        // Смещение проб по пикселям разрывает совпадающие границы
+                        // отрезков, видимые полосами за краем препятствия.
+                        float jitter = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+                        const int segments = 16;
                         float density = 0.0;
-                        for (int index = 0; index < 5; index++) {
-                            density += densityAt(entryPoint + span * ((float(index) + 0.5) / 5.0));
+                        for (int index = 0; index < segments; index++) {
+                            vec3 point = entryPoint + span * ((float(index) + jitter) / float(segments));
+                            density += densityAt(point) * smoothstep(-0.035, 0.035, shadowClearance(point));
                         }
-                        float opacity = 0.23 * (1.0 - exp(-0.32 * length(span * beamSize) * density));
+                        float opacity = 0.23 * (1.0 - exp(-1.6 * length(span * beamSize) * density / float(segments)));
                         gl_FragColor = vec4(beamColor, opacity);
                         #include <colorspace_fragment>
                     }`,
@@ -595,16 +748,29 @@ export function createPortableLightRenderer(THREE,scene) {
     function setExtraSources(sources) {
         extraSources = sources.slice(0, extraCapacity);
         if (extraSources.length) prepare();
-        if (extraUniforms) extraUniforms.portableExtraCount.value = extraSources.length;
+        if (extraUniforms) {
+            extraUniforms.portableExtraCount.value = extraSources.length;
+            // При нулевом счётчике шейдер не читает массивы. Сам счётчик
+            // передаём всегда, включая переход от работающих фонарей к нулю.
+            for (const uniform of [extraUniforms.portableExtraPosition, extraUniforms.portableExtraDirection,
+                extraUniforms.portableExtraColor, extraUniforms.portableExtraCone]) {
+                uniform.needsUpdate = extraSources.length > 0;
+            }
+        }
+        if (!extraSources.length) return;
+        const {portableExtraColor, portableExtraCone} = extraUniforms;
         for (let i = 0; i < extraSources.length; i++) {
             const entry = extraSources[i];
             const { source } = entry;
             const color = new THREE.Color(source.radial ? (source.ignition_aura ? '#ffab64' : source.color || '#dcf0aa') : '#fff4d8');
             color.multiplyScalar(lightIntensity(source));
-            extraUniforms.portableExtraColor.value[i].set(color.r, color.g, color.b, 0);
+            writeExtraVector(portableExtraColor, i, color.r, color.g, color.b, 0);
             const angle = beamAngle(source);
-            extraUniforms.portableExtraCone.value[i].set(Math.cos(angle), Math.cos(angle * (1 - beamPenumbra)));
+            portableExtraCone.value[i * 2] = Math.cos(angle);
+            portableExtraCone.value[i * 2 + 1] = Math.cos(angle * (1 - beamPenumbra));
         }
+        portableExtraColor.revision++;
+        portableExtraCone.revision++;
     }
 
     function configureSpot(entry, definition) {
@@ -697,17 +863,76 @@ export function createPortableLightRenderer(THREE,scene) {
         return hasShadow ? 0 : 1;
     }
 
+    function syncSpotDepth(renderer, shadowLights, updated) {
+        if (!spotDepthAtlas) return;
+        const layers = spotDepthUniforms.portableSpotLayers;
+        nextSpotLayers.fill(-1);
+        // Three ставит прожекторы с проекционной картой перед остальными тенями.
+        const spots = shadowLights.filter(light => light.isSpotLight)
+            .sort((left, right) => Number(Boolean(right.map)) - Number(Boolean(left.map)));
+        const pending = [];
+        for (const [index, light] of spots.entries()) {
+            const layer = light.userData.portableSpotLayer;
+            if (layer === undefined || light.intensity === 0 || !light.shadow.map) continue;
+            nextSpotLayers[index] = layer;
+            if (updated.has(light) || !uploadedSpotLayers.has(layer)) pending.push(light);
+        }
+        if (layers.value.some((value, index) => value !== nextSpotLayers[index])) {
+            layers.value.set(nextSpotLayers);
+            layers.revision++;
+        }
+        if (!pending.length) return;
+        const target = renderer.getRenderTarget();
+        const face = renderer.getActiveCubeFace(), mip = renderer.getActiveMipmapLevel();
+        const gl = renderer.getContext();
+        try {
+            renderer.setRenderTarget(spotDepthAtlas);
+            const arrayTexture = renderer.properties.get(spotDepthAtlas.texture).__webglTexture;
+            for (const light of pending) {
+                renderer.setRenderTarget(light.shadow.map);
+                renderer.state.bindTexture(gl.TEXTURE_2D_ARRAY, arrayTexture);
+                const layer = light.userData.portableSpotLayer;
+                gl.copyTexSubImage3D(gl.TEXTURE_2D_ARRAY, 0, 0, 0, layer, 0, 0, spotShadowSize, spotShadowSize);
+                uploadedSpotLayers.add(layer);
+            }
+        } finally {
+            renderer.state.unbindTexture();
+            renderer.setRenderTarget(target, face, mip);
+        }
+    }
+
     return {
-        attach,attachMaterial:attachBeamMaterial,detachMaterial,prepare,
+        attach,attachMaterial:attachBeamMaterial,detachMaterial,prepare,syncSpotDepth,
         useSeasonalTerrain() {
+            if (seasonalTerrain) return;
             seasonalTerrain = true;
             refreshSpotSlots();
+            if (lastSelection) this.update(lastSelection.characters, lastSelection.models, lastSelection.groundSources,
+                lastSelection.camera, lastSelection.focus);
         },
         warm(renderer,camera){
             prepare();attach(scene);
+            const gl = renderer.getContext?.();
+            if (gl && gl !== uniformUploadContext) {
+                restoreUniformUploads?.();
+                uniformUploadContext = gl;
+                // Three.js отправляет массив заново при смене материала, даже если данные общие.
+                restoreUniformUploads = cachePortableArrayUploads(gl, sharedUniformBuffers);
+            }
             // Снег, лёд и точечные источники используют дополнительные текстуры.
             // При нехватке слотов оставляем в шейдере только активные фонари.
-            textureBudget = typeof renderer.compileAsync === 'function' ? renderer.capabilities?.maxTextures ?? 0 : 0;
+            textureBudget = renderer.capabilities?.maxTextures ?? 16;
+            prewarmSupported = typeof renderer.compileAsync === 'function';
+            separateTerrainTextures = renderer.capabilities?.isWebGL2 === false;
+            if (!spotDepthAtlas && renderer.capabilities?.isWebGL2
+                && [THREE.PCFSoftShadowMap,THREE.VSMShadowMap].includes(renderer.shadowMap?.type)) {
+                spotDepthAtlas = new THREE.WebGLArrayRenderTarget(spotShadowSize, spotShadowSize, maxPackedShadowLights, {
+                    minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter, depthBuffer: false,
+                });
+                spotDepthUniforms.portableSpotDepth.value = spotDepthAtlas.texture;
+                for (const material of materials.keys()) material.needsUpdate = true;
+                materialVersion++;
+            }
             const firstAsyncWarm = !renderContext && typeof renderer.compileAsync === 'function'
                 && renderer.extensions?.has?.('KHR_parallel_shader_compile');
             if (firstAsyncWarm) {
@@ -735,7 +960,7 @@ export function createPortableLightRenderer(THREE,scene) {
             });
         },
         update(characters,models,groundSources=[],camera=null,focus=camera?.position) {
-            lastSelection={characters,models,groundSources,focus,x:focus?.x,z:focus?.z};
+            lastSelection={characters,models,groundSources,camera,focus,x:focus?.x,z:focus?.z};
             const wanted=[];
             for (const character of characters || []) {
                 const modelEntry=models.get(character.character_id),model=modelEntry?.model;
@@ -751,27 +976,35 @@ export function createPortableLightRenderer(THREE,scene) {
                 wanted.sort((a,b) => distance(a) - distance(b));
             }
             // Ближайшие направленные источники используют общие места для карт теней.
-            const spots=wanted.filter(entry=>!entry.source.radial).slice(0,4);
             const radialCandidates=wanted.filter(entry=>entry.source.radial);
-            const radialSlots=4-spots.length;
-            lastSelection.radialContest=radialSlots>0 && radialCandidates.length>radialSlots;
+            // Снег и лёд занимают дополнительные текстурные слоты.
+            const terrainTextureReserve = (seasonalTerrain ? 10 : 8) + (separateTerrainTextures ? 2 : 0);
+            const shadowLimit = spotDepthAtlas ? maxPackedShadowLights
+                : Math.min(maxShadowLights, Math.max(4, textureBudget - terrainTextureReserve));
+            // Два радиальных источника получают тени и при большом числе фонарей.
+            const reservedRadial = Math.min(2, radialCandidates.length);
+            const spots=wanted.filter(entry=>!entry.source.radial).slice(0,shadowLimit-reservedRadial);
+            const radialSlots=shadowLimit-spots.length;
+            lastSelection.radialContest=radialCandidates.length>Math.min(radialSlots,maxPointLights);
             if (camera && lastSelection.radialContest) {
                 updateShadowView(camera);
                 for (const entry of radialCandidates) entry.shadowPriority = radialShadowPriority(entry);
                 radialCandidates.sort((left, right) => left.shadowPriority - right.shadowPriority);
             }
-            const radial=radialCandidates.slice(0,4);
+            const radial=radialCandidates.slice(0,maxPointLights);
             const primary=[...spots,...radial];
             // Ближайшие точечные источники используют оставшиеся места для теней.
             const radialShadows = new Set(radial
                 .slice(0, radialSlots)
                 .map(({ source }) => source.id));
             const selected=new Set(primary.map(({source})=>source.id));
-            const layout = { spots: keepSpots(radial.length > 0) ? 4 : spots.length, points: radial.length, pointShadows: radialShadows.size };
+            const layout = { spots: spotLayoutCount(spots.length, radial.length > 0),
+                points: radial.length, pointShadows: radialShadows.size };
             const currentLayout = currentLayoutKey();
             const requestedLayout = `${layout.spots}:${layout.points}:${layout.pointShadows}`;
             const layoutKey = `${materialVersion}:${requestedLayout}`;
-            if (renderContext && currentLayout !== requestedLayout) {
+            if (renderContext && currentLayout !== requestedLayout
+                && [...lights.values()].filter(({light})=>light.castShadow).length <= shadowLimit) {
                 warmedLayouts.add(`${materialVersion}:${currentLayout}`);
                 if (!warmedLayouts.has(layoutKey)) {
                     applyTemporaryLights(wanted);
@@ -831,7 +1064,7 @@ export function createPortableLightRenderer(THREE,scene) {
         updatePositions(camera,focus=camera?.position) {
             if (lastSelection) {
                 const dx=focus ? focus.x-lastSelection.x : 0,dz=focus ? focus.z-lastSelection.z : 0;
-                const anchorMoved=lights.size+extraSources.length>4 && dx*dx+dz*dz>=9;
+                const anchorMoved=extraSources.length>0 && dx*dx+dz*dz>=9;
                 const viewChanged=lastSelection.radialContest && updateShadowView(camera);
                 if (anchorMoved || viewChanged) {
                     this.update(lastSelection.characters,lastSelection.models,lastSelection.groundSources,camera,focus);
@@ -857,6 +1090,11 @@ export function createPortableLightRenderer(THREE,scene) {
             for(const entry of spotPool)dispose(entry);spotPool.length=0;
             airGeometry?.dispose();airMaterial?.dispose();
             airGeometry=airMaterial=null;
+            spotDepthAtlas?.dispose();
+            spotDepthAtlas = spotDepthUniforms.portableSpotDepth.value = null;
+            uploadedSpotLayers.clear();
+            restoreUniformUploads?.();
+            restoreUniformUploads = uniformUploadContext = null;
             extraSources=[];extraUniforms=null;extraVector=null;lastSelection=null;renderContext=null;warmingLayout=null;
             warmedLayouts.clear();
             for(const material of materials.keys())detachMaterial(material);
@@ -864,6 +1102,10 @@ export function createPortableLightRenderer(THREE,scene) {
             if(scene.onBeforeRender===beforeRender)scene.onBeforeRender=previousBeforeRender;
         },
         get count(){return this.diagnostics.lights},
+        emitterWorldPosition(id) {
+            const entry = lights.get(id) || extraSources.find(({source}) => source.id === id);
+            return entry ? emitterPosition(entry) : null;
+        },
         get diagnostics(){
             const sources=[...[...lights.values()].filter(({light})=>light.intensity>0),...extraSources];
             const radial=sources.filter(({source})=>source.radial).length;

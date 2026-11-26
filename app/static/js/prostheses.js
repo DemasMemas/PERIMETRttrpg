@@ -66,7 +66,9 @@ export function renderProstheses(container,data,operate,canEdit,characterId) {
         }
         const cells = p.batteries ? inventory.filter(({item:source,path}) =>
             source.attributes?.rechargeable_battery && Number(source.attributes.charge_percent ?? 100) > 0
-            && Number(source.quantity ?? 1) === 1 && !path.includes('installedModules')) : [];
+            && Number(source.quantity ?? 1) >= 1 && !path.includes('installedModules'))
+            .flatMap(entry => Array.from({length: Math.min(p.batteries, Math.floor(Number(entry.item.quantity ?? 1)))},
+                (_, index) => ({...entry, unit: index + 1}))) : [];
         if (cells.length) {
             const label = document.createElement('label');
             label.textContent = `Выберите аккумуляторы · ${p.batteries} шт.`;
@@ -75,10 +77,10 @@ export function renderProstheses(container,data,operate,canEdit,characterId) {
             select.multiple = true;
             select.size = Math.min(4, Math.max(2, cells.length));
             select.disabled = disabled || active || item.broken;
-            cells.forEach(({item:cell}, index) => {
+            cells.forEach(({item:cell,unit}, index) => {
                 const option = document.createElement('option');
                 option.value = String(index);
-                option.textContent = `${cell.name} · ${Number(cell.attributes.charge_percent ?? 100).toFixed(1)}%`;
+                option.textContent = `${cell.name}${Number(cell.quantity ?? 1) > 1 ? ` · ${unit}-я из стопки` : ''} · ${Number(cell.attributes.charge_percent ?? 100).toFixed(1)}%`;
                 option.selected = cells.length === p.batteries;
                 select.append(option);
             });

@@ -124,8 +124,7 @@ def advance_object_fires(location_id):
             hp=max(0,profile['hp']-damage)
             next_props={**properties(entry),'cover_class':profile['class'],'cover_max_hp':profile['max_hp'],
                 'cover_hp':hp,'cover_base_physical_protection':profile['base_physical_protection'],
-                'cover_physical_protection':min(profile['physical_protection'],
-                    round(profile['base_physical_protection']*hp/profile['max_hp']))}
+                'cover_physical_protection':profile['base_physical_protection'] if hp > 0 else 0}
             set_properties(entry,next_props)
             state={'destroyed':hp<=0}
             affected.append({'type':'fire','tile_x':entry['x'],'tile_y':entry['y'],
@@ -224,6 +223,7 @@ def extinguishing_options(actor):
     from app.models import LocationCharacter
     from app.services.exceptions import ValidationError
     from app.services.inventory_access import calculate_inventory_access
+    from app.services.held_items import switch_cost, validate_take
     from app.services.general_consumable import _is_water_supply
     from app.services.character_traits import trait_count
     data=actor.character.data or {};water=[]
@@ -236,7 +236,8 @@ def extinguishing_options(actor):
                     _,litres=water_item(data,current)
                     access=calculate_inventory_access(data,current,item)
                     water.append({'path':current,'name':item.get('name','Вода'),'litres':litres,
-                        'action_points':max(1,int(access['retrieval_action_points'])),
+                        'action_points':max(1,int(access['retrieval_action_points'])) + switch_cost(
+                            data, item.get('id'), sides=validate_take(data, actor), actor=actor),
                         'source':access['source'],'limb_penalty':access['limb_penalty'],
                         'deep_pockets':access['source']=='pockets' and bool(trait_count(data,'Глубокие карманы'))})
                 except ValidationError:pass

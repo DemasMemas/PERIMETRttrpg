@@ -47,6 +47,42 @@ test('decimal separators, fractional values, integer radii and lamp precision ha
     assert.ok(Number.isNaN(readNumericInput(field)));
 });
 
+test('Удержание кнопки повторяет шаг и сохраняет один итог при отпускании', () => {
+    const timers = new Map();
+    let nextTimer = 0;
+    const context = vm.createContext({
+        setTimeout(callback) { timers.set(++nextTimer, callback); return nextTimer; },
+        clearTimeout(id) { timers.delete(id); },
+    });
+    vm.runInContext(source('worldNumericInputs.js').replaceAll('export ', ''), context);
+    const button = Object.assign(input(''), { isConnected: true, setPointerCapture() {} });
+    const pointer = { isPrimary: true, button: 0, pointerId: 1, preventDefault() {} };
+    let value = 0;
+    const saved = [];
+    context.bindRepeatedStep(button, {
+        step: () => { value += .25; },
+        commit: () => saved.push(value),
+    });
+    button.handlers.pointerdown(pointer);
+    for (let i = 0; i < 3; i++) {
+        const [id, callback] = timers.entries().next().value;
+        timers.delete(id);
+        callback();
+    }
+    assert.deepEqual(saved, []);
+    button.handlers.pointerup(pointer);
+    button.handlers.lostpointercapture(pointer);
+    button.handlers.click({ detail: 1 });
+    assert.deepEqual(saved, [1]);
+    assert.equal(timers.size, 0);
+    button.handlers.click({ detail: 0 });
+    assert.deepEqual(saved, [1, 1.25]);
+    button.handlers.pointerdown(pointer);
+    button.handlers.pointercancel(pointer);
+    assert.equal(timers.size, 0);
+    assert.deepEqual(saved, [1, 1.25]);
+});
+
 test('Enter/change/blur commit once, invalid drafts do not save, and failed saves can retry', async () => {
     const { bindNumericInput } = await numeric;
     const field = input('1', '0', '10');

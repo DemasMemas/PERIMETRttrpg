@@ -16,14 +16,14 @@ def put_on_ground(location, x, y, level, item):
     return put_items_on_ground(location, x, y, level, [item])
 
 
-def _ground_tile(location, x, y):
+def ground_tile(location, x, y):
     tile_x = min(location.grid_width - 1, max(0, int(x + .5)))
     tile_y = min(location.grid_height - 1, max(0, int(y + .5)))
     return tile_x, tile_y
 
 
 def put_items_on_ground(location, x, y, level, items):
-    tile_x, tile_y = _ground_tile(location, x, y)
+    tile_x, tile_y = ground_tile(location, x, y)
     ground = next((obj for obj in LocationObject.query.filter_by(location_id=location.id,
         type='ground_item', tile_x=tile_x, tile_y=tile_y).all()
         if (obj.properties or {}).get('floor_level', 0) == level and not (obj.properties or {}).get('gm_hidden')
@@ -54,7 +54,7 @@ class ContainerTransferService:
         if not actor or actor.character.lobby_id != lobby_id:
             raise NotFoundError('Character is not in this location')
         CharacterService.check_access(actor.character, user_id, edit=True)
-        tile_x, tile_y = _ground_tile(actor.location, actor.pos_x, actor.pos_y)
+        tile_x, tile_y = ground_tile(actor.location, actor.pos_x, actor.pos_y)
         obj = next((ground for ground in LocationObject.query.filter_by(
             location_id=location_id, type='ground_item', tile_x=tile_x, tile_y=tile_y).all()
             if (ground.properties or {}).get('floor_level', 0) == (actor.floor_level or 0)), None)
@@ -173,6 +173,9 @@ class ContainerTransferService:
                 moved['durability'] = max(0, float(moved.get('durability', maximum)) - 3)
         if direction == 'to_container':
             contents.append(moved)
+            if amount == quantity and path[:2] == ['inventory', 'held']:
+                from app.services.held_items import detach_hand_state
+                detach_hand_state(data, moved.get('id'))
             lights = data.setdefault('health', {}).setdefault('combatMeta', {}).get('portableLights')
             if isinstance(lights, list):
                 lights[:] = [binding for binding in lights if binding.get('id') != moved.get('id')]

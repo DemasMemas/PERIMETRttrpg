@@ -13,6 +13,7 @@ test('terrain decorations and structures remain visible outside line of sight', 
     let canSee = false;
     let onViewedFloor = true;
     let overlayRefreshes = 0;
+    let rosterRefreshes = 0;
     const tree = { visible: false, userData: { objType: 'tree', tileX: 2, tileZ: 2 } };
     const anomaly = { visible: true, userData: { objType: 'anomaly', tileX: 3, tileZ: 3 } };
     const wall = { visible: false, userData: { locationObject: { type: 'wall', x: 4, y: 4 } } };
@@ -23,6 +24,8 @@ test('terrain decorations and structures remain visible outside line of sight', 
         locationLevelVisible: () => onViewedFloor, decorDisplayLevel: () => 0,
         structureLevel: () => 0, structureBuildingId: () => null,
         scene: {}, currentLocationData: {}, locationProfiler: null,
+        locationPropOcclusion: null, pendingGrenadeMeshes: new Map(),
+        locationCreatureRoster: { refresh() { rosterRefreshes++; } },
         fogIsActive: () => true, loadFogMemory() {}, getFogVisionSources: () => [],
         fogMemory: new Map(), objectMeshes: [tree, anomaly], locationObjectMeshes: [wall, item],
         characterModels: new Map([[1, character]]),
@@ -59,6 +62,7 @@ test('terrain decorations and structures remain visible outside line of sight', 
     assert.equal(anomaly.visible, true);
     assert.equal(item.visible, true);
     assert.equal(character.model.visible, true);
+    assert.equal(rosterRefreshes, 2);
 });
 
 test('old fog memory does not create duplicate ghosts for visible structures', () => {
@@ -66,6 +70,7 @@ test('old fog memory does not create duplicate ghosts for visible structures', (
     const ghostEnd = source.indexOf('\nfunction getFogVisionSources(', ghostStart);
     assert.ok(ghostStart >= 0 && ghostEnd > ghostStart);
     const context = vm.createContext({
+        window:{isGM:false}, combatState:null,
         fogMemory: new Map([['1:1', { structures: [{ id: 7, type: 'wall' }], decorations: ['tree'] }]]),
         fogMemoryGhosts: new Map(),
         characterModels: new Map(),
@@ -87,6 +92,7 @@ test('a removed character leaves no ghost on a visible empty tile', () => {
     const ghosts = new Map([['character:42', oldGhost]]);
     const removed = [];
     const context = vm.createContext({
+        window:{isGM:false}, combatState:null,
         fogMemory: new Map([['2:0', { characters: [{ characterId: 42, posX: 2, posY: 0 }] }]]),
         fogMemoryGhosts: ghosts,
         characterModels: new Map(),

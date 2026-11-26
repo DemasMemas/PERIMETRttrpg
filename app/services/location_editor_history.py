@@ -110,6 +110,10 @@ def apply_object_edit(location_id, lobby_id, data):
             conflict()
         if not isinstance(item.get('after'), list):
             raise ValidationError('Expected decorations array')
+        from app.services.location_radiation import validate_source
+        for asset in item['after']:
+            if isinstance(asset, dict):
+                validate_source(asset)
         next_tiles[z][x]['objects'] = deepcopy(item['after'])
     def coordinates(item, seen):
         if not isinstance(item, dict) or type(item.get('x')) is not int or type(item.get('z')) is not int:

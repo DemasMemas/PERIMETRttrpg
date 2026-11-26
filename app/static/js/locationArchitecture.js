@@ -83,6 +83,140 @@ export function storeyPlan({ buildingId, sourceLevel, targetLevel, mode = 'copy'
     return { objects: result };
 }
 
+export const surfaceHasBreach = object => object?.properties?.surface_state === 'breached';
+export const surfaceBreachVariant = object => object?.properties?.surface_breach_variant ?? object?.id;
+
+// Нормированные сечения проёма. Те же точки используются в location_navigation.py.
+const slabFracture = [
+    [-.37, -.11, -.11], [-.30, -.23, .17], [-.18, -.30, .29],
+    [-.13, -.24, .35], [-.04, -.37, .28], [.06, -.31, .30],
+    [.12, -.34, .19], [.21, -.22, .27], [.29, -.25, .18],
+    [.35, -.12, .09], [.38, .015, .015],
+];
+
+function slabFractureProfile(width, depth, id) {
+    const variant = Math.abs(Number(id) || 0) % 4;
+    const mirrored = variant >= 2;
+    const entries = mirrored ? [...slabFracture].reverse() : slabFracture;
+    return entries.map(([x, low, high]) => [
+        (mirrored ? -x : x) * width,
+        (variant % 2 ? -high : low) * depth,
+        (variant % 2 ? -low : high) * depth,
+    ]);
+}
+
+function clipFractureBand(polygon, distance) {
+    const result = [];
+    for (let i = 0; i < polygon.length; i++) {
+        const a = polygon[i], b = polygon[(i + 1) % polygon.length];
+        const before = distance(a), after = distance(b);
+        if (before >= 0) result.push(a);
+        if (before * after < 0) {
+            const t = before / (before - after);
+            result.push([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]);
+        }
+    }
+    return result;
+}
+
+function fracturePieces(part, profile) {
+    const minX = part.x - part.width / 2, maxX = part.x + part.width / 2;
+    const minZ = part.z - part.depth / 2, maxZ = part.z + part.depth / 2;
+    const pieces = [];
+    let cursor = minX;
+    const keepRect = (from, to) => {
+        if (to > from) pieces.push({...part, x:(from + to) / 2, width:to - from});
+    };
+    for (let i = 1; i < profile.length; i++) {
+        const [x0, lo0, hi0] = profile[i - 1], [x1, lo1, hi1] = profile[i];
+        const from = Math.max(x0, minX), to = Math.min(x1, maxX);
+        if (from >= to) continue;
+        keepRect(cursor, from);
+        cursor = to;
+        const interpolate = (a, b, x) => a + (b - a) * (x - x0) / (x1 - x0);
+        const band = [[from,minZ], [to,minZ], [to,maxZ], [from,maxZ]];
+        const split = [clipFractureBand(band, ([x,z])=>interpolate(lo0,lo1,x)-z),
+            clipFractureBand(band, ([x,z])=>z-interpolate(hi0,hi1,x))];
+        for (const polygon of split) {
+            if (polygon.length < 3) continue;
+            const area = polygon.reduce((sum, [x, z], index) => {
+                const [nx, nz] = polygon[(index + 1) % polygon.length];
+                return sum + x * nz - z * nx;
+            }, 0);
+            if (area <= .000001) continue;
+            const xs = polygon.map(([x])=>x), zs = polygon.map(([,z])=>z);
+            const a = Math.min(...xs), b = Math.max(...xs), c = Math.min(...zs), d = Math.max(...zs);
+            pieces.push({x:(a+b)/2, z:(c+d)/2, width:b-a, depth:d-c, polygon});
+        }
+    }
+    keepRect(cursor, maxX);
+    return pieces;
+}
+
+export function slabWithBreach(width, depth, id, part = {x:0, z:0, width, depth}) {
+    return fracturePieces(part, slabFractureProfile(width, depth, id));
+}
+
+export function slabBreachOutline(width, depth, id) {
+    const profile = slabFractureProfile(width,depth,id);
+    return profile.map(([x,low])=>[x,low]).concat(profile.slice(1,-1).reverse().map(([x,,high])=>[x,high]));
+}
+
+export function floorPartContains(part, x, z) {
+    if (Math.abs(x-part.x) > part.width/2+1e-7 || Math.abs(z-part.z) > part.depth/2+1e-7) return false;
+    return !part.polygon || part.polygon.every(([a,b], i, points)=>{
+        const [c,d] = points[(i+1)%points.length];
+        return (c-a)*(z-b) - (d-b)*(x-a) >= -1e-7;
+    });
+}
+
+// От отметки пола вверх. Смещение кромок повторяет уступы сломанной стены.
+const wallFracture = [
+    [0, -.20, .27], [.11, -.23, .23], [.21, -.22, .28],
+    [.29, -.29, .25], [.42, -.27, .34], [.51, -.36, .32],
+    [.64, -.33, .39], [.72, -.42, .36], [.85, -.39, .42],
+    [.92, -.47, .42], [1, -.50, .47],
+];
+
+const generatedWallFractures = [
+    [[0,-.21,.37],[.13,-.25,.34],[.29,-.23,.43],[.47,-.34,.34],[.62,-.36,.26],[.79,-.47,.29],[1,-.47,.16]],
+    [[0,-.32,.18],[.16,-.28,.21],[.34,-.40,.23],[.46,-.46,.31],[.61,-.43,.41],[.82,-.31,.47],[1,-.25,.48]],
+    [[0,-.30,.29],[.16,-.37,.25],[.32,-.43,.38],[.53,-.35,.45],[.69,-.40,.42],[.86,-.33,.33],[1,-.34,.31]],
+];
+
+function wallFractureProfile(id) {
+    if (typeof id === 'object') return generatedWallFractures[id?.properties?.structural_damage?.profile]
+        || wallFractureProfile(surfaceBreachVariant(id));
+    return Math.abs(Number(id) || 0) % 2 ? wallFracture.map(([y,low,high])=>[y,-high,-low]) : wallFracture;
+}
+
+export function wallBreachBounds(id, height = null) {
+    const profile = wallFractureProfile(id);
+    if (height == null) return [Math.max(...profile.map(row=>row[1])),Math.min(...profile.map(row=>row[2]))];
+    const y = Math.max(0, Math.min(1, height));
+    const index = profile.findIndex(([value], i)=>i>0 && value>=y);
+    const [a,left,right] = profile[index-1], [b,nextLeft,nextRight] = profile[index];
+    const t = (y-a)/(b-a);
+    return [left+(nextLeft-left)*t,right+(nextRight-right)*t];
+}
+
+export function wallBreachPolygons(wall, pose, spans) {
+    const profile = wallFractureProfile(wall).map(([y,low,high])=>[y*pose.height,low*pose.width,high*pose.width]);
+    return spans.flatMap(({start,end,bottom,top}) =>
+        fracturePieces({x:(bottom+top)/2, z:(start+end)/2, width:top-bottom, depth:end-start}, profile)
+            .map(part=>part.polygon || slabPartPolygon(part))
+            .map(polygon=>polygon.map(([vertical,along])=>[along,vertical])));
+}
+
+export function slabPartPolygon({x,z,width,depth,polygon}) {
+    return polygon || [[x-width/2,z-depth/2],[x+width/2,z-depth/2],[x+width/2,z+depth/2],[x-width/2,z+depth/2]];
+}
+
+export function floorBreachSize(floor, pose) {
+    const scale=Math.max(.15,Math.min(1,Number(floor.properties?.surface_breach_scale)||1));
+    return [pose.width*scale,pose.depth*scale];
+}
+
 export function floorSlabParts(floor, objects, p = floorVisualPose(floor, objects)) {
     let parts = [{x:0,z:0,width:p.width,depth:p.depth}];
     for (const stair of objects || []) {
@@ -106,7 +240,9 @@ export function floorSlabParts(floor, objects, p = floorVisualPose(floor, object
                 .map(([l,h,t,u])=>({x:(l+h)/2,z:(t+u)/2,width:h-l,depth:u-t}));
         });
     }
-    return parts;
+    return surfaceHasBreach(floor)
+        ? parts.flatMap(part => slabWithBreach(...floorBreachSize(floor,p), surfaceBreachVariant(floor), part))
+        : parts;
 }
 
 export function structureLevelOffset(object) {
@@ -160,6 +296,47 @@ export function structurePose(object) {
         depth: Number(dimensions.depth),
         height: Number(dimensions.height),
     };
+}
+
+export function tiltedStructureSize({width,depth,height}, pitch=0, roll=0) {
+    const cx=Math.abs(Math.cos(pitch)),sx=Math.abs(Math.sin(pitch));
+    const cz=Math.abs(Math.cos(roll)),sz=Math.abs(Math.sin(roll));
+    return {width:cz*width+sz*height,depth:sx*(sz*width+cz*height)+cx*depth,
+        height:cx*(sz*width+cz*height)+sx*depth};
+}
+
+// Перекрытия с провалами не задают этажность кровли. При замене сохраняем
+// контур существующих верхних корпусов, а не накрываем каждый нижний пол.
+export function upperRoofFootprints(objects) {
+    const structure = objects.filter(o => ['floor', 'wall'].includes(o.type) && !o.properties?.roof_joint);
+    const levels = structure.map(structureLevel).filter(level => level >= 0);
+    if (!levels.length) return { error: 'У здания нет надземных этажей' };
+    const level = Math.max(...levels), rects = new Map();
+    const add = (x, z, width, depth) => {
+        const rect = {x, z, width, depth};
+        rects.set([x,z,width,depth].map(v => v.toFixed(5)).join(':'), rect);
+    };
+    for (const roof of objects.filter(o => o.type === 'roof' && structureLevel(o) === level)) {
+        const section = roof.properties?.roof_section, body = section?.bodies?.[section.owner];
+        if (!body || body.level !== section.level || !section.origin) continue;
+        const pose = structurePose(roof), angle = pose.angle - (section.angle || 0);
+        if (Math.abs(Math.sin(2 * angle)) > .0001) return {error: 'Сначала выровняйте корпуса по ортогональным осям'};
+        const corners = [[body.x,body.z],[body.x+body.width,body.z],
+            [body.x+body.width,body.z+body.depth],[body.x,body.z+body.depth]].map(([x,z]) => {
+            const dx=x-section.origin[0], dz=z-section.origin[1];
+            return [pose.x+dx*Math.cos(angle)+dz*Math.sin(angle),pose.z-dx*Math.sin(angle)+dz*Math.cos(angle)];
+        });
+        const xs=corners.map(p=>p[0]), zs=corners.map(p=>p[1]);
+        add(Math.min(...xs),Math.min(...zs),Math.max(...xs)-Math.min(...xs),Math.max(...zs)-Math.min(...zs));
+    }
+    if (!rects.size) for (const floor of structure.filter(o => o.type === 'floor' && structureLevel(o) === level)) {
+        const p=structurePose(floor);
+        if (Math.abs(Math.sin(2*p.angle)) > .0001) return {error: 'Сначала выровняйте корпуса по ортогональным осям'};
+        const width=Math.abs(p.axis.x)*p.width+Math.abs(p.normal.x)*p.depth;
+        const depth=Math.abs(p.axis.z)*p.width+Math.abs(p.normal.z)*p.depth;
+        add(p.x-width/2,p.z-depth/2,width,depth);
+    }
+    return rects.size ? {level,rects:[...rects.values()]} : {error:'На верхнем этаже нет пола или сохранённого контура крыши'};
 }
 
 export function floorVisualPose(object, objects) {
@@ -307,9 +484,34 @@ export function doorOnWall(door, wall) {
     return { along, width: b.width, height: b.height, bottom };
 }
 
+export function openingHasInfill(object) {
+    const p = object.properties || {};
+    if (object.type === 'door') return p.has_door ?? (p.visual_asset !== 'opening');
+    if (object.type === 'window') return p.has_glass ?? !(p.is_open
+        && ['damaged','ruins'].includes(p.building_generation?.condition));
+    return null;
+}
+
+export function openingHostWall(opening, objects) {
+    const openingPose = structurePose(opening);
+    let best = null, bestScore = -Infinity;
+    for (const wall of objects || []) {
+        if (wall?.type !== 'wall') continue;
+        const cut = doorOnWall(opening, wall);
+        if (!cut) continue;
+        const pose = structurePose(wall);
+        const overlap = Math.min(pose.width / 2, cut.along + cut.width / 2)
+            - Math.max(-pose.width / 2, cut.along - cut.width / 2);
+        const away = (openingPose.x - pose.x) * pose.normal.x + (openingPose.z - pose.z) * pose.normal.z;
+        const score = overlap - Math.abs(away);
+        if (score > bestScore) { best = wall; bestScore = score; }
+    }
+    return best;
+}
+
 export function doorFrameStyle(door, objects) {
     const doorPose = structurePose(door);
-    const wall = (objects || []).find(item => item?.type === 'wall' && doorOnWall(door, item));
+    const wall = openingHostWall(door, objects);
     if (!wall) {
         return { inWall: false, height: doorPose.height + 0.12,
             depth: doorPose.depth + 0.08, bottom: 0, color: '#4e3829' };
@@ -341,9 +543,19 @@ export function doorTrimLayout(width, height, frame, jamb = 0.09) {
     };
 }
 
-export function houseWallWear(x, y, start, end, openings = []) {
+export function openDoorLeafPose(door, objects) {
+    if (door.type !== 'door' || !door.properties?.is_open || !openingHasInfill(door)) return null;
+    const pose=structurePose(door), trim=doorTrimLayout(pose.width,pose.height,doorFrameStyle(door,objects));
+    return {...pose, x:pose.x+pose.axis.x*trim.pivotX+pose.normal.x*trim.panelWidth/2,
+        z:pose.z+pose.axis.z*trim.pivotX+pose.normal.z*trim.panelWidth/2,
+        axis:pose.normal, normal:{x:-pose.axis.x,z:-pose.axis.z},
+        width:trim.panelWidth, height:trim.panelHeight, elevation:trim.baseY};
+}
+
+export function houseWallWear(x, y, start, end, openings = [], levelOffset = 0) {
     const fade = (distance, range) => Math.max(0, 1 - distance / range);
-    const base = 0.055 * fade(y, 0.7);
+    // Цоколь относится ко всему зданию, а не начинается заново на каждом этаже.
+    const base = 0.055 * fade(y + levelOffset, 0.7);
     const corner = 0.025 * fade(Math.min(x - start, end - x), 0.7);
     let entrance = 0;
     for (const opening of openings) {

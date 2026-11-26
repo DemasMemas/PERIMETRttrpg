@@ -16,6 +16,27 @@ from app.services.weapon_catalog import attachment_slots, parse_weapon_size, nor
 from app.schemas.templates import ItemTemplateSchema
 
 
+def test_catalog_hematogen_exhaustion_is_only_a_no_water_consequence():
+    from app.services.equipment_catalog import load_catalog
+    item = next(item for item in load_catalog() if item['name'] == 'Плитка Гематогена')
+    profile = item['attributes']['consumable']
+    assert profile['direct']['requires_water_fraction'] == 1 / 3
+    assert profile['direct']['exhaustion_if_no_water'] == 1
+    assert 'exhaustion_delta' not in profile['direct']
+    assert not any(effect.get('type') == 'exhaustion' for effect in profile['effects'])
+
+
+def test_catalog_stimulants_use_current_addiction_groups():
+    from app.services.equipment_catalog import load_catalog
+    items = {item['name']: item for item in load_catalog()}
+    for name in ['Стимулятор Бык', 'Стимулятор Геракл', 'Стимулятор Грация', 'Стимулятор Б.О.Л.Т.', 'Стимулятор Болид']:
+        addiction = items[name]['attributes']['consumable']['addiction']
+        assert addiction['key'] == 'combat_stimulants'
+        assert addiction['chance'] == 20
+        assert {str(key):value for key,value in addiction['multipliers'].items()} == {'2':1.5,'3':2,'4':3}
+    assert items['Питательный стимулятор']['attributes']['consumable']['addiction'] is None
+
+
 def test_small_item_fraction_and_pouch_variants_have_different_semantics():
     from app.services.catalog_import import excel_fraction, volume, rig_templates
     assert excel_fraction('43862') == '1/2'
@@ -185,9 +206,22 @@ def test_equipment_workbook_imports_reference_items():
     assert lookup['headphones', 'ТактикКiт']['attributes']['noise_absorption'] == 10
     assert len([item for item in entries if item['category'] == 'armor_plate']) == 8
     assert len([item for item in entries if item['category'] == 'vest']) == 25
+    ready = {item['name']: item['attributes'] for item in entries
+             if item['category'] == 'vest' and item['attributes']['modular'] is False}
+    assert [len(attrs['pouches']) for attrs in ready.values()] == [5, 5, 6, 7, 10, 6, 7, 10, 9, 9, 10]
+    assert [(pouch['name'], pouch['capacity']) for pouch in ready['Разгрузка ВиТ-101']['pouches']] == (
+        [('Гранатный', 1)] * 2 + [('Медицинский', 2)] * 2
+        + [('Магазинный', 2)] * 4 + [('Магазинный', 3)] * 2
+    )
+    assert {name for name, attrs in ready.items() if attrs.get('loader_attachment')} == {
+        'Разгрузка 4В227', 'Разгрузка "Тактик"', 'Разгрузка ВиТ-404',
+    }
     assert len([item for item in entries if item['category'] == 'pouch']) == 22
     assert not any(item['category'] == 'ammo' and item['name'].startswith('Подствольный') for item in entries)
-    assert all(item['attributes']['compatible_weapon_names'] for item in entries if item['category'] == 'magazine')
+    feeder = lookup['magazine', 'Снаряжатель магазина']
+    assert feeder['attributes']['loadingTool'] == 'feeder'
+    assert all(item['attributes']['compatible_weapon_names'] for item in entries
+               if item['category'] == 'magazine' and item['attributes'].get('loadingTool') != 'feeder')
 
 
 def test_full_catalog_migration_preserves_existing_items_and_resolves_magazines(app, monkeypatch):
@@ -610,6 +644,22 @@ def test_weapon_slots_are_available_without_reimporting_old_catalog():
     assert original["attributes"] == {"accuracy": 1}
     assert [slot["type"] for slot in attachment_slots("Гранатомёты")] == ["scope", "handguard"]
     assert attachment_slots("Пистолеты", []) == []
+
+
+def test_old_global_catalog_descriptions_use_template_rules_and_preserve_authored_text():
+    from app.schemas.lobby_templates import LobbyItemTemplateSchema
+
+    global_schema = ItemTemplateSchema()
+    revolver = {'name': 'Револьвер Шершень', 'category': 'weapon', 'description': '',
+                'attributes': {'fixedMagazine': True, 'fire_modes': {'duplex_size': 4}}}
+    magazine = {'name': 'Магазин Пистолетный Увеличенный 9x18', 'category': 'magazine',
+                'attributes': {'caliber': '9x18', 'compatible_weapons': []}}
+    assert 'залп из 4 выстрелов' in global_schema.dump(revolver)['description']
+    assert 'того же калибра' in global_schema.dump(magazine)['description']
+    assert not global_schema.dump({**magazine, 'attributes': {'caliber': '9x18', 'compatible_weapons': [17]}})['description']
+    assert global_schema.dump({'name': 'ГСШ-01', 'category': 'headphones'})['description']
+    assert global_schema.dump({**revolver, 'description': 'Пометка мастера'})['description'] == 'Пометка мастера'
+    assert LobbyItemTemplateSchema().dump(revolver)['description'] == ''
 
 
 def test_dual_weapon_size_survives_excel_date_conversion():

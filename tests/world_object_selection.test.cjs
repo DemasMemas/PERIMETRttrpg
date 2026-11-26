@@ -166,7 +166,7 @@ test('group commit sends all expected snapshots in one request and resolves fina
 test('Короткий Q после дробного удержания сохраняет ровно15 градусов на границе359',async()=>{
  const {worldObjectMouseTransform}=await modulePromise;
  const vm=require('node:vm'),source=fs.readFileSync(path.join(__dirname,'../app/static/js/mapEdit.js'),'utf8');
- const start=source.indexOf('export function rotateWorldObjectPlacement('),end=source.indexOf('window.cancelWorldObjectPlacement',start);
+ const start=source.indexOf('export function getWorldObjectRotationContext('),end=source.indexOf('window.cancelWorldObjectPlacement',start);
  let value=344.5;
  const context=vm.createContext({window:{isLocationActive:false,worldEditorTool:'objects'},AppState:{isGM:true,editMode:true},
   selectedWorldObject:'factory',roadLinkActive:false,choosingExistingObjectTarget:false,document:{getElementById:()=>null},
@@ -180,7 +180,7 @@ test('Выделенный объект глобальной карты такж
  const {worldObjectMouseTransform}=await modulePromise,vm=require('node:vm');
  const source=fs.readFileSync(path.join(__dirname,'../app/static/js/worldObjectEditor.js'),'utf8'),start=source.indexOf('    const rotationContext ='),end=source.indexOf("    document.addEventListener('input'",start);
  let handler;const object={rotation:344.5};
- const context=vm.createContext({window:{addEventListener:(_,fn)=>handler=fn},document:{getElementById:()=>null},
+ const context=vm.createContext({window:{addEventListener:(_,fn)=>handler=fn,startMapRotationHold:(_event,rotate)=>rotate(-1,1)},document:{getElementById:()=>null},
   available:()=>true,selection:{selected:{object},members:[{}],busy:false},field:()=>({hidden:false}),
   quickGeneration:0,quickTarget:null,quickSaving:false,gesture:null,isTypingTarget:()=>false,worldObjectMouseTransform,
   nudge:change=>Object.assign(object,change),cancelGesture:()=>{}});

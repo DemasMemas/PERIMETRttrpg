@@ -10,14 +10,17 @@ const end=source.indexOf('\nfunction getEffectiveTorsoProtection(',start);
 assert.ok(start>=0&&end>start);
 const context=vm.createContext({allTemplatesCache:[],templatesCache:{},currentLobbyId:1});
 const containerKind = source.match(/^function artifactContainerKind\([\s\S]*?^\}/m)[0];
-vm.runInContext(containerKind + '\n' + source.slice(start,end),context);
+const itemTemplate = source.match(/^function getInventoryItemTemplate\([\s\S]*?^\}/m)[0];
+vm.runInContext(containerKind + '\n' + itemTemplate + '\n' + source.slice(start,end),context);
 
 test('крепление ПНВ добавляет слот шлему и не дублирует штатный',()=>{
     const helmet={category:'helmet',attributes:{slots:[{type:'visor',label:'Забрало'}]}};
     assert.deepEqual(Array.from(context.getItemSlots(helmet),slot=>slot.type),['visor']);
     helmet.modifications=[{ruleId:'armor-g25'}];
-    assert.deepEqual(Array.from(context.getItemSlots(helmet),slot=>slot.type),['visor','nvg']);
+    assert.deepEqual(Array.from(context.getItemSlots(helmet),slot=>slot.type),['visor','helmet_device']);
     helmet.attributes.slots.push({type:'nvg',label:'ПНВ'});
+    assert.deepEqual(Array.from(context.getItemSlots(helmet),slot=>slot.type),['visor','helmet_device']);
+    helmet.installedModules=[{slotType:'nvg'}];
     assert.deepEqual(Array.from(context.getItemSlots(helmet),slot=>slot.type),['visor','nvg']);
 });
 

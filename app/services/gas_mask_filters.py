@@ -1,8 +1,10 @@
 from copy import deepcopy
 from typing import Any, Dict, Iterable, List, Tuple
+from uuid import uuid4
 
 
 FILTER_SLOT = "filter"
+ACTIVATED_CHARCOAL = "Активированный уголь (Таблетка)"
 
 
 def _number(value: Any, default: float = 0) -> float:
@@ -12,7 +14,7 @@ def _number(value: Any, default: float = 0) -> float:
         return default
 
 
-def _filter_capacity(item: Dict[str, Any]) -> float:
+def filter_capacity(item: Dict[str, Any]) -> float:
     attributes = item.get("attributes") if isinstance(item.get("attributes"), dict) else {}
     consumable = attributes.get("consumable") if isinstance(attributes.get("consumable"), dict) else {}
     direct = consumable.get("direct") if isinstance(consumable.get("direct"), dict) else {}
@@ -26,7 +28,7 @@ def _filter_capacity(item: Dict[str, Any]) -> float:
 def filter_charges(item: Dict[str, Any]) -> float:
     attributes = item.get("attributes") if isinstance(item.get("attributes"), dict) else {}
     return max(0, _number(
-        item.get("durability", attributes.get("durability", _filter_capacity(item))),
+        item.get("durability", attributes.get("durability", filter_capacity(item))),
     ))
 
 
@@ -99,11 +101,12 @@ def _take_inventory_filter(character_data: Dict[str, Any]) -> Dict[str, Any] | N
     if quantity > 1:
         source["quantity"] = quantity - 1
         replacement["quantity"] = 1
+        replacement["id"] = str(uuid4())
     else:
         container.pop(index)
 
     charges = filter_charges(replacement)
-    capacity = max(charges, _filter_capacity(replacement))
+    capacity = max(charges, filter_capacity(replacement))
     replacement["category"] = "gas_mask_module"
     replacement["subcategory"] = FILTER_SLOT
     replacement["slotType"] = FILTER_SLOT
@@ -152,10 +155,12 @@ def consume_equipped_filter_charges(character_data: Dict[str, Any], amount: floa
             continue
 
         result["empty"] += 1
-        if item.get("autoReplaceFilters") is not True:
-            continue
         modules.pop(filter_index)
         result["removed"] += 1
+        installed.pop("sourcePath", None)
+        character_data.setdefault("inventory", {}).setdefault("backpack", []).append(installed)
+        if item.get("autoReplaceFilters") is not True:
+            continue
         replacement = _take_inventory_filter(character_data)
         if replacement:
             modules.append(replacement)

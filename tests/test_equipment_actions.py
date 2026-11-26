@@ -6,6 +6,7 @@ import pytest
 from app.extensions import db
 from app.models.templates import ItemTemplate
 from app.services.combat import CombatService
+from app.services.equipment_catalog import load_catalog
 from app.services.exceptions import ValidationError
 from test_grenade_rules import grenade_game
 
@@ -41,10 +42,10 @@ def test_fragment_glasses_are_incompatible_in_both_equipment_orders(app):
     validate_glasses(data)
     mask = add_template('Проверочный противогаз', 'gas_mask')
     data['inventory']['pockets'].append(inventory_item(mask))
-    with pytest.raises(ValidationError, match='очк'):
+    with pytest.raises(ValidationError, match='(?i)очки'):
         CombatService.equipment_action_details(data, 'equip', 'gasMask', item_path=['inventory','pockets',0])
     data['equipment']['gasMask'] = inventory_item(mask)
-    with pytest.raises(ValidationError, match='очк'):
+    with pytest.raises(ValidationError, match='(?i)очки'):
         validate_glasses(data)
     data['equipment'].pop('gasMask')
     helmet = add_template('Шлем с забралом', 'helmet', attributes={'slots':[{'type':'visor'}]})
@@ -53,11 +54,47 @@ def test_fragment_glasses_are_incompatible_in_both_equipment_orders(app):
         CombatService.equipment_action_details(data, 'equip', 'helmet', item_path=['inventory','pockets',1])
 
 
+@pytest.mark.parametrize('name,slot,attrs,allowed', [
+    ('Противогаз Респиратор', 'gasMask', {}, 'all'),
+    ('Противогаз ГП-7', 'gasMask', {}, 'none'),
+    ('Шлем Воевода', 'helmet', {}, 'none'),
+    ('Шлем Гусар', 'helmet', {'integrated_visor': True}, 'civilian'),
+])
+def test_eyewear_compatibility_uses_the_type_of_face_protection(app, name, slot, attrs, allowed):
+    from app.services.equipment_passives import validate_glasses
+    helmet = add_template(name, 'gas_mask' if slot == 'gasMask' else slot, attributes=attrs)
+    fixed_item = inventory_item(helmet)
+    for glasses in ({'name': 'Солнцезащитные очки Пилот'},
+                    {'name': 'Противоосколочные очки СтекИКо', 'eyePhysicalProtection': 5}):
+        data = {'equipment': {'glasses': glasses}, 'inventory': {'pockets': [fixed_item]}}
+        worn = {'equipment': {'glasses': glasses, slot: fixed_item}}
+        if allowed == 'all' or allowed == 'civilian' and 'eyePhysicalProtection' not in glasses:
+            validate_glasses(worn)
+            CombatService.equipment_action_details(data, 'equip', slot, item_path=['inventory','pockets',0])
+        else:
+            with pytest.raises(ValidationError, match='очки|Очки'):
+                validate_glasses(worn)
+            with pytest.raises(ValidationError, match='очки|Очки'):
+                CombatService.equipment_action_details(data, 'equip', slot, item_path=['inventory','pockets',0])
+
+
 def test_fragment_glasses_protect_eyes_but_do_not_cover_ears_or_whole_head(app):
     data = {'equipment': {'glasses': {'eyePhysicalProtection':15}}}
     assert CombatService._target_armor(data, 'head', 'eyes')[0] == 15
     assert CombatService._target_armor(data, 'head', 'ears')[0] == 0
     assert CombatService._target_armor(data, 'head')[0] == 0
+
+
+def test_rigid_helmet_cannot_be_equipped_over_a_strap_headlamp(app):
+    helmet = add_template('Шлем Витязь 4В76', 'helmet')
+    hat = add_template('Панама', 'helmet')
+    lamp = {'id': 'lamp', 'name': 'Налобный фонарик', 'attributes': {'portable_light': 'head'}}
+    data = {'inventory': {'pockets': [inventory_item(helmet), inventory_item(hat), lamp]},
+            'health': {'combatMeta': {'portableLights': [{'id': 'lamp', 'mount': 'head', 'on': False}]}}}
+    with pytest.raises(ValidationError, match='снимите налобный фонарь'):
+        CombatService.equipment_action_details(data, 'equip', 'helmet', item_path=['inventory', 'pockets', 0])
+    assert CombatService.equipment_action_details(data, 'equip', 'helmet',
+                                                 item_path=['inventory', 'pockets', 1])['item']['name'] == 'Панама'
 
 
 @pytest.mark.parametrize('strength,normal,wrapped', [(8,10,25), (10,10,25), (14,20,30), (20,50,75)])
@@ -116,11 +153,116 @@ def inventory_item(template, **updates):
     return item
 
 
+@pytest.mark.parametrize('entry', [item for item in load_catalog()
+                                   if item['category'] in {'gloves', 'glasses', 'jewelry'}],
+                         ids=lambda entry: entry['name'])
+def test_catalog_cosmetic_passives_are_used_for_worn_items(app, entry):
+    from app.services.equipment_passives import craft_difficulty_modifier
+
+    category, attrs = entry['category'], entry['attributes']
+    template = add_template(entry['name'], category, attributes=attrs)
+    item = {'name': template.name, 'templateId': template.id}
+    slots = [category]
+    if category == 'jewelry':
+        kind = attrs['jewelry_kind']
+        slots = ['bracelet1', 'bracelet2'] if kind == 'bracelet' else [kind]
+    for slot in slots:
+        data = {'equipment': {slot: item}, 'health': {'effects': []}}
+        check = CombatService._narrative_skill_check(data, 'skills.social.charisma')
+        assert check['equipment_modifier'] == pytest.approx(attrs.get('charisma_bonus', 0))
+    if category == 'glasses':
+        assert CombatService._received_flash(data, 100, 0, 1) == round(100 * attrs['flash_protection'])
+        assert CombatService._target_armor(data, 'head', 'eyes')[0] == attrs['eye_physical_protection']
+        assert CombatService._target_armor(data, 'head', 'ears')[0] == 0
+    if 'anomaly_protection_bonus' in attrs:
+        armor = attrs['anomaly_protection_bonus']
+        for element in ('thermal', 'electric', 'chemical', 'radiation'):
+            assert CombatService._target_elemental_protection(data, element) == armor
+        assert CombatService._equipped_radiation_protection(data) == armor
+    if 'craft_difficulty_modifier' in attrs:
+        item['name'] = 'Рабочие'  # Старое имя всё ещё встречается в сохранённых листах.
+        assert craft_difficulty_modifier(data) == attrs['craft_difficulty_modifier']
+    if 'unarmed_damage_factor' in attrs:
+        assert CombatService._virtual_melee_profile('unarmed', character_data=data)['damage'] == attrs['unarmed_damage_minimum']
+    data = {'inventory': {'pockets': [item]}, 'health': {'effects': []}}
+    assert CombatService._narrative_skill_check(data, 'skills.social.charisma')['equipment_modifier'] == 0
+
+
+@pytest.mark.parametrize('category,slot', [
+    ('armor', 'armor'), ('helmet', 'helmet'), ('gas_mask', 'gasMask'), ('mask', 'mask'),
+])
+def test_equipping_from_stack_preserves_remaining_items(app, category, slot):
+    template = add_template('Stacked equipment', category)
+    stack = inventory_item(template, id='stack', quantity=3)
+    data = {'inventory': {'pockets': [stack]}}
+    plan = CombatService.equipment_action_details(
+        data, 'equip', slot, item_path=['inventory', 'pockets', 0],
+    )
+
+    CombatService.apply_equipment_action(data, plan)
+
+    equipped = data['equipment'][slot]
+    assert equipped['quantity'] == 1
+    assert equipped['id'] != stack['id']
+    assert data['inventory']['pockets'] == [stack]
+    assert stack['id'] == 'stack'
+    assert stack['quantity'] == 2
+
+
 CATALOG_ARMOR = [
     item for item in json.loads((Path(__file__).resolve().parents[1] / 'app/data/equipment_catalog.json')
                                .read_text(encoding='utf-8'))['templates']
     if item['category'] in {'armor', 'helmet'} and item['attributes'].get('max_durability', 0) > 0
 ]
+
+CATALOG_GAS_MASKS = [
+    item for item in json.loads((Path(__file__).resolve().parents[1] / 'app/data/equipment_catalog.json')
+                               .read_text(encoding='utf-8'))['templates']
+    if item['category'] == 'gas_mask'
+]
+
+
+@pytest.mark.parametrize('entry', CATALOG_GAS_MASKS, ids=[item['name'] for item in CATALOG_GAS_MASKS])
+@pytest.mark.parametrize('current', [None, 0, 2])
+def test_catalog_gas_masks_start_full_but_keep_existing_damage(app, entry, current):
+    maximum = {'Противогаз Респиратор': 5, 'Противогаз ГП-5': 8, 'Противогаз ГП-9В': 10,
+               'Противогаз ГП-7': 12, 'Противогаз СП-10': 16, 'Противогаз МП-50': 20}[entry['name']]
+    assert entry['attributes']['max_durability'] == maximum
+    template = add_template(entry['name'], 'gas_mask', attributes=entry['attributes'])
+    data = {'inventory': {'pockets': [inventory_item(template, durability=current, maxDurability=None)]}}
+    details = CombatService.equipment_action_details(data, 'equip', 'gasMask', item_path=['inventory', 'pockets', 0])
+    CombatService.apply_equipment_action(data, details)
+    worn = data['equipment']['gasMask']
+    assert worn['durability'] == (maximum if current is None else current)
+    assert worn['maxDurability'] == maximum
+
+
+@pytest.mark.parametrize('entry', [item for item in CATALOG_ARMOR
+                                if item['attributes'].get('modification_category') == 'Шлема-противогазы'])
+def test_catalog_filter_helmets_take_stage_damage_and_can_be_repaired(app, entry):
+    from app.services.equipment_repair import _repair_armor, gas_mask_repair_state
+    template = add_template(entry['name'], 'helmet', attributes=entry['attributes'])
+    helmet = CombatService._prepare_equipped_item(inventory_item(template), 'helmet', template)
+    assert not CombatService._uses_gas_mask_durability('helmet', helmet, entry['attributes'])
+    assert gas_mask_repair_state(helmet, template) is None
+    maximum = helmet['durability']
+    capacity = helmet['stageDurability']
+    _, layers = CombatService._target_armor({'equipment': {'helmet': helmet}}, 'head', 'face')
+    assert any(layer['item'] is helmet and not layer['is_gas_mask'] for layer in layers)
+    result = CombatService._apply_anomaly_equipment_damage(
+        {'equipment': {'helmet': helmet}}, capacity + 0.5,
+        {'category': 'thermal', 'armor_damage_multiplier': 2})
+    assert result[0]['stage_before'] == 1 and result[0]['stage_after'] == 3
+    assert helmet['durability'] == maximum
+    assert helmet['currentStageDurability'] == capacity - 1
+    repaired = _repair_armor(helmet, {'kind': 'armor'}, template)
+    assert repaired['stage_after'] == 2
+    assert helmet['currentStageDurability'] == helmet['stageDurability']
+    CombatService._damage_armor_item(helmet, entry['attributes'], helmet['stageDurability'] * 3)
+    assert helmet['stage'] == 5 and helmet['currentStageDurability'] == 0
+    repaired = _repair_armor(helmet, {'kind': 'armor'}, template)
+    assert repaired['stage_after'] == 4
+    assert helmet['currentStageDurability'] == helmet['stageDurability'] > 0
 
 
 @pytest.mark.parametrize('entry', CATALOG_ARMOR, ids=[item['name'] for item in CATALOG_ARMOR])
@@ -328,10 +470,23 @@ def test_integrated_helmet_follows_armor(app):
     assert data["equipment"]["helmet"]["integratedWithArmor"] is True
     assert data["equipment"]["helmet"]["name"] == "Suit helmet"
     assert data["equipment"]["helmet"]["protection"]["physical"] == 0.35
+    from app.services.crafting import modification_target, modification_targets
+    from app.services.equipment_modifications import make_record
+
+    visor_entry = next(entry for entry in modification_targets(data) if entry.get('uninitialized_visor'))
+    assert visor_entry['parent_path'] == ['equipment', 'helmet']
+    assert visor_entry['slots']['family'] == 'Забрала'
+    visor = modification_target(data, visor_entry['path'], materialize_visor=True)
+    visor['modifications'] = [make_record('armor-g18')]
 
     remove = CombatService.equipment_action_details(data, "unequip", "armor", in_combat=True)
     CombatService.apply_equipment_action(data, remove)
     assert "helmet" not in data["equipment"]
+    equip = CombatService.equipment_action_details(
+        data, "equip", "armor", item_path=["inventory", "pockets", 0], in_combat=True,
+    )
+    CombatService.apply_equipment_action(data, equip)
+    assert data['equipment']['helmet']['installedModules'] == [visor]
 
 
 @pytest.mark.parametrize(
@@ -359,6 +514,29 @@ def test_integrated_helmet_armor_does_not_overwrite_head_equipment(app, occupied
             "armor",
             item_path=["inventory", "backpack", 0],
         )
+
+
+@pytest.mark.parametrize(('kind','family_name','blocks_mask'), [
+    ('headwear', None, False), ('open', 'Шлема без забрала', False),
+    ('visor', 'Шлема с забралом', True), ('gas_mask', 'Шлема-противогазы', True),
+])
+def test_custom_helmet_kind_selects_modifications_and_overrides_the_catalog_name(app, kind, family_name, blocks_mask):
+    from app.services.equipment_modifications import family
+    from app.services.helmet_compatibility import is_gas_mask_helmet
+    from app.services.combat import CombatService
+
+    helmet = {
+        'category': 'helmet',
+        'name': 'Шлем Блокпост',
+        'attributes': {
+            'helmet_kind': kind,
+            'integrated_visor': kind in ('visor', 'gas_mask'),
+            'requires_filter': kind == 'gas_mask',
+        },
+    }
+    assert family(helmet) == family_name
+    assert is_gas_mask_helmet(helmet) == (kind == 'gas_mask')
+    assert CombatService._helmet_blocks_gas_mask(helmet) == blocks_mask
 
 
 def test_visor_helmet_and_gas_mask_are_mutually_exclusive(app):

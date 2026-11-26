@@ -45,7 +45,7 @@ def test_same_account_notes_can_be_opened_on_another_pda_without_moving_books(ac
     assert not pair['actor_character'].data['inventory']['pockets'][1].get('contents')
 
 
-def test_authenticated_device_keeps_account_after_drop_and_pickup_by_another_carrier(account_game):
+def test_authenticated_device_locks_after_drop_and_pickup_by_another_carrier(account_game):
     pair=account_game;first=register(pair);register(pair,1,'second-account');actor=pair['actor_character'];target=pair['target_character']
     target.data={'inventory':{'pockets':[{'id':'third-pda','name':'КПК','category':'misc','quantity':1}],'backpack':[]}}
     db.session.commit()
@@ -57,10 +57,14 @@ def test_authenticated_device_keeps_account_after_drop_and_pickup_by_another_car
     ContainerTransferService.transfer(pair['lobby'].id,obj.id,pair['target_user']['id'],{'character_id':target.id,
         'character_revision':target.revision,'object_revision':obj.revision,'direction':'to_character','item_path':['contents',0],'expected_item':item,'amount':1})
     picked=account_status(target.id,pair['target_user']['id'],{'item_path':['inventory','backpack',0],'item_id':'first-pda'})
-    assert picked['account']['id']==first['account']['id']
+    assert picked['account'] is None and picked['heartbeat']['status'] == 'detached'
     assert target.data['inventory']['backpack'][0]['contents'][0]['id']=='book-one'
     entries=[entry for entry in registry(pair['lobby'].id,pair['location'].id) if entry['character'].id==target.id]
-    assert {entry['account'].login for entry in entries}=={'third-account','first-account'}
+    assert {entry['account'].login for entry in entries if entry['account']}=={'third-account'}
+    account_action(target.id,pair['target_user']['id'],'login',{'item_path':['inventory','backpack',0],
+        'item_id':'first-pda','login':first['account']['login'],'password':'synthetic-password'})
+    assert account_status(target.id,pair['target_user']['id'],
+        {'item_path':['inventory','backpack',0],'item_id':'first-pda'})['account']['id'] == first['account']['id']
 
 
 def test_physical_login_cannot_be_forged_or_cross_world_boundary(account_game):

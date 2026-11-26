@@ -4,6 +4,24 @@ import math
 from app.services.slippery_movement import terrain_segments
 
 STOREY_HEIGHT = 2.4
+# Нормированные сечения совпадают с locationArchitecture.js.
+SLAB_FRACTURE = (
+    (-.37, -.11, -.11), (-.30, -.23, .17), (-.18, -.30, .29),
+    (-.13, -.24, .35), (-.04, -.37, .28), (.06, -.31, .30),
+    (.12, -.34, .19), (.21, -.22, .27), (.29, -.25, .18),
+    (.35, -.12, .09), (.38, .015, .015),
+)
+WALL_FRACTURE = (
+    (0, -.20, .27), (.11, -.23, .23), (.21, -.22, .28),
+    (.29, -.29, .25), (.42, -.27, .34), (.51, -.36, .32),
+    (.64, -.33, .39), (.72, -.42, .36), (.85, -.39, .42),
+    (.92, -.47, .42), (1, -.50, .47),
+)
+GENERATED_WALL_FRACTURES = (
+    ((0,-.21,.37),(.13,-.25,.34),(.29,-.23,.43),(.47,-.34,.34),(.62,-.36,.26),(.79,-.47,.29),(1,-.47,.16)),
+    ((0,-.32,.18),(.16,-.28,.21),(.34,-.40,.23),(.46,-.46,.31),(.61,-.43,.41),(.82,-.31,.47),(1,-.25,.48)),
+    ((0,-.30,.29),(.16,-.37,.25),(.32,-.43,.38),(.53,-.35,.45),(.69,-.40,.42),(.86,-.33,.33),(1,-.34,.31)),
+)
 
 
 def level_of(item):
@@ -46,9 +64,88 @@ def local_point(item, x, y):
     return dx * math.cos(angle) - dy * math.sin(angle), dx * math.sin(angle) + dy * math.cos(angle), w, d
 
 
+def tilted_structure_size(width, depth, height, properties):
+    pitch = number(properties.get('tilt_x'), 0)
+    roll = number(properties.get('tilt_z'), 0)
+    cx, sx = abs(math.cos(pitch)), abs(math.sin(pitch))
+    cz, sz = abs(math.cos(roll)), abs(math.sin(roll))
+    rotated_height = sz * width + cz * height
+    return cz * width + sz * height, sx * rotated_height + cx * depth, cx * rotated_height + sx * depth
+
+
 def contains(item, x, y):
     a, b, w, d = local_point(item, x, y)
-    return abs(a) < w / 2 - .00001 and abs(b) < d / 2 - .00001
+    if abs(a) >= w / 2 - .00001 or abs(b) >= d / 2 - .00001:
+        return False
+    kind = value(item, 'type')
+    if kind in {'floor', 'roof'} and surface_has_breach(item):
+        properties = value(item, 'properties', {}) or {}
+        scale = max(.15, min(1, number(properties.get('surface_breach_scale'), 1) or 1)) if kind == 'floor' else 1
+        if slab_breach_contains(item, a / (w * scale), b / (d * scale)):
+            return False
+    if kind == 'roof':
+        section = (value(item, 'properties', {}) or {}).get('roof_section')
+        footprint = section.get('footprint') if isinstance(section, dict) else None
+        if isinstance(footprint, list):
+            native = section.get('nativeSize')
+            if not isinstance(native, dict):
+                native = {}
+            width, depth = number(native.get('width'), w), number(native.get('depth'), d)
+            return any(_convex_roof_part_contains(part, a * width / w, b * depth / d) for part in footprint)
+    return True
+
+
+def _convex_roof_part_contains(part, x, z):
+    if not isinstance(part, list) or len(part) < 3:
+        return False
+    if not all(isinstance(point, list) and len(point) == 2 for point in part):
+        return False
+    points = [(number(a, math.nan), number(b, math.nan)) for a, b in part]
+    return all((c - a) * (z - b) - (d - b) * (x - a) >= -1e-7
+               for (a, b), (c, d) in zip(points, points[1:] + points[:1]))
+
+
+def surface_has_breach(item):
+    return (value(item, 'properties', {}) or {}).get('surface_state') == 'breached'
+
+
+def breach_variant(item):
+    props = value(item, 'properties', {}) or {}
+    return abs(int(number(props.get('surface_breach_variant', value(item, 'id')), 0))) % 4
+
+
+def opening_has_infill(item):
+    props = value(item, 'properties', {}) or {}
+    kind = value(item, 'type') or value(item, 'object_type')
+    if kind == 'door':
+        return props.get('has_door', props.get('visual_asset') != 'opening')
+    if kind == 'window':
+        generated = props.get('building_generation') or {}
+        return props.get('has_glass', not (props.get('is_open') and generated.get('condition') in {'damaged', 'ruins'}))
+    return None
+
+
+def slab_breach_contains(item, x, z):
+    variant = breach_variant(item)
+    if variant >= 2:
+        x = -x
+    if variant % 2:
+        z = -z
+    for (a, low, high), (b, next_low, next_high) in zip(SLAB_FRACTURE, SLAB_FRACTURE[1:]):
+        if a <= x <= b:
+            fraction = (x - a) / (b - a)
+            return low + (next_low - low) * fraction < z < high + (next_high - high) * fraction
+    return False
+
+
+def wall_breach_profile(item):
+    damage = (value(item, 'properties', {}) or {}).get('structural_damage') or {}
+    profile = damage.get('profile')
+    if type(profile) is int and 0 <= profile < len(GENERATED_WALL_FRACTURES):
+        return GENERATED_WALL_FRACTURES[profile]
+    if breach_variant(item) % 2:
+        return tuple((y, -high, -low) for y, low, high in WALL_FRACTURE)
+    return WALL_FRACTURE
 
 
 def ground(location, x, y):
@@ -58,13 +155,13 @@ def ground(location, x, y):
     return number((tile or {}).get('height'), 1)
 
 
-def opening_at(objects, level, x, y, building_id=None):
-    """Horizontal passage; a closed hatch seals even an existing stairwell."""
+def opening_at(objects, level, x, y, building_id=None, *, include_closed_hatches=False):
+    """При расчёте перекрытия проём учитывается отдельно от створки."""
     peers = [o for o in objects if building_id is None or (value(o, 'properties', {}) or {}).get('building_id') == building_id]
     hatches = [o for o in peers if value(o, 'type') == 'hatch' and level_of(o) == level and contains(o, x, y)]
-    if any(not (value(o, 'properties', {}) or {}).get('is_open') for o in hatches):
-        return False
-    return bool(hatches) or any(value(o,'type') == 'floor_opening' and level_of(o) == level and contains(o,x,y) for o in peers) or any(value(o, 'type') in {'stairs', 'ladder'} and level_of(o)+1 == level
+    if hatches:
+        return include_closed_hatches or all((value(o, 'properties', {}) or {}).get('is_open') for o in hatches)
+    return any(value(o,'type') == 'floor_opening' and level_of(o) == level and contains(o,x,y) for o in peers) or any(value(o, 'type') in {'stairs', 'ladder'} and level_of(o)+1 == level
                                and contains(o, x, y) for o in peers)
 
 

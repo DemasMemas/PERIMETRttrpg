@@ -15,7 +15,8 @@ test('снятие и повторное надевание пояса сохр�
         scheduleAutoSave:()=>{},forceSyncCharacter:()=>{},showNotification:()=>{},
     });
     const equip=source.indexOf('window.equipBeltFromInventory ='),unequip=source.indexOf('window.unequipBelt =');
-    vm.runInContext(source.slice(equip,source.indexOf('window.equipVestFromInventory =',equip))
+    const issuedTemplate=source.match(/^async function templateForIssuedItem\([\s\S]*?^\}/m)[0];
+    vm.runInContext(issuedTemplate+'\n'+source.slice(equip,source.indexOf('window.equipVestFromInventory =',equip))
         +source.slice(unequip,source.indexOf('window.unequipVest =',unequip)),context);
     await context.window.unequipBelt();assert.equal(data.inventory.backpack[0].installedModules[0].uses,17);
     await context.window.equipBeltFromInventory(['inventory','backpack',0]);

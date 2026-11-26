@@ -34,6 +34,15 @@ def test_random_artifact_prefers_matching_anomaly_type():
     assert artifact['anomaly_type'].casefold().startswith('гравит')
 
 
+def test_room_artifact_enters_only_its_anomaly_family_and_class():
+    room = {'name': 'След из комнаты', 'anomaly_type': 'Радиационные аномалии',
+            'artifact_class': 'trash', 'room_template_id': 7}
+    choose_last = {'chooser': lambda values: values[-1], 'room_artifacts': [room]}
+    assert random_artifact('trash', 'Радиоактивное', **choose_last) == room
+    assert random_artifact('trash', 'Электрическое', **choose_last) != room
+    assert random_artifact('1', 'Радиоактивное', **choose_last) != room
+
+
 def test_mutant_character_uses_rulebook_health_skills_and_attacks():
     profile = mutant_profile('Собака')
     data = mutant_character_data(profile)

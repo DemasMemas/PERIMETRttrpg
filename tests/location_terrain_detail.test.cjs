@@ -94,7 +94,7 @@ test('surface families have distinct base patterns and sparse defects', async ()
     assert.equal(new Set(patterns.values()).size, patterns.size);
     assert.match(waterSource, /createSurfaceTexture\(THREE,\s*'water'\)/);
     assert.match(sceneSource, /asset\.id === 'art_worn_plaster' \|\| asset\.id === 'art_aged_wood'/);
-    assert.match(sceneSource, /const usePbrMaterial = asset\?\.visual\?\.renderMode === 'pbr' && !quietHouseFinish/);
+    assert.match(sceneSource, /const usePbrMaterial = surface\?\.visual\?\.renderMode === 'pbr' && !quietHouseFinish/);
     assert.match(sceneSource, /quietGable \? quietHouseColor\(plan\.gableColor, 'wall'\)/);
 });
 

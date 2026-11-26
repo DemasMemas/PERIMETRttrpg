@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="ru">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Жмурка · Проверка анимаций</title>
+    <script type="importmap">{"imports":{"three":"./js/threeRuntime.js","three/addons/":"./vendor/three-0.162.0/examples/jsm/"}}</script>
+    <style>
+        :root { color-scheme: dark; background: #151913; color: #eeefe5; font: 14px/1.45 system-ui, sans-serif; }
+        * { box-sizing: border-box; }
+        body { margin: 0; display: grid; grid-template-rows: auto minmax(0, 1fr); min-height: 460px; height: 100dvh; }
+        header { border-bottom: 1px solid #41483c; padding: 16px 24px; }
+        h1 { margin: 0; font-size: 24px; }
+        main { display: grid; grid-template-columns: 285px minmax(0, 1fr); min-height: 0; }
+        aside { overflow: auto; padding: 16px; border-right: 1px solid #41483c; background: #1c2119; }
+        aside > label { display: grid; gap: 5px; margin-bottom: 14px; }
+        select, button { background: #293026; border: 1px solid #454f40; border-radius: 6px; color: inherit; padding: 7px 10px; font: inherit; }
+        button { cursor: pointer; }
+        button:hover { background: #394434; }
+        button[aria-pressed=true] { background: #cbd79e; color: #14180d; }
+        button:disabled { cursor: default; opacity: .45; }
+        :focus-visible { outline: 2px solid #cbd79e; outline-offset: 2px; }
+        .row { display: flex; align-items: center; gap: 6px; margin: 8px 0 14px; }
+        .row button:first-child { flex: 1; }
+        input[type=range] { width: 100%; accent-color: #cbd79e; }
+        output { color: #c4cebb; font-variant-numeric: tabular-nums; }
+        #viewport { display: grid; grid-template-rows: auto minmax(0, 1fr) auto; min-width: 0; }
+        #views { display: flex; gap: 6px; padding: 10px; flex-wrap: wrap; }
+        #model-view { position: relative; min-width: 0; min-height: 0; background: #30382f; }
+        #model-view canvas { display: block; width: 100%; height: 100%; }
+        #status { position: absolute; inset: 12px auto auto 14px; margin: 0; }
+        footer { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 5px 18px; padding: 8px 12px; color: #c4cebb; }
+    </style>
+</head>
+<body>
+    <header><h1>Жмурка · Проверка анимаций</h1></header>
+    <main>
+        <aside aria-label="Настройки анимации">
+            <label>Вариант <select id="variant"><option value="">Жмурка</option><option>Матёрая Жмурка</option></select></label>
+            <label>Анимация <select id="clip" disabled></select></label>
+            <label>Скорость <select id="speed"><option value="0.25">¼×</option><option value="0.5">½×</option><option value="1" selected>1×</option><option value="1.5">1,5×</option></select></label>
+            <div class="row">
+                <button type="button" id="play" disabled>Пауза</button>
+                <button type="button" id="restart" disabled>Сначала</button>
+            </div>
+            <label>Время клипа <input id="timeline" type="range" min="0" max="1" value="0" step="0.001" disabled><output id="time">0,00 с</output></label>
+            <div class="row">
+                <button type="button" id="back" disabled>−1 кадр</button>
+                <button type="button" id="forward" disabled>+1 кадр</button>
+            </div>
+            <label class="row"><span><input id="loop" type="checkbox" checked> Повторять клип</span></label>
+        </aside>
+        <div id="viewport">
+            <div id="views" role="group" aria-label="Камера">
+                <button type="button" data-view="game">Игровой ракурс</button>
+                <button type="button" data-view="side">Сбоку</button>
+                <button type="button" data-view="front">Спереди</button>
+                <button type="button" data-view="rear">Сзади</button>
+                <button type="button" data-view="top">Сверху</button>
+            </div>
+            <div id="model-view"><p id="status" role="status">Загружается модель Жмурки…</p></div>
+            <footer><span>Мышью можно повернуть камеру, колесом — приблизить.</span><output id="rate"></output></footer>
+        </div>
+    </main>
+    <script>
+        if (location.protocol === 'file:') {
+            document.getElementById('status').textContent = 'Запустите Start_Zhmurka_Preview.bat из папки проекта.';
+        } else {
+            import('./js/zhmurkaPreview.js').catch(error => {
+                console.error(error);
+                document.getElementById('status').textContent = 'Не удалось открыть предпросмотр.';
+            });
+        }
+    </script>
+</body>
+</html>

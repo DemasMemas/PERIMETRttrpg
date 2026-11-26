@@ -36,7 +36,8 @@ function sheetSnapshot(magazineId,magazineName){
     const visible=node=>Boolean(node&&node.getClientRects().length&&getComputedStyle(node).display!=='none'&&getComputedStyle(node).visibility!=='hidden');
     const inventory=document.querySelector('#sheet-tab-inventory'),weapon=document.querySelector('#weapons-container [data-weapon-index="0"]');
     const rows=[...(inventory?.querySelectorAll('[data-widget-identity]')||[])].filter(node=>JSON.parse(node.dataset.widgetIdentity).id===magazineId);
-    const installed=[...(weapon?.querySelectorAll('span')||[])].filter(node=>node.textContent.startsWith(magazineName+' ('));
+    const installed=[...(weapon?.querySelectorAll('.loadout-magazine')||[])]
+        .filter(node=>node.querySelector('.loadout-magazine-name')?.textContent===magazineName);
     return{sheetVisible:visible(document.querySelector('#character-sheet-modal')),inventoryVisible:visible(inventory),
         inventoryRows:rows.map(node=>({id:JSON.parse(node.dataset.widgetIdentity).id,text:node.innerText,visible:visible(node)})),
         weaponVisible:visible(weapon),installed:installed.map(node=>({text:node.textContent,visible:visible(node)})),

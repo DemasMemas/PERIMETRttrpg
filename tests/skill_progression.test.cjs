@@ -19,12 +19,79 @@ function sheet(data) {
     });
     vm.runInContext(fs.readFileSync(path.join(__dirname,'../app/static/js/characterTraits.js'),'utf8').replaceAll('export ',''),context);
     vm.runInContext(fs.readFileSync(path.join(__dirname,'../app/static/js/artifactSkillBonuses.js'),'utf8').replace(/^export /gm,''),context);
+    vm.runInContext(fs.readFileSync(path.join(__dirname,'../app/static/js/itemModifications.js'),'utf8').replace(/^export /gm,''),context);
+    vm.runInContext(source.slice(source.indexOf('function protectionPercentValue('), source.indexOf('function formatProtectionPercent(')), context);
+    vm.runInContext(source.slice(source.indexOf('function getIntegratedHelmetProfile('), source.indexOf('function getIntegratedHelmetName(')), context);
     vm.runInContext(source.slice(source.indexOf('function willLevelModifier('), source.indexOf('function getIntoxicationProfile(')), context);
     vm.runInContext(source.slice(source.indexOf('function getConsumableStatValue('), source.indexOf('function getAwarenessModeChoices(')), context);
     vm.runInContext(source.slice(source.indexOf('function getRequiredXp('), source.indexOf('// ========== ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ')), context);
-    vm.runInContext(source.slice(source.indexOf('async function renderSkillsTab('), source.indexOf('function renderSpecialTraits(')), context);
+    vm.runInContext(source.slice(source.indexOf('function skillLevelModifierText('), source.indexOf('function renderSpecialTraits(')), context);
     return { context, container, saves: () => saves, render: () => context.renderSkillsTab(data) };
 }
+
+test('Харизма показывает надетую защиту и дробную бижутерию без изменения уровня и сохранённого бонуса', async () => {
+    const data = {skills: {social: {charisma: {base: 10, bonus: 2}}}, equipment: {
+        helmet: {charismaBonus: -2}, gasMask: {charismaBonus: -3}, mask: {charismaBonus: -1},
+        glasses: {charismaBonus: 1}, gloves: {charisma_bonus: .5},
+        ring: {attributes: {charisma_bonus: .1}}, necklace: {charismaBonus: .2},
+        earrings: {charismaBonus: .3}, bracelet1: {charismaBonus: .4}, bracelet2: {charismaBonus: .5},
+    }, inventory: {backpack: [{charismaBonus: 99}]}};
+    const ui = sheet(data);
+    await ui.render();
+    assert.equal(ui.context.getEquipmentCharismaBonus(data), -3);
+    assert.match(ui.container.innerHTML, /name="skills.social.charisma.bonus" value="-1" data-transient-bonus="-3"/);
+    assert.equal(ui.context.getSkillEffectiveValue(data, 'social.charisma'), 12);
+    assert.equal(data.skills.social.charisma.bonus, 2);
+    delete data.equipment.helmet;
+    delete data.equipment.gasMask;
+    await ui.render();
+    assert.match(ui.container.innerHTML, /name="skills.social.charisma.bonus" value="4" data-transient-bonus="2"/);
+    data.equipment = {};
+    await ui.render();
+    assert.match(ui.container.innerHTML, /name="skills.social.charisma.bonus" value="2" data-transient-bonus="0"/);
+});
+
+test('Харизма учитывает фиксированное забрало, модификации предмета и модулей, встроенный шлем один раз', () => {
+    const data = {equipment: {helmet: {charismaBonus: '0/-3', modifications: [
+        {ruleId: 'custom', modifiers: {charisma_penalty: -1}},
+    ], installedModules: [{modifications: [{ruleId: 'custom', modifiers: {charisma: .5}}]}]},
+    ring: {charismaBonus: .25}}};
+    const ui = sheet(data);
+    assert.equal(ui.context.getEquipmentCharismaBonus(data), -1.25);
+    data.equipment = {armor: {name: 'Комбинезон Гроб'}, helmet: {integratedWithArmor: true, charismaBonus: -4}};
+    assert.equal(ui.context.getEquipmentCharismaBonus(data), -4);
+    delete data.equipment.helmet;
+    assert.equal(ui.context.getEquipmentCharismaBonus(data), -4);
+});
+
+test('сохранение показанного бонуса вычитает экипировку и не накапливает её в навыке', () => {
+    const input = {type: 'number', value: '2.5', name: 'skills.social.charisma.bonus',
+        dataset: {transientBonus: '-.5'}, getAttribute: () => 'skills.social.charisma.bonus'};
+    const data = {skills: {social: {charisma: {base: 10, bonus: 0}}}};
+    const ui = sheet(data);
+    ui.context.consumeChangedSheetInputs = () => [input];
+    ui.context.normalizeCharacterEffects = () => {};
+    vm.runInContext(source.slice(source.indexOf('function validSkillField('), source.indexOf('function handleManualFormEdit(')), ui.context);
+    vm.runInContext(source.slice(source.indexOf('function setValueByPath('), source.indexOf('function trackManualCharacterField(')), ui.context);
+    ui.context.updateDataFromFields();
+    assert.equal(data.skills.social.charisma.bonus, 3);
+    ui.context.updateDataFromFields();
+    assert.equal(data.skills.social.charisma.bonus, 3);
+});
+
+test('возврат из экипировки в Навыки пересчитывает временный бонус после надевания и снятия', () => {
+    const data = {skills: {social: {charisma: {base: 10, bonus: 0}}}, equipment: {}};
+    const ui = sheet(data);
+    ui.context.document.querySelectorAll = () => [];
+    ui.context.disposeEquipmentAppearancePreview = () => {};
+    vm.runInContext(source.slice(source.indexOf('function switchSheetTab('), source.indexOf('function applyTemplateToObject(')), ui.context);
+    data.equipment.ring = {charismaBonus: .25};
+    ui.context.switchSheetTab('skills');
+    assert.match(ui.container.innerHTML, /name="skills.social.charisma.bonus" value="0.25" data-transient-bonus="0.25"/);
+    delete data.equipment.ring;
+    ui.context.switchSheetTab('skills');
+    assert.match(ui.container.innerHTML, /name="skills.social.charisma.bonus" value="0" data-transient-bonus="0"/);
+});
 
 test('профиль артефактов меняет показанный бонус и расчёт навыков без записи в базу навыка', async () => {
     const data = {
@@ -112,13 +179,14 @@ test('ручной ввод немедленно меняет модель и ц
     const input={type:'number',name:'skills.physical.will.base',value:'14',defaultValue:'12',tagName:'INPUT',getAttribute(name){return this[name];}};
     Object.assign(ui.context,{consumeChangedSheetInputs:persistence.consumeChangedSheetInputs,
         pendingManualFieldPaths:new Set(),normalizeCharacterEffects(){},syncHealthDerivedStatuses(){},forceSyncCharacter(){},CSS:{escape:s=>s},
-        document:{getElementById:id=>id==='character-sheet-form'?{querySelectorAll:()=>[input]}:ui.container,querySelector:()=>progress}});
+        document:{getElementById:id=>id==='character-sheet-form'?{querySelectorAll:()=>[input]}:ui.container,
+            querySelector:selector=>selector.startsWith('[data-skill-progress=')?progress:null}});
     const start=source.indexOf('function setValueByPath('),end=source.indexOf('function renderCreatedByPlayerBadge(',start);
     vm.runInContext(source.slice(start,end),ui.context);
     ui.context.characterValueAtPath=(value,path)=>path.split('.').reduce((v,p)=>v?.[p],value);
     ui.context.handleManualFormEdit({type:'input',target:input,isTrusted:true});
     assert.deepEqual(data.skills.physical.will,{base:14,bonus:0,xp:0,learningRemainder:0});
-    assert.equal(progress.textContent,'Опыт: 0/5');
+    assert.equal(progress.textContent,'0/5');
     ui.context.window.addSkillXpFromUse('physical.will');
     assert.equal(data.skills.physical.will.xp,1);
     assert.deepEqual([...ui.context.consumeManualFieldPaths()].sort(),['skills.physical.will.base','skills.physical.will.xp']);
@@ -153,9 +221,9 @@ test('ожидание шаблонов черт не задерживает с�
     ui.context.document.getElementById=id=>id==='special-traits-container'?root:ui.container;
     ui.context.loadTemplatesForLobby=()=>new Promise(resolve=>pending.push(resolve));
     ui.context.renderSpecialTraits=(traits,templates)=>rendered.push(templates);
-    const first=ui.render();assert.ok(ui.container.innerHTML.includes('Опыт: 2/3'));
+    const first=ui.render();assert.match(ui.container.innerHTML,/data-skill-progress="physical.will"[^>]*>2\/3</);
     data.skills.physical.will={base:14,bonus:0,xp:1};
-    const second=ui.render();assert.ok(ui.container.innerHTML.includes('Опыт: 1/5'));
+    const second=ui.render();assert.match(ui.container.innerHTML,/data-skill-progress="physical.will"[^>]*>1\/5</);
     pending[0](['старый ответ']);await first;
     assert.equal(rendered.length,0);
     pending[1](['актуальный ответ']);await second;

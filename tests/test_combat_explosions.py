@@ -164,7 +164,7 @@ def test_explosion_applies_blast_and_posture_reduced_fragments(app, monkeypatch)
         prone = add_target("Prone", 4, "prone")
         db.session.commit()
         monkeypatch.setattr(CombatService, "_explosion_cover", lambda *args: {"protection": 0, "objects": []})
-        monkeypatch.setattr(CombatService, "_grenade_fragment_zone", lambda: "chest")
+        monkeypatch.setattr(CombatService, "_grenade_fragment_zone", lambda **kwargs: "chest")
 
         result = CombatService.resolve_explosion(
             location.id,

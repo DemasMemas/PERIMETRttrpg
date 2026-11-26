@@ -11,6 +11,28 @@ export function modificationTitle(rule) {
     return rule.name || rule.description;
 }
 
+export function modificationTargetLabel(entry) {
+    const name = entry.item.name || entry.item.model || 'Предмет';
+    return entry.parent_name ? `${entry.parent_name} · ${name}` : name;
+}
+
+export function renderModificationParts(container, targets, selected, onSelect) {
+    container.replaceChildren();
+    const parentPath = JSON.stringify(selected.parent_path || selected.path);
+    const visors = targets.filter(entry => entry.parent_path && JSON.stringify(entry.parent_path) === parentPath);
+    const helmet = targets.find(entry => JSON.stringify(entry.path) === parentPath);
+    container.hidden = !helmet || !visors.length;
+    if (container.hidden) return;
+    for (const entry of [helmet, ...visors]) {
+        const button = element('button', 'btn btn-sm btn-secondary',
+            entry === helmet ? 'Шлем' : visors.length === 1 ? 'Забрало' : entry.item.name);
+        button.type = 'button';
+        button.setAttribute('aria-pressed', String(entry === selected));
+        button.onclick = () => onSelect(entry);
+        container.append(button);
+    }
+}
+
 export function renderModificationMap(container, {target, rules, selectedId, onSelect, unavailableReason}) {
     const installed = (target.item.modifications || []).filter(record => record.ruleId);
     const branches = new Map();
@@ -21,10 +43,27 @@ export function renderModificationMap(container, {target, rules, selectedId, onS
     }
     container.replaceChildren();
     const heading = element('header', 'modification-map-heading');
-    heading.append(element('h4', '', 'Ветки модификаций'));
     const {used, available, maximum, family} = target.slots;
+    heading.append(element('h4', '', family === 'Забрала' ? 'Модификации забрала' : 'Ветки модификаций'));
     heading.append(element('small', '', maximum == null ? family : `${family} · Занято ${number.format(used)} из ${number.format(available)} · Всего слотов ${number.format(maximum)}`));
+    if (family === 'Забрала') heading.append(element('small', '', 'Свои слоты и уровни улучшений'));
     container.append(heading);
+    if (family === 'Забрала') {
+        const ruleIds = new Set(rules.map(rule => rule.id));
+        const archived = (target.item.modifications || []).filter(record => record?.name && !ruleIds.has(record.ruleId));
+        if (archived.length) {
+            const section = element('section', 'modification-track');
+            section.append(element('h5', '', 'Ранее установленные улучшения'));
+            for (const record of archived) {
+                const row = element('p', '', record.name);
+                if (record.description && record.description !== record.name) {
+                    row.append(element('small', '', ' · ' + record.description));
+                }
+                section.append(row);
+            }
+            container.append(section);
+        }
+    }
     const cards = new Map();
     let selected = rules.find(rule => rule.id === selectedId) || rules[0];
     for (const [branch, entries] of branches) {

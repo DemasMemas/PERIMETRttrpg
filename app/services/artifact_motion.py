@@ -39,6 +39,7 @@ def _people_block(people, actor, start, end, level):
 
 def _place(actor, point, start, round_number):
     from app.services.character_jump import _place as place_after_motion
+    from app.services.character_stealth import check_after_motion
     from app.services.combat import CombatService
     if actor.grappled_by_id:
         holder = db.session.get(LocationCharacter, actor.grappled_by_id)
@@ -47,11 +48,13 @@ def _place(actor, point, start, round_number):
     if actor.grapple_target_id:
         CombatService._clear_grapple(actor)
     fall = place_after_motion(actor.location, actor, point, start, round_number)
+    check_after_motion(actor, moved=True)
     actor.last_action = db.func.now()
     CombatService._release_invalid_gunpoints(actor.location_id)
     return {'character_id':actor.character_id, 'x':point['x'], 'y':point['y'], 'height':point['height'],
             'floor_level':point['level'], 'fall':fall, 'trap_ids':getattr(actor, '_trap_ids', []),
-            'gm_hidden':bool(actor.gm_hidden)}
+            'gm_hidden':bool(actor.gm_hidden), 'stealth_path':bool(getattr(actor, '_stealth_was_active', False)),
+            'stealth_changed':bool(getattr(actor, '_stealth_changed', False))}
 
 
 def prepare_teleport(actor, data, point):

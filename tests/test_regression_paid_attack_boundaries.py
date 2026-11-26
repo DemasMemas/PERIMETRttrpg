@@ -55,6 +55,7 @@ def paid_case(client, create_user, auth_headers):
     actor.action_points_current = 2
     actor.free_actions_current = 0
     pair['target_location'].pos_x, pair['target_location'].pos_y = 5, 1
+    pair['target_location'].facing_x, pair['target_location'].facing_y = -1, 0
     pair['location'].grid_width = pair['location'].grid_height = 12
     other = LobbyCharacter(lobby_id=pair['lobby'].id,
         owner_id=pair['target_user']['id'], name='Подставная цель', data=deepcopy(target))
@@ -258,8 +259,9 @@ def test_new_combat_clears_weapon_shot_count_from_reused_round(
 
 
 @pytest.mark.parametrize('deferred', [False, True], ids=['immediate', 'deferred'])
-def test_aimed_shot_pays_for_automatic_aim_only_once(client, paid_case, auth_headers, deferred):
+def test_aimed_shot_pays_for_automatic_aim_only_once(client, paid_case, auth_headers, deferred, monkeypatch):
     case = paid_case
+    monkeypatch.setattr(combat_module, 'random', SimpleNamespace(randint=lambda _low, high: high))
     actor = case['actor_location']
     target_id = case['target_character'].id
     CombatService._prepare_character_for_turn(case['target_location'])

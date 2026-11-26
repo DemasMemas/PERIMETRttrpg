@@ -1,6 +1,7 @@
 from types import SimpleNamespace
 
 import pytest
+from test_consumable_use import pair
 
 from app.services.equipment_repair import (
     armor_repair_durability_loss,
@@ -35,6 +36,41 @@ def test_weapon_maximum_repair_penalties_follow_workbook_thresholds():
     ]
 
 
+@pytest.mark.parametrize('stage', [1, 3, 5])
+def test_gas_masks_cannot_be_repaired_or_spend_tools(stage):
+    from copy import deepcopy
+    from app.services.equipment_repair import preview_equipment_repair, _repair_armor
+    tool = weapon_tool(kind='armor', engineering_min=0)
+    mask = {'name': 'Противогаз', 'category': 'gas_mask', 'durability': 29, 'maxDurability': 50,
+            'stage': stage, 'currentStageDurability': 500, 'stageDurability': 500}
+    data = character_data(engineering=20, tool=tool, target=mask)
+    saved = deepcopy(data)
+    preview = preview_equipment_repair(data, tool, mask)
+    assert preview['before'] == {'kind': 'gas_mask', 'durability': 29, 'maximum': 50}
+    assert 'Противогазы нельзя чинить' in preview['error']
+    assert 'result' not in preview and 'requirements' not in preview
+    with pytest.raises(ValueError, match='Противогазы нельзя чинить'):
+        repair_equipment(data, ['inventory', 'pockets', 0], ['weapons', 0])
+    with pytest.raises(ValueError, match='Противогазы нельзя чинить'):
+        _repair_armor(mask, {'kind': 'armor'}, None)
+    assert data == saved
+
+
+def test_filter_helmet_keeps_armor_repair_rules():
+    from app.services.equipment_repair import gas_mask_repair_state, preview_equipment_repair
+    helmet = {'category': 'helmet', 'durability': 20, 'stage': 3, 'attributes': {'requires_filter': True}}
+    assert gas_mask_repair_state(helmet) is None
+    tool = weapon_tool(kind='armor', engineering_min=0)
+    result = preview_equipment_repair(character_data(engineering=20), tool, helmet)
+    assert result['result']['stage_after'] == 2
+
+
+def test_gas_mask_empty_durability_does_not_turn_into_a_full_item():
+    from app.services.equipment_repair import gas_mask_repair_state
+    mask={'category':'gas_mask','durability':None,'maxDurability':10}
+    assert gas_mask_repair_state(mask)['durability']==0
+
+
 def test_weapon_tool_repairs_weapon_and_spends_one_charge():
     tool = weapon_tool()
     weapon = {
@@ -48,6 +84,27 @@ def test_weapon_tool_repairs_weapon_and_spends_one_charge():
     assert result["after"] == 85
     assert result["maximum_after"] == 100
     assert tool["uses"] == 14
+
+
+def test_repair_preview_reports_shortage_and_does_not_change_items():
+    from copy import deepcopy
+    from app.services.equipment_repair import preview_equipment_repair
+    tool = weapon_tool()
+    weapon = {'name': 'Пистолет', 'category': 'weapon', 'durability': 80, 'maxDurability': 100}
+    data = character_data(engineering=5, tool=tool, target=weapon)
+    saved = deepcopy(data)
+    preview = preview_equipment_repair(data, tool, weapon)
+    assert preview['before'] == {'durability': 80, 'maximum': 100}
+    assert preview['requirements']['engineering'] == 5
+    assert preview['requirements']['engineering_required'] == 10
+    assert 'Инженерия 10' in preview['error']
+    assert preview['result']['after'] == 85
+    assert data == saved
+    data['skills']['other']['engineering']['base'] = 10
+    saved = deepcopy(data)
+    preview = preview_equipment_repair(data, tool, weapon)
+    assert preview['result']['after'] == 85
+    assert data == saved
 
 
 def test_weapon_tool_checks_engineering_and_minimum_durability():
@@ -177,3 +234,39 @@ def test_tool_restoration_does_not_consume_kit_for_zero_rounded_recovery():
     with pytest.raises(ValueError,match="ни одного заряда"):
         repair_equipment(data,["inventory","pockets",0],["inventory","pockets",1])
     assert data["inventory"]["pockets"]==[kit,target]
+
+
+def test_preview_does_not_spend_and_stale_confirmation_is_rejected(client, pair, auth_headers):
+    from copy import deepcopy
+    from app.extensions import db
+    from app.models import LocationCombatState
+    character = pair['actor_character']
+    LocationCombatState.query.one().status = 'idle'
+    data = deepcopy(character.data)
+    data.setdefault('skills', {}).setdefault('other', {})['engineering'] = {'base': 15, 'bonus': 2}
+    data['inventory']['pockets'] = [{'id': 'preview-tool', 'name': 'Набор', 'uses': 3, 'maxUses': 3,
+        'attributes': {'repair_profile': {'kind': 'weapon', 'repair_amount': 10, 'engineering_min': 10}}}]
+    data['weapons'] = [{'id': 'preview-weapon', 'name': 'Пистолет', 'category': 'weapon',
+                        'durability': 80, 'maxDurability': 100}]
+    character.data = data
+    db.session.commit()
+    before = deepcopy(character.data)
+    revision = character.revision
+    url = f'/lobbies/characters/{character.id}/repair-equipment'
+    payload = {'tool_path': ['inventory', 'pockets', 0], 'target_path': ['weapons', 0], 'preview': True}
+    response = client.post(url, headers=auth_headers(pair['actor_user']), json=payload)
+    assert response.status_code == 200, response.json
+    assert response.json['result']['after'] == 90
+    assert response.json['requirements']['engineering'] == 17
+    assert response.json['character_revision'] == revision
+    db.session.refresh(character)
+    assert character.data == before and character.revision == revision
+    payload.update(preview=False, character_revision=revision - 1)
+    response = client.post(url, headers=auth_headers(pair['actor_user']), json=payload)
+    assert response.status_code == 409
+    assert character.data == before
+    payload['character_revision'] = revision
+    response = client.post(url, headers=auth_headers(pair['actor_user']), json=payload)
+    assert response.status_code == 200, response.json
+    assert response.json['character_data']['weapons'][0]['durability'] == 90
+    assert response.json['character_data']['inventory']['pockets'][0]['uses'] == 2

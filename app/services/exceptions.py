@@ -14,6 +14,12 @@ class ValidationError(ServiceError):
     def __init__(self, message, code=400):
         super().__init__(message, code)
 
+class ShotDifficultyWarning(Exception):
+    """Stop an unconfirmed shot without creating a combat action or journal entry."""
+    def __init__(self, difficulty):
+        super().__init__(difficulty)
+        self.difficulty = difficulty
+
 class NotFoundError(ServiceError):
     def __init__(self, message, code=404):
         super().__init__(message, code)

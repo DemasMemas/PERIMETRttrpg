@@ -1,4 +1,4 @@
-import { doorOnWall, structurePose } from './locationArchitecture.js';
+import { doorOnWall, structurePose, surfaceHasBreach, wallBreachBounds } from './locationArchitecture.js';
 
 const key = (x, z) => `${x},${z}`;
 
@@ -31,8 +31,32 @@ function segmentCrossing(start, end, wall, pose = structurePose(wall)) {
     return { along: alongWall, fraction: alongRay };
 }
 
+function crossesBreach(wall, pose, crossing, height = null) {
+    if (!surfaceHasBreach(wall)) return false;
+    const [left,right] = wallBreachBounds(wall,height);
+    return crossing.along > left * pose.width && crossing.along < right * pose.width;
+}
+
 export function lightPathOpen(start, end, objects, sight = null) {
     if (sight) {
+        for (const leaf of sight.doorLeaves || []) {
+            const {pose,bottom,top}=leaf;
+            let entered=0, left=1;
+            const project = (point,axis) => (point.x-pose.x)*axis.x+(point.z-pose.z)*axis.z;
+            for (const [a,b,lo,hi] of [
+                [project(start,pose.axis),project(end,pose.axis),-pose.width/2,pose.width/2],
+                [project(start,pose.normal),project(end,pose.normal),-pose.depth/2,pose.depth/2],
+                [sight.fromHeight,sight.toHeight,bottom,top],
+            ]) {
+                if (Math.abs(b-a)<1e-8) {
+                    if (a<lo || a>hi) { entered=1;left=0;break; }
+                } else {
+                    const u=(lo-a)/(b-a),v=(hi-a)/(b-a);
+                    entered=Math.max(entered,Math.min(u,v));left=Math.min(left,Math.max(u,v));
+                }
+            }
+            if (entered>1e-8 && entered<1-1e-8 && entered<=left) return false;
+        }
         for (const wall of sight.walls) {
             if (Math.max(start.x,end.x) < wall.minX || Math.min(start.x,end.x) > wall.maxX
                 || Math.max(start.z,end.z) < wall.minZ || Math.min(start.z,end.z) > wall.maxZ) continue;
@@ -40,6 +64,7 @@ export function lightPathOpen(start, end, objects, sight = null) {
             if (!crossing) continue;
             const height = sight.fromHeight + (sight.toHeight-sight.fromHeight)*crossing.fraction;
             if (height < wall.bottom || height > wall.top) continue;
+            if (crossesBreach(wall.object,wall.pose,crossing,(height-wall.bottom)/(wall.top-wall.bottom))) continue;
             if (!wall.openings.some(o=>Math.abs(crossing.along-o.along)<o.width/2
                 && height >= wall.bottom+o.bottom && height <= wall.bottom+o.bottom+o.height)) return false;
         }
@@ -47,8 +72,10 @@ export function lightPathOpen(start, end, objects, sight = null) {
     }
     for (const wall of objects || []) {
         if (wall?.type !== 'wall') continue;
-        const crossing = segmentCrossing(start, end, wall);
+        const pose = structurePose(wall);
+        const crossing = segmentCrossing(start, end, wall, pose);
         if (crossing === null) continue;
+        if (crossesBreach(wall,pose,crossing)) continue;
         const portal = (objects || []).some(object => {
             if (!['door', 'window'].includes(object.type) || !object.properties?.is_open) return false;
             const opening = doorOnWall(object, wall);

@@ -7,6 +7,56 @@ const vm = require('node:vm');
 const read = name => fs.readFileSync(path.join(__dirname, '../app/static/js', name), 'utf8');
 const load = async name => import(`data:text/javascript;base64,${Buffer.from(read(name)).toString('base64')}`);
 
+test('кубы рельефа сохраняют координаты, цвет и береговые параметры при смене слоя', async () => {
+    const { createTerrainTileSlots } = await load('locationTerrain.js');
+    const T = await import('../app/static/js/threeRuntime.js');
+    const geometry = new T.BoxGeometry();
+    const material = new T.MeshBasicMaterial();
+    const land = new T.InstancedMesh(geometry, material, 12);
+    const water = new T.InstancedMesh(geometry.clone(), material, 12);
+    for (const mesh of [land, water]) {
+        mesh.instanceColor = new T.InstancedBufferAttribute(new Float32Array(12 * 3), 3);
+    }
+    const sides = new T.InstancedBufferAttribute(new Float32Array(12), 1);
+    const drops = new T.InstancedBufferAttribute(new Float32Array(12 * 4), 4);
+    const landSlots = createTerrainTileSlots(land);
+    const waterSlots = createTerrainTileSlots(water, [sides, drops]);
+    assert.equal(water.visible, false);
+    const cubeAt = x => new T.Matrix4().makeTranslation(x + 0.5, 0, 0.5);
+    const pick = (x, mesh) => {
+        const ray = new T.Raycaster(new T.Vector3(x + 0.5, 3, 0.5), new T.Vector3(0, -1, 0));
+        const hit = ray.intersectObject(mesh)[0];
+        return mesh.userData.tileByInstance[hit?.instanceId];
+    };
+
+    water.setMatrixAt(waterSlots.add(0, 0, 0), cubeAt(0));
+    water.setMatrixAt(waterSlots.add(9, 9, 0), cubeAt(9));
+    assert.equal(waterSlots.add(9, 9, 0), 1);
+    assert.equal(water.count, 2);
+    assert.equal(water.visible, true);
+    assert.deepEqual(pick(9, water), { x: 9, z: 0 });
+    water.setColorAt(1, new T.Color(1, 0.5, 0.25));
+    sides.setX(1, 5);
+    drops.setXYZW(1, 1, 2, 3, 4);
+
+    waterSlots.remove(0);
+    land.setMatrixAt(landSlots.add(0, 0, 0), cubeAt(0));
+    assert.equal(water.count, 1);
+    assert.equal(waterSlots.get(0), -1);
+    assert.equal(waterSlots.get(9), 0);
+    assert.equal(pick(0, water), undefined);
+    assert.deepEqual(pick(0, land), { x: 0, z: 0 });
+    assert.deepEqual(pick(9, water), { x: 9, z: 0 });
+    assert.deepEqual(Array.from(water.instanceColor.array.slice(0, 3)), [1, 0.5, 0.25]);
+    assert.equal(sides.getX(0), 5);
+    assert.deepEqual(Array.from(drops.array.slice(0, 4)), [1, 2, 3, 4]);
+    assert.equal(drops.version, 1);
+    waterSlots.remove(9);
+    assert.equal(water.count, 0);
+    assert.equal(water.visible, false);
+    assert.equal(pick(9, water), undefined);
+});
+
 test('рельеф колей остаётся визуальным и сходится с соседним покрытием', async () => {
     const terrain = await load('locationTerrain.js');
     const { TERRAIN_MATERIALS, TERRAIN_OPTIONS } = await load('terrainMaterialCatalog.js');
@@ -243,7 +293,12 @@ test('fast brush movement fills intermediate cells and combines work before rend
     assert.deepEqual(line(2, 2, 2, 5), [[2, 2], [2, 3], [2, 4], [2, 5]]);
     assert.equal(line(1, 1, 4, 3).length, 4);
     assert.match(scene, /applyLocationBrush\(path, null, updates, brushRadius\)/);
-    assert.match(scene, /flushPendingTerrainRefresh\(\);[\s\S]*?renderer\.render\(scene, camera\)/);
+    const frameStart = scene.indexOf('function animate(frameTime');
+    const refreshAt = scene.indexOf('flushPendingTerrainRefresh();', frameStart);
+    const drawAt = scene.indexOf('drawStartedAt = profiling ? performance.now()', frameStart);
+    assert.ok(frameStart >= 0 && refreshAt > frameStart && drawAt > refreshAt);
+    assert.match(scene.slice(drawAt, scene.indexOf('drawFinishedAt =', drawAt)),
+        /(?:withOccludedProps\(hiddenProps, renderView,|renderView\(\))/);
     assert.match(scene, /if \(work\.surface && !localSculpt\) \{\s*rebuildLocationTerrainSurface\(true, true\)/);
     assert.match(scene, /reusableMesh\.geometry\.dispose\(\);\s*reusableMesh\.geometry = geometry/);
 });
@@ -384,7 +439,7 @@ test('floor grid lies above the slab and is clipped to its footprint', async () 
     const scene = read('locationScene.js');
     assert.match(scene, /const floorData = buildFloorGridData\(floors\)/);
     assert.match(scene, /const color = floor \? floorGridColor/);
-    assert.match(scene, /\['wall', 'door', 'window', 'floor', 'stairs', 'ladder', 'hatch', 'floor_opening'\]\.includes\(source\.type\)/);
+    assert.match(scene, /\['wall','door','window','floor','stairs','ladder','hatch','floor_opening'\]\.includes\(source\.type\)/);
     assert.match(scene, /if \(preset === 'floor'\) return \{ width: structureWidth, depth: structureDepth, height: 0\.12 \}/);
 });
 
@@ -428,7 +483,7 @@ function viewToggleHarness(isGM, exitWidth = 145.2) {
     const locationData = { tiles_data: [[{ terrain: 'grass' }]] };
     const context = vm.createContext({
         document: { getElementById: id => nodes.get(id), createElement: makeElement },
-        window: { isGM }, locationGridVisible: false, locationRoofsVisible: true,
+        window: { isGM }, locationGridVisible: false, locationRoofMode: 'auto',
         currentLocationData: locationData,
         rebuildLocationGrid() { calls.grid++; },
         updateRoofVisibility() { calls.roof++; },
@@ -467,14 +522,20 @@ test('roof and grid toggles share a gap and stay beside the exit for both roles'
         const grid = context.addLocationGridButton();
         const roof = context.addLocationRoofButton();
         const group = nodes.get('location-view-toggle-group');
-        assert.equal(group.style.right, isGM ? '271px' : '174px');
+        assert.equal(group.style.right, isGM ? '224px' : '174px');
         assert.equal(group.style.gap, '8px');
         assert.deepEqual(group.children.map(child => child.id),
             ['location-roof-btn', 'location-grid-btn']);
-        roof.onclick();
-        assert.equal(roof.attributes['aria-pressed'], 'false');
-        assert.equal(calls.roof, 1);
+        for (const [mode, label] of [['hidden', 'Скрыты'], ['storey', 'По этажам'], ['auto', 'Автоматически']]) {
+            roof.onclick();
+            assert.equal(context.locationRoofMode, mode);
+            assert.equal(roof.attributes['aria-label'], `Крыши · ${label}`);
+        }
+        assert.equal(calls.roof, 3);
         assert.equal(grid.attributes['aria-pressed'], 'false');
+        const wider = viewToggleHarness(isGM, 187.2);
+        wider.context.addLocationGridButton();
+        assert.equal(wider.nodes.get('location-view-toggle-group').style.right, isGM ? '266px' : '216px');
     }
     assert.match(read('main.js'),
         /document\.getElementById\('location-view-toggle-group'\)\?\.remove\(\)/);
@@ -578,7 +639,7 @@ test('terrain cap uses only a constant depth bias while floor materials stay ind
     const object = scene.slice(scene.indexOf('function createLocationObjectMesh('),
         scene.indexOf('function darknessFactorAt('));
     assert.match(object, /const material = hasSeparateMaterials \? null\s*: new THREE\.MeshStandardMaterial/);
-    assert.match(object, /if \(usePbrMaterial && material\) \{\s*applyLocationPbrMaterial\(material, asset\.visual\.maps, renderer\)/);
+    assert.match(object, /if \(usePbrMaterial && material\) \{[\s\S]*?applyLocationPbrMaterial\(material, \{\.\.\.visual\.maps, metalnessFactor\}, renderer,/);
 });
 
 test('covered lower terrain tops do not draw color or depth while keeping pick geometry', () => {

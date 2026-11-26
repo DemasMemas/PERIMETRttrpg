@@ -16,6 +16,10 @@ def resolve_item_template(item, lobby_id=None):
     if template_id >= LOCAL_TEMPLATE_ID_OFFSET:
         if lobby_id is None:
             return None
+        from app.services.lobby_template_versions import resolve_version
+        version = resolve_version(item, lobby_id)
+        if version is not None or 'templateVersion' in item:
+            return version
         return LobbyItemTemplate.query.filter_by(
             id=template_id - LOCAL_TEMPLATE_ID_OFFSET, lobby_id=lobby_id,
         ).first()

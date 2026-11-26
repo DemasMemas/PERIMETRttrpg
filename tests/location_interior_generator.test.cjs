@@ -42,3 +42,49 @@ test('wealth and purpose change room count and minimum room areas',async()=>{
     assert.ok(plan({buildingType:'warehouse'}).rooms.length<ordinary.rooms.length);
     assert.ok(plan({condition:'ruins'}).objects.length<ordinary.objects.length);
 });
+
+test('Новые комнаты отгорожены на всей длине стыков, окна уступают перегородкам',async()=>{
+    const {I,H,A}=await modules();
+    let displacedWindows=0;
+    for (const shape of ['rectangle','L','U','C','T','cross','compound']) {
+        for (const buildingType of ['residential','shop','warehouse','workshop','cafe','clinic','office','school','garage','bathhouse']) {
+            for (const seed of ['a','b']) {
+                const source=H.planBuildingShell({minX:2,minZ:2,width:16,depth:16,shape,roofType:'gable',
+                    storeys:2,basements:1,buildingType,buildingId:'b',seed}).objects;
+                for (const level of [-1,0,1]) {
+                    const layout=I.planBuildingInterior(source,{buildingId:'b',level,seed,adjustGeneratedWindows:true});
+                    assert.equal(layout.error,undefined);
+                    const windows=source.filter(o=>o.type==='window'&&A.structureLevel(o)===level);
+                    const walls=layout.objects.filter(o=>o.type==='wall');
+                    const conflicts=new Set(layout.conflictingWindows);
+                    displacedWindows+=conflicts.size;
+                    for (const window of windows) {
+                        assert.equal(conflicts.has(window),walls.some(wall=>I.partitionMeetsWindow(wall,window)));
+                        assert.ok(source.some(wall=>wall.type==='wall'&&A.doorOnWall(window,wall)));
+                    }
+                    for (const door of layout.objects.filter(o=>o.type==='door')) {
+                        assert.ok(walls.some(wall=>A.doorOnWall(door,wall)));
+                    }
+                    const owners=new Map(layout.rooms.flatMap(r=>r.cells.map(c=>[`${c.x}:${c.z}`,r.id])));
+                    const boundaries=[...layout.objects,...source.filter(o=>o.type==='wall'&&A.structureLevel(o)===level)]
+                        .map(A.structurePose);
+                    for (const [cell,id] of owners) {
+                        const [x,z]=cell.split(':').map(Number);
+                        for (const [dx,dz] of [[1,0],[0,1]]) {
+                            const next=owners.get(`${x+dx}:${z+dz}`);
+                            if (!next || next===id) continue;
+                            for (const offset of [-.4,0,.4]) {
+                                const ex=x+.5+dx/2+dz*offset,ez=z+.5+dz/2+dx*offset;
+                                assert.ok(boundaries.some(p=>Math.abs(dx?p.axis.z:p.axis.x)>.99
+                                    && Math.abs((ex-p.x)*p.axis.x+(ez-p.z)*p.axis.z)<p.width/2+.02
+                                    && Math.abs((ex-p.x)*p.normal.x+(ez-p.z)*p.normal.z)<.22+p.depth/2),
+                                    `${shape}, ${buildingType}, этаж ${level}, ${id}/${next}, клетка ${cell}`);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert.ok(displacedWindows>0);
+});

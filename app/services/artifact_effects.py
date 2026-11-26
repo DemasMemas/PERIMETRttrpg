@@ -9,6 +9,8 @@ from collections import Counter
 from copy import deepcopy
 from hashlib import sha256
 
+from app.services.artifact_identity import artifact_catalog_name
+
 CLOCK_PREFIX='artifact-radiation-clear:'
 PERIODIC_PREFIX='artifact-ten-minute:'
 REACTION_PREFIX='artifact-reaction:'
@@ -102,7 +104,7 @@ def _stored_artifact_entries(data):
 
 
 def ignition_aura_range(character_data):
-    return 5 if any(item.get('name') == 'Ядро возгорания' for item in equipped_artifacts(character_data)) else 0
+    return 5 if any(artifact_catalog_name(item) == 'Ядро возгорания' for item in equipped_artifacts(character_data)) else 0
 
 
 def _signed(text, pattern):
@@ -231,7 +233,7 @@ def artifact_passive_profile(character_data):
     result['daylight_vision'] = has_daylight_vision(character_data)
     for artifact, radiation_limit in _equipped_artifact_entries(character_data):
         multiplier = 1
-        if artifact.get('id') and artifact.get('name') in {'Хозяин свечения', 'Реактор', 'Ядро мысли', 'Сердце Эха'}:
+        if artifact.get('id') and artifact_catalog_name(artifact) in {'Хозяин свечения', 'Реактор', 'Ядро мысли', 'Сердце Эха'}:
             multiplier = max(1, stat_value(character_data, 'positive_multiplier', item_id=artifact['id']))
         attrs = artifact.get('attributes') if isinstance(artifact.get('attributes'), dict) else {}
         positive = str(attrs.get('positive_effect') or '')
@@ -296,9 +298,11 @@ def artifact_passive_profile(character_data):
         pain_up = re.findall(r'Усиливает боль на\s*(\d+)\s*уров', pain_text, re.IGNORECASE)
         pain_down = re.findall(r'Облегчает боль на\s*(\d+)\s*уров', pain_text, re.IGNORECASE)
         result['pain_per_movement'] += sum(map(int, pain_up)) - sum(map(int, pain_down))
-        healing = re.search(r'Восстановление здоровья из любых источников\s*([\d.,]+)х', text, re.IGNORECASE)
-        if healing:
-            result['healing_multiplier'] *= float(healing.group(1).replace(',', '.'))
+        for amount, unit in re.findall(
+            r'Восстановление здоровья из любых источников\s*([\d.,]+)(х|%)', text, re.IGNORECASE,
+        ):
+            value = float(amount.replace(',', '.'))
+            result['healing_multiplier'] *= value / 100 if unit == '%' else value
         all_protection = _percent(text, r'Все защиты') + conditional_all_protection * multiplier
         for key, label in protection_names.items():
             result['protection'][key] += all_protection + conditional_protection[key]

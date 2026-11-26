@@ -21,8 +21,8 @@ from app.services.consumable_use import apply_consumable_use, validate_consumabl
 from app.services.consumable_effects import with_darkness_modifiers
 from app.services.deferred_consumable import claim_completion, finish_completion
 from app.services.effects import (
-    active_tourniquet_areas, apply_effect_to_health, bleeding_is_suppressed,
-    normalize_effect_list, sync_health_derived_statuses,
+    active_tourniquet_areas, apply_effect_to_health, apply_limb_loss, bleeding_is_suppressed,
+    normalize_effect_list, sync_health_derived_statuses, tourniquet_area,
 )
 from app.services.exceptions import ConflictError, NotFoundError, PermissionDenied, ValidationError
 from app.services.inventory_access import calculate_inventory_access
@@ -187,6 +187,17 @@ def _has_catastrophic_limb_injury(health, area):
     )
 
 
+def _necrosis_surgery_plan(health, application):
+    effect = _selected_effect(health, application.get('effect') or {})
+    area = effect.get('area')
+    if effect.get('type') != 'necrosis' or area not in LIMB_AREAS or area not in (health.get('zones') or {}):
+        raise ValidationError('Выберите конечность с активным некрозом')
+    if any(entry.get('type') == 'amputation' and entry.get('area') == area and entry.get('active', True)
+           for entry in health.get('effects') or []):
+        raise ConflictError('Конечность уже утрачена')
+    return {'mode': 'amputate_necrotic_limb', 'area': area, 'uses': 1, 'effect': effect}
+
+
 def _surgery_plan(health, direct, application):
     surgery = str(direct.get('catastrophic_limb_surgery') or '')
     if surgery not in {'full_restoration', 'surgeon'}:
@@ -195,6 +206,9 @@ def _surgery_plan(health, direct, application):
     selected = application.get('effect') or {}
     area = str(selected.get('area') or '')
     full_restoration = surgery == 'full_restoration'
+
+    if mode == 'amputate_necrotic_limb':
+        return _necrosis_surgery_plan(health, application)
 
     if mode == 'restore_disabled_limb':
         if area not in LIMB_AREAS:
@@ -231,6 +245,8 @@ def _surgery_plan(health, direct, application):
 def _disabled_limb_surgery_plan(health, direct, application):
     if not direct.get('surgical_kit') or direct.get('catastrophic_limb_surgery'):
         raise ValidationError('Этот набор не поддерживает выбранную операцию')
+    if application.get('treatmentMode') == 'amputate_necrotic_limb':
+        return _necrosis_surgery_plan(health, application)
     if application.get('treatmentMode') != 'restore_disabled_limb':
         raise ValidationError('Этим набором можно восстановить только выбитую конечность')
     area = str((application.get('effect') or {}).get('area') or '')
@@ -917,7 +933,8 @@ def _apply_success(
         if direct.get('tourniquet'):
             apply_effect_to_health(health, {
                 'type': 'tourniquet', 'name': 'Наложен жгут',
-                'area': effect.get('area'), 'source': _consumable_effect_source(item), 'tick': 'manual',
+                'area': effect.get('area'), 'source': _consumable_effect_source(item),
+                'tick': 'manual', 'applied_seconds': 0,
             })
         return {'kind': 'bleeding', 'mode': treatment, 'result_stage': result_stage,
                 'area': effect.get('area')}
@@ -936,6 +953,26 @@ def _apply_success(
         if pain_delta:
             apply_effect_to_health(health, {'type':'pain','value':pain_delta,'source':'medical_procedure'}, character_data=recipient_data)
         return {'kind': 'wound', 'area': effect.get('area'), 'pain_delta': pain_delta}
+
+    if (application.get('kind') == 'injury'
+            and application.get('treatmentMode') == 'amputate_necrotic_limb'):
+        plan = (_surgery_plan if direct.get('catastrophic_limb_surgery') else _disabled_limb_surgery_plan)(
+            health, direct, application)
+        area = plan['area']
+        area_key = tourniquet_area(plan['effect'])
+        health['effects'] = [
+            effect for effect in health.get('effects') or []
+            if effect.get('type') not in {'necrosis', 'tourniquet'} or tourniquet_area(effect) != area_key
+        ]
+        zone = health['zones'][area]
+        zone['current'] = 0
+        zone['destructionDamage'] = max(float(zone.get('destructionDamage') or 0), float(zone.get('max') or 0))
+        loss = apply_limb_loss(health, area, 'necrosis_surgery')
+        pain_delta = float(direct.get('pain_delta') or 0)
+        if pain_delta:
+            apply_effect_to_health(health, {'type': 'pain', 'value': pain_delta}, character_data=recipient_data)
+        return {'kind': 'surgery', 'mode': plan['mode'], 'area': area, 'uses': plan['uses'],
+                'amputation': loss, 'pain_delta': pain_delta}
 
     if (application.get('kind') == 'injury' and direct.get('surgical_kit')
             and not direct.get('catastrophic_limb_surgery')):
@@ -1325,6 +1362,7 @@ class MedicalProcedureService:
         from app.services.brigadier_order import consume
         order=consume(actor_data) if requires_roll else None
         roll = None
+        rolls=[]
         if requires_roll:
             if completion and (not deferred_preview or 'medicine_roll' in completion.payload):
                 roll = completion.payload.get('medicine_roll')
@@ -1332,8 +1370,10 @@ class MedicalProcedureService:
                 roll = random.randint(1, 20)
         if requires_roll and (type(roll) is not int or not 1 <= roll <= 20):
             raise ConflictError('Не удалось восстановить медицинский бросок')
+        if roll is not None:rolls.append(roll)
         if order and order.get('advantage'):
-            roll=max(roll,random.randint(1,20))
+            rolls.append(random.randint(1,20))
+            roll=max(rolls)
         success = not requires_roll or roll >= difficulty
         bleeding_grade = None
         if requires_roll and application.get('kind') == 'bleeding' and direct.get('application_form') != 'injectable':
@@ -1425,7 +1465,7 @@ class MedicalProcedureService:
             interaction = CharacterInteractionService.complete_treatment(request_id, user_id, commit=False)
 
         result = {
-            'roll': roll, 'difficulty': difficulty, 'base_difficulty': base_difficulty,
+            'roll': roll, 'rolls':rolls, 'difficulty': difficulty, 'base_difficulty': base_difficulty,
             'difficulty_without_toolkits': preview['difficulty_without_toolkits'], 'toolkits': used_toolkits,
             'medicine_bonus': skill_bonus, 'medication_bonus': medication_bonus,
             'success': success, 'outcome': outcome,

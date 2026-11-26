@@ -3,7 +3,8 @@ from copy import deepcopy
 import pytest
 from app.extensions import db
 from app.models.templates import ItemTemplate
-from app.services.belt_attachments import preserve, loaded
+from app.services.belt_attachments import belt_visuals, preserve, loaded
+from app.services.character_appearance import public_character_appearance
 from app.services.equipment_modifications import make_record, install
 from app.services.combat import CombatService
 from app.services.exceptions import ValidationError
@@ -101,6 +102,7 @@ def test_mounted_detector_and_regular_slot_use_the_higher_active_bonus(client,pa
 
 @pytest.mark.parametrize('kind,rule_id,name,category,attributes',[
     ('grenade','armor-g60','РГД-5','grenade',{}),
+    ('grenade','armor-g60','Граната Ф-1','grenade',{'explosive_key':'f1'}),
     ('dressing','armor-g64','Бинт','consumable',{}),
     ('syringe','armor-g65','Миколий','consumable',{'consumable':{'direct':{'application_form':'injectable'}}}),
 ])
@@ -118,12 +120,17 @@ def test_quick_belt_retrieval_uses_free_action_then_one_ap(client,pair,auth_head
     actor.free_actions_current = 1
     db.session.commit()
     assert change(client,pair,auth_headers,kind=kind).status_code == 200
+    if kind == 'grenade':
+        visual = belt_visuals(character.data)
+        assert visual['grenade'] == 1
+        assert visual['grenadeModel'] == attributes.get('explosive_key', 'rgd5')
     before = actor.action_points_current
     result = change(client,pair,auth_headers,'retrieve',kind=kind)
     assert result.status_code == 200, result.json
     assert actor.action_points_current == before and actor.free_actions_current == 0
     retrieved = character.data['inventory']['held'][0]
     assert retrieved['id'] == 'quick-belt-item' and 'slotType' not in retrieved
+    assert 'grenadeModel' not in belt_visuals(character.data)
     data = deepcopy(character.data)
     data['inventory']['pockets'] = [data['inventory']['held'].pop()]
     character.data = data
@@ -132,6 +139,31 @@ def test_quick_belt_retrieval_uses_free_action_then_one_ap(client,pair,auth_head
     before = actor.action_points_current
     assert change(client,pair,auth_headers,'retrieve',kind=kind).status_code == 200
     assert actor.action_points_current == before-1 and actor.free_actions_current == 0
+
+
+def test_grenade_visual_tracks_the_occupied_hand(client, pair, auth_headers):
+    setup_tools(pair)
+    character, actor = pair['actor_character'], pair['actor_location']
+    instance = {'id': 'visual-grenade', 'name': 'Граната РГО', 'category': 'grenade', 'quantity': 1}
+    data = deepcopy(character.data)
+    data['inventory']['pockets'] = [instance]
+    character.data = data
+    actor.action_points_current = 10
+    db.session.commit()
+
+    def change_hand(**payload):
+        response = client.post(f'/lobbies/characters/{character.id}/hands',
+                               headers=auth_headers(pair['actor_user']), json={
+                                   'character_revision': character.revision, 'item_id': instance['id'], **payload,
+                               })
+        assert response.status_code == 200, response.json
+        return CombatService._serialize_character(actor)['held_grenade_visuals']
+
+    assert change_hand(operation='take', hand='left', path=['inventory', 'pockets', 0]) == {'left': 'rgo'}
+    assert public_character_appearance(character.data)['heldGrenades'] == {'left': 'rgo'}
+    assert change_hand(operation='take', hand='right', path=['inventory', 'held', 0]) == {'right': 'rgo'}
+    assert change_hand(operation='stow') == {}
+    assert 'heldGrenades' not in public_character_appearance(character.data)
 
 
 def test_restraint_mount_counts_units_and_retrieves_for_one_ap(client,pair,auth_headers):

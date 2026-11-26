@@ -217,6 +217,9 @@ def advance_lobby(lobby,seconds):
             data.setdefault('inventory',{}).setdefault('pockets',[]).append(item)
         result={'id':row.id,'success':bool(success),'roll':roll,'difficulty':details['difficulty'],'reason':reason,
             'name':item['name'],'operation':details['operation'],'zone':details['zone'],'supplies':details['supplies'],'duration_seconds':details['duration_seconds']}
+        from app.services.action_journal import append_result
+        append_result(data,'prosthesis-surgery:'+row.id,'prosthesis','Операция с протезом',result,
+            location_id=doctor.location_id,outcome=item['name']+' · '+('отменено' if reason else 'успех' if success else 'неудача'))
         data.setdefault('health',{}).setdefault('combatMeta',{}).pop(DOCTOR_KEY,None)
         data['health']['combatMeta'].pop('prosthesisSurgeryBackup',None)
         data['health']['combatMeta']['prosthesisSurgeryResult']=result

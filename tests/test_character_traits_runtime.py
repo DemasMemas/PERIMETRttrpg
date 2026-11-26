@@ -223,6 +223,10 @@ def test_remote_scout_gm_point_without_placing_or_moving_character(grenade_game,
     monkeypatch.setattr('app.services.combat.random.randint',lambda *a:20)
     result=remote_inspect(actor.character_id,actor.character.owner_id,{'weapon_index':0})
     assert result['check']['success'] and [item['character_id'] for item in result['targets']]==[target.character_id]
+    assert result['check']['item_bonus'] == 40
+    awareness = CombatService._base_skill_modifier(actor.character.data, 'skills.physical.awareness')
+    tactics = CombatService._base_skill_modifier(actor.character.data, 'skills.other.tactics')
+    assert result['check']['difficulty'] == 12 - awareness - tactics - 40
     assert old==(actor.pos_x,actor.pos_y,actor.floor_level,actor.action_points_current,actor.drawn_weapon_index)
     target.pos_x=2;db.session.commit()
     assert remote_inspect(actor.character_id,actor.character.owner_id,{'weapon_index':0})['targets']==[]
@@ -245,7 +249,7 @@ def test_remote_scout_works_before_placement_and_does_not_allow_points_during_ba
     assert result['point']==point and LocationCharacter.query.filter_by(character_id=character.id).count()==0
 
 
-def test_scout_binocular_bonus_comes_from_catalog_not_item_fields(grenade_game,monkeypatch):
+def test_scout_rebalances_legacy_binocular_without_using_item_bonus(grenade_game,monkeypatch):
     from app.services.location_scout import inspect
     from app.models.templates import ItemTemplate
     actor=grenade_game['actor_location']
@@ -259,27 +263,31 @@ def test_scout_binocular_bonus_comes_from_catalog_not_item_fields(grenade_game,m
     actor.character.data=data;db.session.commit()
     monkeypatch.setattr('app.services.combat.random.randint',lambda *a:20)
     result=inspect(actor,{'item_path':['inventory','pockets',0]})
-    assert result['check']['item_bonus']==25
+    assert result['check']['item_bonus']==15
     actor.character.data['inventory']['pockets'][0]['name']='Поддельный бинокль'
     with pytest.raises(ValidationError,match='из каталога'):
         inspect(actor,{'item_path':['inventory','pockets',0]})
 
 
-def test_night_binocular_scouts_dark_targets_without_darkness_penalty(grenade_game,monkeypatch):
+@pytest.mark.parametrize('minute,ordinary_available', [(359,False),(360,True),(1319,True),(1320,False)])
+def test_scout_binocular_hours_and_darkness_penalty(grenade_game,monkeypatch,minute,ordinary_available):
     from app.services.location_scout import inspect
     from app.models.templates import ItemTemplate
     actor,target=grenade_game['actor_location'],grenade_game['target_location']
     state=LocationCombatState.query.filter_by(location_id=actor.location_id).one();state.status='idle'
     actor.pos_x,actor.pos_y=4,5;actor.facing_x,actor.facing_y=1,0
     target.pos_x,target.pos_y=12,5;target.gm_hidden=False;target.cover_object_id=None
-    templates=[ItemTemplate(name=name,category='misc',price=100,attributes={'scouting_bonus':15})
-        for name in ('Бинокль','Бинокль Ночной')]
+    templates=[ItemTemplate(name=name,category='misc',price=100,attributes={'scouting_bonus':bonus})
+        for name, bonus in [('Бинокль',15), ('Бинокль Ночной',15),
+                           ('Бинокль с дальномером и увеличенной кратностью',25)]]
     db.session.add_all(templates);db.session.flush()
     data=deepcopy(actor.character.data)
     data.setdefault('inventory',{})['pockets']=[{'id':f'binocular-{index}',
         'templateId':template.id,'name':template.name,'category':'misc'}
         for index,template in enumerate(templates)]
-    actor.character.data=data;db.session.commit()
+    actor.character.data=data
+    actor.location.lobby.game_time_minutes = minute
+    db.session.commit()
     monkeypatch.setattr(CombatService,'_is_dark_at_character',lambda *args:True)
     monkeypatch.setattr('app.services.combat.random.randint',lambda *args:20)
     darkness=[];original=CombatService._narrative_skill_check
@@ -287,11 +295,18 @@ def test_night_binocular_scouts_dark_targets_without_darkness_penalty(grenade_ga
         darkness.append(kwargs['darkness'])
         return original(*args,**kwargs)
     monkeypatch.setattr(CombatService,'_narrative_skill_check',checked)
-    ordinary=inspect(actor,{'item_path':['inventory','pockets',0]},remote=True)
-    night=inspect(actor,{'item_path':['inventory','pockets',1]},remote=True)
-    assert darkness==[True,False]
-    assert ordinary['targets']==[]
-    assert [entry['character_id'] for entry in night['targets']]==[target.character_id]
+    if ordinary_available:
+        ordinary=inspect(actor,{'item_path':['inventory','pockets',0]},remote=True)
+        assert ordinary['check']['item_bonus']==10
+        assert ordinary['targets']==[]
+    else:
+        with pytest.raises(ValidationError,match='с 06:00 до 22:00'):
+            inspect(actor,{'item_path':['inventory','pockets',0]},remote=True)
+    for index, bonus in [(1,10),(2,15)]:
+        result=inspect(actor,{'item_path':['inventory','pockets',index]},remote=True)
+        assert result['check']['item_bonus']==bonus
+        assert [entry['character_id'] for entry in result['targets']]==[target.character_id]
+    assert darkness==([True] if ordinary_available else [])+[False,False]
 
 
 def test_hunter_daily_stress_accumulates_is_locked_and_does_not_duplicate():
@@ -531,7 +546,8 @@ def test_torturer_checks_victim_after_damage(grenade_game,monkeypatch,condition)
     assert ('torturer_scream' in outcome)==(condition in {'active','pain_shock'})
 
 
-def test_torturer_shot_synchronizes_a_distant_listeners_sheet(client, grenade_game, auth_headers, monkeypatch):
+@pytest.mark.parametrize('in_combat',[False,True])
+def test_torturer_shot_synchronizes_a_distant_listeners_sheet(client, grenade_game, auth_headers, monkeypatch,in_combat):
     from app.models import LobbyCharacter, LocationCharacter
     from app.services.health import apply_health_maximums
 
@@ -554,7 +570,11 @@ def test_torturer_shot_synchronizes_a_distant_listeners_sheet(client, grenade_ga
         name='Слушатель', data={'health': {'current': 700, 'max': 700, 'effects': [], 'stress': 0}})
     db.session.add(listener)
     db.session.flush()
-    db.session.add(LocationCharacter(location_id=actor.location_id, character_id=listener.id, pos_x=28, pos_y=28))
+    placed=LocationCharacter(location_id=actor.location_id, character_id=listener.id, pos_x=28, pos_y=28)
+    db.session.add(placed);db.session.flush()
+    if in_combat:
+        state=LocationCombatState.query.filter_by(location_id=actor.location_id).one()
+        state.turn_order=[*(state.turn_order or []),placed.id]
     db.session.commit()
 
     updates = []
@@ -569,10 +589,13 @@ def test_torturer_shot_synchronizes_a_distant_listeners_sheet(client, grenade_ga
     assert response.status_code == 200, response.json
     attack = response.json['attack']
     assert listener.id not in {entry['character_id'] for entry in attack.get('noise_targets', [])}
-    check = next(check for check in attack['results'][0]['torturer_scream'] if check['character_id'] == listener.id)
-    assert check['difficulty'] == 15 and not check['success']
-    assert listener.data['health']['stress'] == 2
-    assert any(update['character_id'] == listener.id and update['source'] == 'combat' for update in updates)
+    check = next((check for check in attack['results'][0]['torturer_scream'] if check['character_id'] == listener.id),None)
+    if in_combat:
+        assert check['difficulty'] == 15 and not check['success']
+        assert listener.data['health']['stress'] == 2
+        assert any(update['character_id'] == listener.id and update['source'] == 'combat' for update in updates)
+    else:
+        assert check is None and listener.data['health']['stress']==0
 
 
 def sniper_position_case(case):
@@ -1857,7 +1880,7 @@ def test_weapon_thrower_bonus_applies_to_the_paid_weapon_throw(grenade_game, mon
         path, attack_type = ['inventory', 'pockets', 0], None
     actor.character.data = data
     db.session.commit()
-    difficulty = prepare(location, actor, data, path, item['id'], 7, 5, attack_type=attack_type)['difficulty']
+    difficulty = prepare(location, actor, data, path, item['id'], 7, 5)['difficulty']
     roll = ceil(difficulty) - 3
     assert roll > 0
     monkeypatch.setattr('app.services.brigadier_order.boost_roll', lambda *args, **kwargs: ([roll], roll, 0))

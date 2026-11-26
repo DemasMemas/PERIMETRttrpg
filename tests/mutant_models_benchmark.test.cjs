@@ -53,7 +53,8 @@ function threeStub() {
         }
     }
     return {
-        Group: Object3D, Mesh, BufferGeometry: Geometry,LinearSRGBColorSpace:'srgb-linear',SRGBColorSpace:'srgb',
+        Group: Object3D, Mesh, BufferGeometry: Geometry, Color: class {},
+        LinearSRGBColorSpace:'srgb-linear',SRGBColorSpace:'srgb',
         Float32BufferAttribute: class { constructor(array) { this.array = array; } },
         SphereGeometry: Geometry, ConeGeometry: Geometry, CylinderGeometry: Geometry,
         MeshLambertMaterial: class {
@@ -87,6 +88,13 @@ test('every catalog mutant appears in the benchmark and modeled types build sele
             assert.ok(model.children[0].children[0].geometry.attributes.color,'исходная форма доступна до загрузки GLB');
             continue;
         }
+        if (type === 'Жмурка') {
+            const { asset } = mounts.find(mount => mount.group === model);
+            assert.match(asset.visual.modelPath, /\/zhmurka\.glb\?/);
+            assert.equal(asset.visual.authoredHeight, asset.dimensions[2]);
+            assert.equal(model.userData.animatedMutant, true);
+            continue;
+        }
         assert.equal(model.children.length, 1, `${type} should use one draw call`);
         assert.ok(model.children[0].geometry.attributes.color, type);
     }
@@ -118,10 +126,29 @@ test('mutant type reaches initial state, spawns, live model and fog memory', () 
     assert.match(read('app/static/js/main.js'), /s\.gm_hidden,\s*s\.mutant_type/);
     assert.match(read('app/static/js/main.js'), /data\.character\.gm_hidden,\s*data\.character\.mutant_type/);
     const scene = read('app/static/js/locationScene.js');
-    assert.match(scene, /isMutant && createMutantModel\(mutantType, renderer.outputColorSpace\)/);
+    assert.match(scene, /isMutant && createMutantModel\(mutantType, renderer.outputColorSpace, mutantVariant\)/);
     assert.match(scene, /if \(characterModels\.has\(characterId\)\) \{\s*const old = characterModels\.get\(characterId\);\s*disposeObject\(old\.model\)/);
     assert.match(scene, /mutantType: entry\.mutantType \|\| ''/);
-    assert.match(scene, /createMutantModel\(snapshot\.mutantType, renderer.outputColorSpace\)/);
+    assert.match(scene, /createMutantModel\(snapshot\.mutantType, renderer.outputColorSpace, snapshot\.mutantVariant\)/);
+});
+
+test('поза стоящей Жмурки обновляется в каждом кадре без сброса кэша тени', () => {
+    const context = vm.createContext({ THREE: threeStub() });
+    vm.runInContext(models.replace(/^import[^\n]*\n/gm, '').replaceAll('export ', ''), context);
+    const deltas = [];
+    const group = { userData: { shadowPoseRevision: 1 } };
+    context.group = group;
+    context.state = {
+        mixer: { update: delta => deltas.push(delta) },
+        clips: new Map([['idle', {}]]),
+        action: { getClip: () => ({ name: 'idle' }) },
+        idleFade: 0,
+    };
+    vm.runInContext('mutantAnimations.set(group, state)', context);
+    for (let i = 0; i < 100; i++) context.updateMutantAnimation(group, .01);
+    context.updateMutantAnimation(group, .01, null, null, false);
+    assert.deepEqual(deltas, Array(100).fill(.01));
+    assert.equal(group.userData.shadowPoseRevision, 1);
 });
 
 test('benchmark isolates hidden anomaly animation from baseline and grass measurements', () => {

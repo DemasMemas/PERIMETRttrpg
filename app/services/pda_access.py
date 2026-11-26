@@ -72,8 +72,10 @@ def _close(row,reason):
 
 
 def connection_problem(row,records):
+    from app.services.pda_heartbeat import access_blocked
     source=_record(records,row.source_device_id);target=_record(records,row.target_device_id)
     if not source or not target:return 'Устройство перемещено, удалено или не определено однозначно'
+    if access_blocked(row.lobby_id, target['item'], devices.account(target)):return 'Владелец признан мёртвым. Аккаунт защищён от взлома'
     if not devices.powered(source) or not devices.powered(target):return 'КПК выключен, разряжен или неисправен'
     if devices.decipher(source)<max(1,devices.cipher(target)):return 'Нет подходящего дешифратора'
     required='pda-b18' if row.mode=='physical' else 'pda-b25'
@@ -199,15 +201,18 @@ def readable_book(character,data,remote,book_id,*,register=False):
 @atomic_operation
 def target_snapshot(character_id,user_id,payload):
     from app.services.pda_identity import display
+    from app.services.pda_notes import files as note_files
     character=db.session.get(LobbyCharacter,character_id)
     if not character:raise NotFoundError('Персонаж не найден')
     CharacterService.check_access(character,user_id,edit=True)
     source,records=_selected(character,character.data or {},payload)
     row,target=_active_target(source,records,payload)
-    account=devices.account(target);item=target['item']
+    account=_target_account(target);item=target['item']
     from app.services.pda_network import snapshot_source
     from app.services.item_controllers import _host_items
     radios=_radio_sources(records);radio=next((entry for entry in radios if entry['id']==target['id']),None)
+    if radio is not None:
+        radio['account'] = account
     charges=[]
     for host in _host_items(character.lobby_id):
         for _,charge in host['items']:
@@ -230,7 +235,19 @@ def target_snapshot(character_id,user_id,payload):
         'has_jammer':'pda-b16' in target['mods'],'has_wipe':'pda-b14' in target['mods'],
         'jammer_on':bool((item.get('pdaNetwork') or {}).get('jammer_on'))},
         'account':{'id':account.id,'login':display(item,account),'notes':account.notes or ''} if account else None,
-        'network':snapshot_source(radio,radios,masked_account=True) if radio else None,'files':files,'charges':charges}
+        **({'note_files': note_files(account)} if payload.get('note_files') else {}),
+        'network':snapshot_source(radio,radios,masked_account=True,contact_id=payload.get('contact_id')) if radio else None,
+        'files':files,'charges':charges}
+
+
+def _target_account(target):
+    from app.models import PdaAccount
+    from app.services.pda_heartbeat import guard
+
+    row = guard(target['lobby_id'], target['item'])
+    if row and row.status == 'detached':
+        return db.session.get(PdaAccount, row.account_id)
+    return devices.account(target)
 
 
 @atomic_operation
@@ -253,8 +270,12 @@ def target_action(character_id,user_id,payload):
         result=deepcopy(prior['result'])
         if result.get('operation')=='sender_name':result.update(replayed=True,action_points=0)
         return character,result
-    operation=payload.get('operation');account=devices.account(target);result={'operation':operation}
+    operation=payload.get('operation');account=_target_account(target);result={'operation':operation}
     if operation in {'login','register','logout'}:
+        from app.services.pda_heartbeat import guard
+        protection = guard(character.lobby_id, target['item'])
+        if protection and protection.status == 'detached':
+            raise ValidationError('Для смены аккаунта откройте КПК в инвентаре')
         account=None if operation=='logout' else authenticate(character.lobby_id,operation,payload)
         if target['character']:
             from app.services.pda_accounts import _assign
@@ -262,6 +283,9 @@ def target_action(character_id,user_id,payload):
         else:
             from app.services.pda_profiles import assign
             assign(target['item'],account.id if account else None);devices.save(target)
+    elif operation in {'note_save','note_delete'}:
+        from app.services.pda_notes import change
+        change(account, operation, payload)
     elif operation=='save_notes':
         if not account:raise ValidationError('Сначала войдите в аккаунт подключённого КПК')
         notes=payload.get('notes')
@@ -270,9 +294,10 @@ def target_action(character_id,user_id,payload):
     elif operation=='proximity_sound':
         if 'pda-b8' not in target['mods'] or type(payload.get('enabled')) is not bool:raise ValidationError('Недоступна настройка звука детектора')
         target['item'].setdefault('pdaNetwork',{})['proximity_sound']=payload['enabled'];devices.save(target)
-    elif operation in {'send','contact','remove_contact','spam','sender_name'}:
+    elif operation in {'send','sos','contact','remove_contact','spam','sender_name'}:
         radios=_radio_sources(records);radio=next((entry for entry in radios if entry['id']==target['id']),None)
         if not radio:raise ValidationError('Нет положения подключённого КПК на карте')
+        radio['account'] = account
         result.update(operate_source(radio,radios,payload))
         if operation=='spam':
             from app.services.pda_spam import charge_start
@@ -352,6 +377,8 @@ def prepare(actor,data,payload,user_id):
             from app.services.portable_lights import held_pda
             from app.services.item_controllers import _find
             if (held_pda(data) or {}).get('id')!=source['id']:raise ValidationError('Возьмите свой включённый КПК в руку')
+            from app.services.held_items import validate_take
+            validate_take(data, actor, required_hands=2)
             host,_,item=_find(actor.character.lobby_id,payload.get('attachment_id'));state=item['controllerState']
             if state.get('kind')!='remote_detonator' or state.get('paired_pda_id')!=target['id']:raise ValidationError('Заряд не привязан к подключённому КПК')
             if not state.get('armed'):raise ValidationError('Провод взрывателя отсоединён')
@@ -365,10 +392,13 @@ def prepare(actor,data,payload,user_id):
             cost=int(current!=payload['enabled'])
         return {'operation':operation,'source':source,'target':target,'records':records,'session':row,'action_points':cost}
     if operation=='start':
+        from app.services.pda_heartbeat import access_blocked
         mode=payload.get('mode')
         if mode not in {'physical','remote'}:raise ValidationError('Выберите физическое или дистанционное подключение')
         target=next((record for record in records if record['token']==payload.get('target_token') and not record['ambiguous']),None)
         if not target or target['id']==source['id']:raise NotFoundError('Целевой КПК недоступен')
+        if access_blocked(actor.character.lobby_id, target['item'], devices.account(target)):
+            raise ValidationError('Владелец признан мёртвым. Аккаунт защищён от взлома')
         if not devices.powered(target):raise ValidationError('Целевой КПК выключен, разряжен или неисправен')
         required='pda-b18' if mode=='physical' else 'pda-b25'
         if required not in source['mods']:raise ValidationError('На КПК нет программы выбранного способа взлома')
@@ -427,7 +457,7 @@ def execute(actor,data,payload,user_id,state=None):
             switch(target['item'],payload['profile']);devices.save(target)
         elif operation=='wipe':
             from app.services.pda_wipe import erase
-            result.update(erase(actor.character.lobby_id,target['item']))
+            result.update(erase(actor.character.lobby_id,target['item'],account=_target_account(target)))
         elif operation=='jammer':
             target['item'].setdefault('pdaNetwork',{})['jammer_on']=payload['enabled'];devices.save(target)
         else:

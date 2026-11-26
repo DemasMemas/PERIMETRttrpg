@@ -1,6 +1,93 @@
 const {test}=require('node:test'),assert=require('node:assert/strict');
 const {modules,fixture}=require('./location_furniture_fixture.cjs');
 
+test('Гостиная, кухня, спальня и санузел имеют отдельные входы из прихожей',async()=>{
+    const {H,I,A}=await modules();
+    for(const [width,depth,seed] of [[12,16,'corridor'],[14,12,4],[12,16,24]]) {
+        const shell=H.planBuildingShell({minX:0,minZ:0,width,depth,storeys:1,seed,buildingId:'b',roofType:'gable'});
+        const plan=I.planBuildingInterior(shell.objects,{buildingId:'b',seed,adjustGeneratedWindows:true});
+        assert.deepEqual(plan.rooms.map(r=>r.name).sort(),['Гостиная','Кухня','Прихожая и коридор','Санузел','Спальня'].sort());
+        const roomByCell=new Map(plan.rooms.flatMap(r=>r.cells.map(c=>[`${c.x}:${c.z}`,r.name])));
+        const links=plan.objects.filter(o=>o.type==='door').map(o=>{
+            const p=A.structurePose(o);
+            return [-1,1].map(s=>roomByCell.get(`${Math.floor(p.x+s*.45*p.normal.x)}:${Math.floor(p.z+s*.45*p.normal.z)}`));
+        });
+        for(const room of ['Гостиная','Кухня','Спальня','Санузел'])assert.ok(links.some(pair=>pair.includes(room)&&pair.includes('Прихожая и коридор')),room);
+        assert.equal(links.filter(pair=>pair.includes('Санузел')).length,1);
+        if(seed===4)assert.ok(links.some(pair=>pair.includes('Кухня')&&pair.includes('Спальня')));
+        if(seed===24)assert.ok(plan.objects.some(o=>o.type==='door'&&o.properties.has_door===false));
+    }
+});
+
+test('Два подъезда, одинаковые стены квартир и окна по одним осям на трёх этажах',async()=>{
+    const {H,I,A,F}=await modules(),buildingId='block',storeys=3;
+    const options={minX:2,minZ:3,width:16,depth:16,storeys,buildingId,buildingType:'apartments',roofType:'flat',seed:'apartments'};
+    const shell=H.planBuildingShell(options);
+    assert.equal(shell.error,undefined);
+    assert.equal(shell.objects.filter(o=>o.name==='Вход в подъезд').length,2);
+    const wallLayout=[],windows=[],all=[...shell.objects];
+    for(let level=0;level<storeys;level++) {
+        const plan=I.planBuildingInterior(all,{buildingId,level,adjustGeneratedWindows:true});
+        assert.equal(plan.error,undefined);
+        assert.equal(plan.conflictingWindows.length,0);
+        assert.equal(plan.objects.filter(o=>o.name.startsWith('Квартира №')).length,4);
+        wallLayout.push(plan.objects.filter(o=>o.type==='wall').map(o=>A.structurePose(o)));
+        windows.push(shell.objects.filter(o=>o.type==='window'&&A.structureLevel(o)===level).map(o=>A.structurePose(o)));
+        all.push(...plan.objects);
+        assert.equal(shell.objects.filter(o=>o.type==='stairs'&&A.structureLevel(o)===level).length,level<storeys-1?2:0);
+    }
+    assert.deepEqual(wallLayout[0],wallLayout[1]);assert.deepEqual(wallLayout[1],wallLayout[2]);
+    assert.deepEqual(windows[0],windows[1]);assert.deepEqual(windows[1],windows[2]);
+    const furniture=F.planBuildingFurniture(all,{buildingId,scope:'building',seed:options.seed});
+    const props=level=>furniture.objects.filter(o=>A.structureLevel(o)===level).map(o=>[o.type,o.tile_x,o.tile_y]);
+    assert.ok(props(0).length>0&&props(1).length>0&&props(2).length>0);
+    assert.notDeepEqual(props(0),props(1));assert.notDeepEqual(props(1),props(2));
+});
+
+test('Мебель падает при генерации руин, а пролом не служит опорой для постера',async()=>{
+    const {H,I,F,A}=await modules();
+    let hasFallen=false;
+    for(const seed of [0,4,7,17]) {
+        const shell=H.planBuildingShell({minX:2,minZ:2,width:14,depth:16,seed,buildingId:'b',roofType:'gable',condition:'ruins'});
+        const layout=I.planBuildingInterior(shell.objects,{buildingId:'b',seed,adjustGeneratedWindows:true});
+        const source=[...shell.objects,...layout.objects],plan=F.planBuildingFurniture(source,{buildingId:'b',scope:'building',seed});
+        const fallen=plan.objects.filter(o=>o.properties.tilt_x||o.properties.tilt_z);
+        if(fallen.length)hasFallen=true;
+        for(const o of fallen) {
+            const p=A.structurePose(o),size=A.tiltedStructureSize(p,o.properties.tilt_x,o.properties.tilt_z);
+            const room=plan.rooms.find(r=>r.id===o.properties.furniture_generation.room_id);
+            assert.ok(F.furnitureFootprint({...p,...size}).every(c=>room.cells.some(r=>r.x===c.x&&r.z===c.z)));
+        }
+    }
+    assert.ok(hasFallen);
+    const wall={type:'wall',tile_x:0,tile_y:0,properties:{dimensions:{width:3,depth:.2,height:2.4}}};
+    const poster={type:'poster',tile_x:0,tile_y:0,properties:{offset_z:.14,elevation:1,dimensions:{width:.5,depth:.03,height:.6}}};
+    assert.ok(F.hasFurnitureSupport([wall],poster));
+    wall.properties.surface_state='breached';
+    assert.ok(!F.hasFurnitureSupport([wall],poster));
+});
+
+test('Гидравлическая тележка подходит складу, а жилые кладовые получают бытовую мебель',async()=>{
+    const {F}=await modules();
+    const makeFloor=buildingType=>({type:'floor',tile_x:10,tile_y:7,properties:{building_id:'b',level:-1,
+        offset_x:-.5,offset_z:-.5,dimensions:{width:18,depth:10,height:.12},
+        layout_generation:{buildingType,wealth:'rich'},
+        layout_rooms:Array.from({length:3},(_,i)=>({id:`store-${i}`,name:'Кладовая',
+            cells:Array.from({length:60},(_,j)=>({x:1+i*6+j%6,z:2+Math.floor(j/6)}))}))}});
+    const generate=(type,seed)=>F.planBuildingFurniture([makeFloor(type)],{buildingId:'b',scope:'building',seed});
+    let industrialCart=false;
+    for (const seed of ['0','1','2','3']) {
+        const residential=generate('residential',seed);
+        assert.ok(residential.objects.some(o=>o.type==='household_storage_rack'));
+        assert.ok(residential.objects.every(o=>!['household_pallet_jack','household_pallet'].includes(o.type)));
+        const warehouse=generate('warehouse',seed);
+        const carts=warehouse.objects.filter(o=>o.type==='household_pallet_jack');
+        assert.ok(carts.length<=1);
+        industrialCart ||= carts.length===1;
+    }
+    assert.ok(industrialCart);
+});
+
 test('catalog furniture uses saved BLD-04 rooms without touching architecture, across shapes and damage',async()=>{
     const {F,C,A}=await modules();
     for(const shape of ['rectangle','L','U','C','T','cross','compound'])for(const condition of ['intact','worn','damaged','ruins']){

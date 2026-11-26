@@ -1,0 +1,24 @@
+{
+  "asset": "megascans_concrete_pavement",
+  "sourceUrl": "https://www.fab.com/listings/eb4cd12c-22d6-45a5-9063-4d2d0c42f4a9",
+  "author": "Quixel Megascans",
+  "license": "Fab Standard License",
+  "metersPerTile": 2,
+  "resolution": "1k",
+  "normalFormat": "OpenGL",
+  "sourceNormalFormat": "OpenGL",
+  "maps": {
+    "color": {
+      "file": "color.jpg",
+      "sha256": "eb55a925ee12feb99f604d48b017bc55fee6ceed39804353a498894a9ec3ca9e"
+    },
+    "normal": {
+      "file": "normal.jpg",
+      "sha256": "8b83c6c7c0206d927ff8f6e51292138623acb1fd7082cd7b9fac6f1938df1bd9"
+    },
+    "arm": {
+      "file": "arm.jpg",
+      "sha256": "2d2e4033cbcc26f20fbf413be569a8dfb478a017657dfffbac8d078eb43e1d8c"
+    }
+  }
+}

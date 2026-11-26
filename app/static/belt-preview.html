@@ -1,0 +1,242 @@
+<!doctype html>
+<html lang="ru">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Примерка снаряжения · Периметр</title>
+    <style>
+        :root {
+            color-scheme: dark;
+            font: 14px/1.45 system-ui, sans-serif;
+            color: #edece3;
+            background: #151814;
+            --border: #383e33;
+            --muted: #a7b0a0;
+            --accent: #d6dfa8;
+        }
+        *, *::before, *::after { box-sizing: border-box; }
+        body { display: grid; grid-template-rows: auto minmax(0, 1fr); margin: 0; min-width: 680px; min-height: 438px; height: 100dvh; }
+        header {
+            display: flex; align-items: center; justify-content: space-between; gap: 16px;
+            min-height: 76px; padding: 14px 24px; border-bottom: 1px solid var(--border);
+        }
+        header p { margin: 0 0 3px; color: var(--accent); font-size: 11px; letter-spacing: .18em; text-transform: uppercase; }
+        h1 { margin: 0; font-size: 24px; line-height: 1.2; font-weight: 680; }
+        main { display: grid; grid-template-columns: minmax(295px, 365px) minmax(0, 1fr); min-height: 0; }
+        aside { display: flex; flex-direction: column; min-height: 0; border-right: 1px solid var(--border); background: #1b1f19; }
+        #loadout { padding: 12px 16px; border-bottom: 1px solid var(--border); }
+        #loadout .field { grid-template-columns: minmax(0, 1fr) minmax(70px, 64%); }
+        #settings { min-height: 0; overflow: auto; scrollbar-color: #60684b transparent; padding: 2px 16px 18px; }
+        #gear-tabs { display: grid; grid-template-columns: 1fr 1.3fr 1fr 1fr; gap: 4px; padding: 14px 16px 12px; }
+        #gear-tabs button { padding-inline: 3px; }
+        section + section { margin-top: 22px; padding-top: 19px; border-top: 1px solid var(--border); }
+        h2 { margin: 0 0 12px; font-size: 15px; }
+        .heading { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+        #mod-count { color: var(--accent); font-variant-numeric: tabular-nums; }
+        input, select, button { font: inherit; color: inherit; }
+        select, input, button {
+            border: 1px solid #454d3e; border-radius: 6px; background-color: #272d24;
+            min-height: 36px; padding: 5px 9px;
+        }
+        button { cursor: pointer; }
+        button:hover, select:hover { border-color: #7e8966; }
+        button[aria-pressed="true"] { color: #1c2216; background: var(--accent); border-color: var(--accent); }
+        :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+        :disabled { cursor: default; opacity: .56; }
+        #mod-picker { width: 100%; }
+        #selected-mods { padding: 0; margin: 10px 0 0; list-style: none; }
+        #selected-mods li {
+            display: grid; grid-template-columns: 1fr auto; gap: 8px; align-items: center;
+            margin-top: 6px; padding: 8px 8px 8px 10px; border-radius: 6px; background: #23291f;
+        }
+        #selected-mods button { min-height: 30px; min-width: 30px; padding: 0 6px; }
+        #selected-mods small, .help { display: block; color: var(--muted); font-size: 12px; }
+        .help { margin: 8px 0 0; }
+        .pouch-picker { display: flex; flex-wrap: wrap; align-items: stretch; gap: 5px; }
+        .pouch-picker select { flex: 1; min-width: 0; }
+        #vest-pouches { list-style: none; margin: 8px 0 0; padding: 0; }
+        #vest-pouches li { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-top: 4px; padding-left: 8px; background: #23291f; border-radius: 6px; }
+        #vest-pouches button { min-height: 30px; }
+        .field { display: grid; grid-template-columns: minmax(0, 1fr) minmax(70px, 48%); align-items: center; gap: 10px; margin: 7px 0; }
+        .field select, .field input { min-width: 0; width: 100%; }
+        .field input[type="number"] { justify-self: end; width: 70px; font-variant-numeric: tabular-nums; }
+        .field input[type="checkbox"] { justify-self: end; width: 18px; height: 18px; min-height: 0; accent-color: #b8c48c; }
+        #settings-emblems { margin-top: 0; padding-top: 0; border: 0; }
+        #settings-emblems .field { grid-template-columns: minmax(0, 1fr) minmax(0, 68%); }
+        #emblem-upload { display: grid; gap: 6px; margin-top: 12px; }
+        #emblem-upload input { min-width: 0; width: 100%; }
+        #emblem-feedback { color: #e8a79a; }
+        [hidden] { display: none !important; }
+        fieldset { padding: 0; border: 0; margin: 14px 0 0; }
+        legend { padding: 0; color: var(--accent); }
+        #viewport { display: grid; grid-template-rows: auto minmax(0, 1fr) auto; min-width: 0; }
+        #toolbar, footer {
+            display: flex; align-items: center; flex-wrap: wrap; gap: 8px 16px;
+            padding: 10px 14px; background: #1b1f19;
+        }
+        #toolbar { border-bottom: 1px solid var(--border); }
+        .button-group { display: flex; align-items: center; gap: 4px; }
+        #viewer { position: relative; min-height: 0; min-width: 0; background: #2a312b; }
+        #viewer canvas { display: block; width: 100%; height: 100%; touch-action: none; }
+        #loading { position: absolute; inset: 0; display: grid; place-items: center; margin: 0; padding: 24px; text-align: center; pointer-events: none; color: #e9edda; }
+        footer { border-top: 1px solid var(--border); color: var(--muted); font-size: 12px; }
+    </style>
+    <script type="importmap">{"imports":{"three":"./js/threeRuntime.js","three/addons/":"./vendor/three-0.162.0/examples/jsm/"}}</script>
+</head>
+<body>
+    <header>
+        <div><p>Периметр</p><h1>Примерка снаряжения</h1></div>
+        <button type="button" id="reset">Сбросить сборку</button>
+    </header>
+    <main>
+        <aside aria-label="Настройки снаряжения">
+            <div id="loadout">
+                <label class="field">Пояс надет <input id="belt-equipped" type="checkbox" checked></label>
+                <label class="field">Броня <select id="armor-model"></select></label>
+                <label class="field" id="armor-color-field" hidden>Цвет брони <select id="armor-color"></select></label>
+                <label class="field">Разгрузка <select id="vest"></select></label>
+                <label class="field">Рюкзак <select id="backpack"></select></label>
+                <label class="field" id="backpack-color-field" hidden>Цвет рюкзака <select id="backpack-color"></select></label>
+            </div>
+            <div id="gear-tabs" role="group" aria-label="Настройки комплекта">
+                <button type="button" data-settings="belt" aria-pressed="true" aria-controls="settings-belt">Пояс</button>
+                <button type="button" data-settings="vest" aria-pressed="false" aria-controls="settings-vest">Разгрузка</button>
+                <button type="button" data-settings="clothes" aria-pressed="false" aria-controls="settings-clothes">Одежда</button>
+                <button type="button" data-settings="emblems" aria-pressed="false" aria-controls="settings-emblems">Эмблемы</button>
+            </div>
+            <div id="settings">
+                <div id="settings-belt">
+                    <section>
+                        <h2>Гранаты в руках</h2>
+                        <label class="field">Левая рука <select id="grenade-left"><option value="">Пусто</option></select></label>
+                        <label class="field">Правая рука <select id="grenade-right"><option value="">Пусто</option></select></label>
+                    </section>
+                    <section>
+                        <div class="heading"><h2>Модификации</h2><output id="mod-count" aria-live="polite"></output></div>
+                        <select id="mod-picker" aria-label="Добавить модификацию"></select>
+                        <ul id="selected-mods"></ul>
+                        <label class="field">Готовая сборка
+                            <select id="preset">
+                                <option value="">Вручную</option><option value="base">Базовая</option>
+                                <option value="medic">Полевой медик</option><option value="engineer">Инженер</option>
+                                <option value="explorer">Исследователь</option><option value="sheriff">Шериф</option>
+                                <option value="pouches">Семь подсумков</option>
+                            </select>
+                        </label>
+                    </section>
+                    <section>
+                        <h2>Снаряжение на поясе</h2>
+                        <label class="field">Обычные подсумки <input id="pouches" type="number" min="0" value="2"></label>
+                        <div id="belt-pouch-types"></div>
+                        <label class="field" hidden>Магазинные подсумки <input id="magazines" type="number" min="0" max="2" value="0"></label>
+                        <label class="field">Шлем или противогаз <select id="headgear"></select></label>
+                        <label class="field" hidden>Второй шлем или противогаз <select id="extra-headgear"></select></label>
+                        <p class="help" id="expansion-note" hidden>Второе место под шлем или противогаз занимает два места подсумков.</p>
+                        <label class="field" hidden>Ножны
+                            <select id="sheath"><option value="">Без ножен</option><option value="empty">Пустые</option><option value="filled">С ножом</option></select>
+                        </label>
+                        <label class="field" hidden>Кобура <select id="holster"><option value="empty">Пустая</option><option value="filled">С пистолетом</option></select></label>
+                        <label class="field" hidden>Освещение
+                            <select id="light"><option value="">Пусто</option><option value="flashlight_belt">Ручной фонарь</option>
+                                <option value="his_belt">ХИС</option><option value="glowstick_belt">Светящаяся палочка</option></select>
+                        </label>
+                        <label class="field" hidden>Включить <input id="light-on" type="checkbox"></label>
+                        <label class="field" hidden>Граната <select id="grenade"><option value="">Нет</option></select></label>
+                        <label class="field" hidden>Инструменты <input id="tool" type="number" min="0" max="4" value="0"></label>
+                        <label class="field" hidden>Бинты и жгуты <input id="dressing" type="number" min="0" max="2" value="0"></label>
+                        <label class="field" hidden>Шприцы <input id="syringe" type="number" min="0" max="2" value="0"></label>
+                        <label class="field" hidden>Детектор <input id="detector" type="checkbox"></label>
+                        <label class="field" hidden>Рация <input id="radio" type="checkbox"></label>
+                        <label class="field" hidden>Артефакт <input id="artifact" type="checkbox"></label>
+                        <label class="field" hidden>Верёвка <input id="rope" type="checkbox"></label>
+                        <label class="field" hidden>Хомуты <input id="ties" type="number" min="0" max="15" value="0"></label>
+                        <fieldset id="cartridges" hidden>
+                            <legend>Патронташ <output id="ammo-count"></output></legend>
+                            <label class="field">Пистолетные <input id="pistol" type="number" min="0" value="0"></label>
+                            <label class="field">Винтовочные <input id="rifle" type="number" min="0" value="0"></label>
+                            <label class="field">Промежуточные <input id="intermediate" type="number" min="0" value="0"></label>
+                            <label class="field">Дробовые <input id="shell" type="number" min="0" value="0"></label>
+                        </fieldset>
+                    </section>
+                </div>
+                <section id="settings-vest" hidden>
+                    <h2>Подсумки разгрузки</h2>
+                    <p class="help" id="vest-description">Выберите разгрузку.</p>
+                    <div id="custom-vest" hidden>
+                        <label class="field">Подсумки для бронеплит
+                            <select id="vest-plates">
+                                <option value="0">Без подсумков</option><option value="1">Спереди</option>
+                                <option value="2">Спереди и сзади</option>
+                            </select>
+                        </label>
+                        <div class="pouch-picker">
+                            <select id="vest-pouch-type" aria-label="Тип подсумка разгрузки"></select>
+                            <button type="button" id="add-vest-pouch">Добавить</button>
+                        </div>
+                        <ol id="vest-pouches"></ol>
+                    </div>
+                    <label class="field" id="vest-loader-field" hidden>Снаряжатель магазина
+                        <select id="vest-loader">
+                            <option value="">Без крепления</option><option value="empty">Пустое крепление</option>
+                            <option value="filled">Установлен</option>
+                        </select>
+                    </label>
+                </section>
+                <section id="settings-clothes" hidden>
+                    <h2>Одежда</h2>
+                    <label class="field">Верх
+                        <select id="top"><option value="sweater">Свитер</option><option value="gorka">Горка</option>
+                            <option value="leather_coat">Кожаный плащ</option><option value="trench_coat">Тренч</option></select>
+                    </label>
+                    <label class="field">Низ
+                        <select id="bottom"><option value="jeans">Джинсы</option><option value="gorka">Горка</option>
+                            <option value="tactical">Тактические штаны</option><option value="hunting">Охотничьи штаны</option></select>
+                    </label>
+                    <label class="field">Зазор под броню <input id="armor" type="checkbox"></label>
+                </section>
+                <section id="settings-emblems" aria-label="Эмблемы группировок" hidden>
+                    <label class="field" id="preview-helmet-field">Шлем <select id="preview-helmet"></select></label>
+                    <p class="help" id="integrated-helmet-note" hidden>На персонаже встроенный шлем брони.</p>
+                    <label class="field">Место <select id="emblem-placement"></select></label>
+                    <label class="field">Символ <select id="emblem-group" aria-describedby="emblem-placement-note"></select></label>
+                    <label id="emblem-upload">Свой символ PNG
+                        <input id="emblem-png" type="file" accept="image/png,.png" aria-describedby="emblem-placement-note">
+                    </label>
+                    <p class="help" id="emblem-placement-note" hidden>Выберите шлем для эмблемы на боковине.</p>
+                    <p class="help" id="emblem-feedback" role="status" hidden></p>
+                </section>
+            </div>
+        </aside>
+        <div id="viewport">
+            <div id="toolbar">
+                <div class="button-group" aria-label="Поза" role="group">
+                    <button type="button" data-pose="standing" aria-pressed="true">Стоя</button>
+                    <button type="button" data-pose="sitting" aria-pressed="false">Присед</button>
+                    <button type="button" data-pose="prone" aria-pressed="false">Лёжа</button>
+                </div>
+                <div class="button-group" aria-label="Ракурс" role="group">
+                    <button type="button" data-view="front">Спереди</button>
+                    <button type="button" data-view="side">Сбоку</button>
+                    <button type="button" data-view="back">Сзади</button>
+                    <button type="button" data-view="top">Сверху</button>
+                </div>
+                <button type="button" id="focus" aria-pressed="false">Крупный план</button>
+                <button type="button" id="camera">Сбросить камеру</button>
+            </div>
+            <div id="viewer"><p id="loading" role="status">Загружается модель персонажа…</p></div>
+            <footer>Перетащите мышью для вращения · колесо для масштаба · правая кнопка для сдвига</footer>
+        </div>
+    </main>
+    <script>
+        const loading = document.getElementById('loading');
+        if (window.location.protocol === 'file:') {
+            loading.textContent = 'Запустите Start_Belt_Preview.bat из папки проекта. Он откроет примерочную в браузере.';
+        } else {
+            import('./js/beltPreview.js').catch(error => {
+                console.error(error);
+                loading.textContent = 'Не удалось загрузить скрипты примерочной. Перезагрузите страницу или запустите Start_Belt_Preview.bat.';
+            });
+        }
+    </script>
+</body>
+</html>

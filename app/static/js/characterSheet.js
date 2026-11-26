@@ -1,7 +1,16 @@
-import { itemPowerWarning, itemTooltipModel, tooltipPosition } from './itemPresentation.js';
+import {templateCategories, canCreateRoomTemplate, templateEditPayload, openTemplatePropertiesEditor, appendTemplateModelChoice, confirmTemplateDeletion,
+    templatePurchaseCategories, fillTemplatePurchaseClass, fillTemplateChoice, templateCaliberChoices, renderCompatibleWeaponChoices,
+    helmetTemplateKinds, helmetTemplateKind, applyHelmetTemplateKind, templateSubcategoryChoices, applyMagazineWeaponChoices,
+    renderAmmoTemplateVariants, applyAmmoTemplateVariants} from './templateEditing.js';
+import {toPercentInput, fromPercentInput} from './itemFieldUnits.js';
+import { itemCategoryLabel, itemPowerWarning, itemTooltipModel, tooltipPosition, isBattery as isInventoryBatteryItem, batteryChargeLabel } from './itemPresentation.js';
 import { isCosmeticMask } from './characterAppearance.js';
-import { applyPouchTemplate, moveUnpackedItemsToPockets, returnPouchContents, vestMountVolume, pouchCapacity } from './inventoryContainers.js';
+import { isLauncherGrenade } from './characterGrenades.js';
+import { renderRepairPreview, gasMaskRepairState } from './repairPresentation.js';
+import { applyPouchTemplate, beltPouchAppearance, isAmmoFeederTool, moveUnpackedItemsToPockets, returnPouchContents,
+    vestAppearance, vestMountVolume, vestPouchModel, pouchCapacity } from './inventoryContainers.js';
 import { rollQuickSkill } from './quickSkillCheck.js';
+import {downloadTransfer,importTemplateFile,importCharacterFile} from './templateTransfer.js';
 import {modificationStat,wornModificationStat,modificationRule,wornModificationRule,modifiedFireProfile} from './itemModifications.js';
 import { activeGlowLabel, renderPortableLights, usesNightVision } from './portableLights.js';
 import { isGroundStashTool } from './traps.js';
@@ -9,7 +18,10 @@ import { openPdaShell } from './pdaShell.js';
 import { animatePanelEntry } from './panelMotion.js';
 import { renderProstheses,prostheticLimb } from './prostheses.js';
 import { pairedFireOptions } from './pairedFire.js';
+import { combatActionIcon, firearmShotIcon, meleeAttackIcon } from './combatActionIcons.js';
+import { bindShootingWarningOptions, shootingWarningOptions } from './shootingWarning.js';
 import { hearingModifier } from './hearingRules.js';
+import { medicalConsumableProfile, medicalConsumableNeedsApplication, buildMedicalConsumableGroups } from './medicalConsumables.js';
 import { renderHistoryMonth } from './characterHistory.js';
 import { passiveTraits, traitCount, backgroundIs, addLearningXp, backpackItemVolume, pocketCapacity,facialProfile,carriedWeaponEntries,ruleText } from './characterTraits.js';
 // static/js/characterSheet.js
@@ -47,8 +59,11 @@ import { initCharacterWidgets, getWidgetSource, resolveWidgetReference, parseWid
 import { characterWidgetBlocks, findWidgetBlock, projectWidgetBlock, widgetBlockControl } from './characterWidgetBlocks.js';
 import { characterCategory } from './characterFolders.js';
 import { characterEquipmentVisuals, normalizeCharacterAppearance, DEFAULT_CHARACTER_APPEARANCE,
-    gearColorPalette, GEAR_COLOR_FIELDS } from './characterAppearance.js';
+    gearColorPalette, GEAR_COLOR_FIELDS, characterGearHasLiftableVisor, characterNightVisionPreviewDevices,
+    isRespirator, equipmentVisualOptions } from './characterAppearance.js';
 import { mountCharacterAppearancePreview } from './characterAppearancePreview.js';
+import { ARMOR_COLORS, armorModel } from './characterArmor.js';
+import { EMBLEM_PLACEMENTS, normalizeEmblems, prepareEmblemPng, PRESET_EMBLEMS } from './characterEmblems.js';
 
 // ========== 1. СОСТОЯНИЕ И УТИЛИТЫ ==========
 let currentCharacterId = null;
@@ -61,6 +76,7 @@ let pendingSheetRemoteUpdate = null;
 let remoteSheetUpdateQueue = Promise.resolve();
 let autoSaveTimer = null;
 let stressAdjustmentPending = false;
+let gunpointShotPending = false;
 const pendingManualFieldPaths = new Set();
 const AUTO_SAVE_DELAY = 500;
 const pendingWeaponJamActions = new Map();
@@ -68,9 +84,12 @@ let equipmentRenderVersion = 0;
 let equipmentDevicesVersion = 0;
 let equipmentOpenPanels = new Set();
 let equipmentActivePanel = 'weapons';
+const equipmentViews = new Map();
 let equipmentAppearancePreview = null;
+const appearanceLights = new WeakMap();
 let equipmentRenderedCharacterId = null;
 let sheetSocketHandler = null;
+let sheetReconnectHandler = null;
 let widgetOperation = false;
 let widgetContext = false;
 
@@ -273,6 +292,7 @@ async function loadTemplatesForLobby(category, subcategory = null) {
         ...data.global.map(t => ({ ...t, source: 'global' })),
         ...data.local.map(t => ({ ...t, id: t.id + 1_000_000, source: 'local' }))
     ];
+    if (category === 'backpack') all.sort(compareTemplatesBySourceOrder);
     templatesCache[cacheKey] = all;
     return all;
 }
@@ -313,6 +333,8 @@ export function getCategoryDisplay(cat) {
         'magazine': 'Магазины',
         'ammo': 'Патроны',
         'gas_mask_module': 'Фильтры противогазов',
+        'helmet_module': 'Модули шлемов',
+        'modification': 'Модификации',
         'exoskeleton_module': 'Приборы',
         'visor': 'Забрала',
         'belt': 'Разгрузки',
@@ -404,7 +426,7 @@ function getItemCaliber(item) {
     }
     const value = item?.attributes?.caliber
         ?? item?.caliber
-        ?? (item?.category === 'grenade' ? item?.name : null)
+        ?? (item?.category === 'grenade' ? item.name?.replace(/^подствольная\s+/iu, '') : null)
         ?? item?.subcategory
         ?? item?.attributes?.ammo_group
         ?? item?.attributes?.magazine_caliber
@@ -576,6 +598,10 @@ function compareByFixedOrder(left, right, order) {
 }
 
 function compareTemplatesBySourceOrder(left, right) {
+    if (left?.category === 'backpack' && right?.category === 'backpack') {
+        const priceDifference = Number(left.price) - Number(right.price);
+        if (Number.isFinite(priceDifference) && priceDifference !== 0) return priceDifference;
+    }
     const leftOrder = Number(left?.attributes?.source_order);
     const rightOrder = Number(right?.attributes?.source_order);
     const leftHasOrder = Number.isFinite(leftOrder);
@@ -613,7 +639,7 @@ function initializeDelayedItemTooltips() {
     const tooltip = document.createElement('div');
     tooltip.id = 'delayed-item-tooltip';
     tooltip.setAttribute('role', 'tooltip');
-    tooltip.style.cssText = 'display:none;position:fixed;z-index:20000;pointer-events:auto;width:max-content;max-width:min(400px,calc(100vw - 16px));max-height:calc(100vh - 16px);overflow:auto;overscroll-behavior:contain;padding:10px 12px;border:1px solid rgba(190,180,125,.45);border-radius:7px;background:rgba(18,20,17,.97);color:#ddd;box-shadow:0 12px 30px rgba(0,0,0,.55);';
+    tooltip.style.cssText = 'display:none;position:fixed;z-index:20000;pointer-events:auto;width:max-content;max-width:min(400px,calc(100vw - 16px));max-height:calc(100vh - 16px);overflow:auto;overscroll-behavior:contain;padding:10px 12px;border:1px solid var(--item-tooltip-border,rgba(190,180,125,.45));border-radius:7px;background:var(--item-tooltip-bg,rgba(18,20,17,.97));color:var(--item-tooltip-color,#ddd);box-shadow:0 12px 30px rgba(0,0,0,.55);';
     document.body.appendChild(tooltip);
 
     const hide = () => {
@@ -621,13 +647,15 @@ function initializeDelayedItemTooltips() {
         clearTimeout(timer);
         timer = null;
         activeAnchor = null;
-        tooltip.classList.remove('equipment-slot-tooltip');
+        tooltip.classList.remove('equipment-slot-tooltip', 'sheet-hint-tooltip');
         tooltip.style.display = 'none';
     };
     const position = () => {
         if (!activeAnchor?.isConnected) return hide();
         const group = activeAnchor.closest('#pockets-container, #backpack-container, .container-contents');
-        const rect = (group || activeAnchor).getBoundingClientRect();
+        const itemBounds = activeAnchor.getBoundingClientRect();
+        const sideBounds = group?.getBoundingClientRect() || itemBounds;
+        const rect = {left:sideBounds.left, right:sideBounds.right, top:itemBounds.top, bottom:itemBounds.bottom};
         tooltip.style.maxHeight = `${window.innerHeight - 16}px`;
         const point = tooltipPosition(rect, tooltip.offsetWidth || 360, tooltip.offsetHeight || 180,
             {width:window.innerWidth, height:window.innerHeight});
@@ -635,7 +663,7 @@ function initializeDelayedItemTooltips() {
         tooltip.style.top = `${point.top}px`;
         tooltip.style.maxHeight = `${point.maxHeight}px`;
     };
-    const findAnchor = target => target?.closest?.('[data-item-template-id], [data-item-tooltip], select[name$=".templateId"], .loadout-slot');
+    const findAnchor = target => target?.closest?.('[data-sheet-tooltip], [data-item-template-id], [data-item-tooltip], select[name$=".templateId"], .loadout-slot');
     const schedule = anchor => {
         if (anchor) clearTimeout(hideTimer);
         if (!anchor || anchor === activeAnchor) return;
@@ -643,6 +671,13 @@ function initializeDelayedItemTooltips() {
         activeAnchor = anchor;
         timer = setTimeout(async () => {
             if (activeAnchor !== anchor || !anchor.isConnected) return;
+            if (anchor.dataset.sheetTooltip) {
+                tooltip.textContent = anchor.dataset.sheetTooltip;
+                tooltip.classList.add('sheet-hint-tooltip');
+                tooltip.style.display = 'block';
+                position();
+                return;
+            }
             if (anchor.classList.contains('loadout-slot')) {
                 const content = anchor.querySelector('.loadout-slot-tooltip');
                 if (!content) return;
@@ -663,7 +698,7 @@ function initializeDelayedItemTooltips() {
             tooltip.classList.remove('equipment-slot-tooltip');
             tooltip.style.display = 'block';
             position();
-        }, anchor.classList.contains('loadout-slot') ? 500 : 1000);
+        }, anchor.dataset.sheetTooltip ? 180 : anchor.classList.contains('loadout-slot') ? 500 : 1000);
     };
     document.addEventListener('pointermove', (event) => {
         if (tooltip.contains(event.target)) return;
@@ -740,7 +775,10 @@ function applyAmmoVariantToItem(item, template, variant) {
 
 window.closeInventoryTemplatePicker = function() {
     const modal = document.getElementById('inventory-template-picker-modal');
-    if (modal) modal.style.display = 'none';
+    if (modal) {
+        modal.style.display = 'none';
+        modal._pickerOptions = null;
+    }
 };
 
 function bindBackdropClose(modal, closeFn) {
@@ -765,16 +803,14 @@ async function getAllItemTemplates(forceRefresh = false) {
         'consumable', 'crafting_material', 'artifact', 'backpack', 'vest', 'pouch',
         'weapon_module', 'magazine', 'ammo', 'gas_mask_module', 'visor', 'belt',
         'exoskeleton_module', 'grenade', 'device', 'armor_plate', 'melee_weapon',
-        'headphones', 'glasses', 'gloves', 'jewelry', 'tool', 'misc', 'other', 'food'
+        'headphones', 'glasses', 'gloves', 'jewelry', 'tool', 'misc', 'other', 'food', 'helmet_module', 'modification'
     ];
 
     let all = [];
     for (const cat of categories) {
         try {
             const templates = await loadTemplatesForLobby(cat);
-            const normalizedTemplates = cat === 'ammo'
-                ? templates.filter(t => t.source === 'global')
-                : templates;
+            const normalizedTemplates = templates;
             all = all.concat(normalizedTemplates.map(t => ({
                 ...t,
                 categoryDisplay: getCategoryDisplay(cat),
@@ -792,15 +828,17 @@ async function getAllItemTemplates(forceRefresh = false) {
 
 function clearAllTemplatesCache() {
     allTemplatesCache = null;
-    const categories = ['weapon', 'armor', 'helmet', 'gas_mask', 'mask', 'detector', 'container',
-                        'consumable', 'crafting_material', 'artifact', 'modification', 'backpack', 'vest', 'pouch',
-                        'weapon_module', 'ammo', 'exoskeleton_module', 'tool', 'misc', 'other', 'food'];
+    const categories = [...Object.keys(templateCategories), 'visor', 'other', 'food'];
     categories.forEach(cat => clearTemplatesCache(cat));
 }
 
 function getRequiredXp(level) {
     // Цена определяется достигаемым значением: 12 → 13 стоит 3 XP.
     return Math.max(1, Number(level) + 1 - 10);
+}
+
+function skillProgressText(base, xp) {
+    return Number(base) >= 20 ? 'макс.' : `${xp || 0}/${getRequiredXp(base)}`;
 }
 
 function getSkillByPath(path) {
@@ -984,7 +1022,10 @@ function updateDataFromFields() {
             value = input.value;
         }
         if (input.dataset?.protectionPercent === 'true' && value !== null) {
-            value = Math.round(value) / 100;
+            value = fromPercentInput(value,characterValueAtPath(currentCharacterData,name));
+        }
+        if (input.dataset?.percentFactor === 'true' && value !== null) {
+            value = fromPercentInput(value,characterValueAtPath(currentCharacterData,name));
         }
         if (input.dataset?.transientBonus && value !== null) {
             value -= Number(input.dataset.transientBonus) || 0;
@@ -1006,6 +1047,12 @@ function updateDataFromFields() {
             const effect = currentCharacterData.health?.effects?.[Number(effectField[1])];
             if (effect && effectField[2] === 'type' && effect.type !== value) {
                 effect.name = getEffectTypeOptions().find(option => option.value === value)?.label || 'Эффект';
+                if (INSTANT_HEALTH_EFFECTS.has(value)) {
+                    effect.duration = effect.remaining = null;
+                    effect.tick = 'manual';
+                    delete effect.remaining_seconds;
+                    delete effect.time_unit;
+                }
             }
             if (effect && effectField[2] === 'remaining' && effect.remaining_seconds != null) {
                 const scale = ({hour:3600,minute:60,second:1,movement:600})[effect.time_unit]
@@ -1070,7 +1117,21 @@ function validSkillField(input) {
 
 function handleManualFormEdit(event) {
     const input = event.target, path = input?.getAttribute?.('name') || '';
-    if (!currentCharacterCanEdit || sheetSaveBlocked) return;
+    if (!currentCharacterCanEdit || sheetSaveBlocked || input.closest?.('[data-gm-modifier], .sheet-affiliation')) return;
+    if (path === 'basic.background.templateId') return;
+    if (/^equipment\.(armor|helmet|gasMask)\.(durability|currentStageDurability|material)$/.test(path)) {
+        if (input.type === 'number' && (input.value === '' || !Number.isFinite(input.valueAsNumber))) return;
+        updateDataFromFields();
+        refreshEditedProtection(path.split('.')[1], { advanceStage: path.endsWith('.currentStageDurability') });
+        scheduleAutoSave(200);
+        return;
+    }
+    if (event.type === 'change' && path.startsWith('basic.background.skillBonuses.')) {
+        updateDataFromFields();
+        void renderBasicTab(currentCharacterData).then(() => applySheetEditPermissions());
+        scheduleAutoSave();
+        return;
+    }
     if (path.startsWith('skills.') && input.type === 'number') {
         if (!validSkillField(input)) {
             if (event.type === 'change') {
@@ -1085,7 +1146,12 @@ function handleManualFormEdit(event) {
         if (skillPath) {
             const skill = getSkillByPath(skillPath);
             const progress = document.querySelector(`[data-skill-progress="${CSS.escape(skillPath)}"]`);
-            if (skill && progress) progress.textContent = `Опыт: ${skill.xp || 0}/${getRequiredXp(skill.base)}`;
+            if (skill && progress) progress.textContent = skillProgressText(skill.base, skill.xp);
+            const modifier = document.querySelector(`[data-skill-modifier="${CSS.escape(skillPath)}"]`);
+            if (skill && modifier) {
+                modifier.textContent = skillLevelModifierText(currentCharacterData, skillPath);
+                modifier.dataset.modifierSign = Math.sign(Number(modifier.textContent));
+            }
             const increase = document.querySelector(`[data-skill-increase="${CSS.escape(skillPath)}"]`);
             if (skill && increase) increase.hidden = Number(skill.base) >= 20;
         }
@@ -1094,6 +1160,31 @@ function handleManualFormEdit(event) {
         return;
     }
     trackManualCharacterField(event);
+    const meter = input.closest?.('.health-field-pool, .sheet-body .zone-item-vertical')?.querySelector('meter');
+    if (meter && /\.(current|max)$/.test(path) && Number.isFinite(input.valueAsNumber)) {
+        if (path.endsWith('.max')) {
+            meter.max = Math.max(1, input.valueAsNumber);
+            meter.low = meter.max * .35;
+            meter.high = meter.max * .7;
+            meter.optimum = meter.max;
+        }
+        const current = meter.parentElement.querySelector('input[name$=".current"]');
+        meter.value = current.valueAsNumber || 0;
+        if (meter.parentElement.matches('.sheet-zone') && !meter.parentElement.dataset.limbInjury) {
+            const isDisabled = meter.value <= 0;
+            meter.parentElement.toggleAttribute('data-health-alert', isDisabled);
+            meter.parentElement.querySelector('.sheet-zone-disabled').hidden = !isDisabled;
+        }
+    }
+    if (event.type === 'change' && (
+        /^health\.effects\.\d+\.(type|area|tick)$/.test(path)
+        || /^health\.(radiation|exhaustion|painLevel|stress|psyState|infection|intoxication|temperature|blood)$/.test(path)
+    )) {
+        updateDataFromFields();
+        refreshHealthPanel();
+        forceSyncCharacter();
+        return;
+    }
     if (path.startsWith('appearance.')) {
         updateDataFromFields();
         scheduleAutoSave(200);
@@ -1111,7 +1202,7 @@ function renderCreatedByPlayerBadge(item) {
 function protectionPercentValue(value) {
     const numeric = Number(value) || 0;
     const percent = Math.abs(numeric) <= 1 ? numeric * 100 : numeric;
-    return Math.round(percent);
+    return Number(percent.toFixed(8));
 }
 
 function formatProtectionPercent(value) {
@@ -1289,6 +1380,7 @@ function characterValueAtPath(data, path) {
 
 function setRemoteControlValue(control, rawValue) {
     let value = rawValue;
+    if(control.dataset?.percentFactor==='true' && value!=null)value=toPercentInput(value);
     if (control.dataset?.protectionPercent === 'true' && value !== null && value !== undefined) {
         value = protectionPercentValue(value);
     }
@@ -1351,13 +1443,14 @@ async function applyRemoteSheetData(remoteData, characterId = currentCharacterId
     normalizeCharacterEffects(remoteData);
     const changes = diffCharacterData(previousData, remoteData);
     const artifactProfileChanged = JSON.stringify(previousData._artifact_profile) !== JSON.stringify(remoteData._artifact_profile);
+    const radiationProfileChanged = JSON.stringify(previousData._radiation_sickness) !== JSON.stringify(remoteData._radiation_sickness);
     const artifactSkillsChanged = artifactSkillBonusesChanged(previousData._artifact_profile, remoteData._artifact_profile);
     const artifactStrengthChanged = artifactSkillBonus(previousData._artifact_profile, 'physical.strength')
         !== artifactSkillBonus(remoteData._artifact_profile, 'physical.strength');
     currentCharacterData = remoteData;
 
     const allPaths = [...changes.scalarPaths, ...changes.structuralPaths];
-    if (!allPaths.length && !artifactProfileChanged) return true;
+    if (!allPaths.length && !artifactProfileChanged && !radiationProfileChanged) return true;
     const viewState = captureSheetViewState();
     const missingFields = patchRemoteScalarFields(remoteData, changes.scalarPaths);
     const touches = root => allPaths.some(path => pathTouches(path, root));
@@ -1366,27 +1459,30 @@ async function applyRemoteSheetData(remoteData, characterId = currentCharacterId
     const consumableModifiersChanged = touches('health.combatMeta.consumableModifiers');
     const tasks = [];
     const rerenderBasic = structuralTouches('basic') || missingTouches('basic')
+        || touches('basic.group_id') || touches('basic.faction_id')
         || touches('health') && backgroundIs(remoteData,'Бригадир')
         || backgroundIs(remoteData,'Один для бандитов\nВторой для мутантов') && ['weapons','equipment','inventory','ruleChoices'].some(touches);
 
-    if ((touches('health') || touches('skills.physical.will')) && !rerenderBasic) {
+    if ((touches('health') || touches('equipment.armor') || touches('skills.physical.will') || radiationProfileChanged) && !rerenderBasic) {
         refreshHealthPanel(remoteData);
     }
     if (rerenderBasic) tasks.push(renderBasicTab(remoteData));
     if (
         structuralTouches('skills')
         || missingTouches('skills')
-        || changes.scalarPaths.some(path => /^skills\..+\.(base|xp)$/.test(path))
+        || changes.scalarPaths.some(path => /^skills\..+\.(base|bonus|xp)$/.test(path))
         || touches('features')
         || touches('equipment.armor') && getExoskeletonPowerProfile(previousData).powered !== getExoskeletonPowerProfile(remoteData).powered
         || artifactSkillsChanged
+        || getEquipmentCharismaBonus(previousData) !== getEquipmentCharismaBonus(remoteData)
         || consumableModifiersChanged
         || ['health.effects', 'health.psyState', 'health.psy_state'].some(touches)
             && willLevelModifier(previousData) !== willLevelModifier(remoteData)
     ) tasks.push(renderSkillsTab(remoteData));
-    if (touches('equipment') || touches('weapons') || touches('activeWeaponIndex') || touches('inventory')
+    if (touches('equipment') || touches('_radiation_protection') || touches('weapons') || touches('activeWeaponIndex') || touches('inventory')
         || touches('health.prostheses') || touches('health.combatMeta.portableLights')
-        || ['heldWaterItem','heldPda','pdaDynamo','weaponGripHands','weaponPrimaryHand','secondaryWeaponId']
+        || touches('_hand_layout')
+        || ['heldItemHands','heldWaterItem','heldPda','pdaDynamo','weaponGripHands','weaponPrimaryHand','secondaryWeaponId','bodyTransport','manualBleedingPressure']
             .some(key => touches(`health.combatMeta.${key}`))) {
         tasks.push(renderEquipmentTab(remoteData));
     } else if (touches('appearance')) {
@@ -1394,11 +1490,14 @@ async function applyRemoteSheetData(remoteData, characterId = currentCharacterId
     }
     const inventoryPaths = allPaths.filter(path => pathTouches(path, 'inventory') && path !== 'inventory.money');
     const itemLists = ['inventory.pockets', 'inventory.backpack'];
-    if (inventoryPaths.some(path => !itemLists.includes(path))
+    if (touches('_hand_layout') || touches('activeWeaponIndex')
+        || ['heldItemHands','heldWaterItem','heldPda','pdaDynamo','portableLights','weaponGripHands','weaponPrimaryHand','secondaryWeaponId','bodyTransport','manualBleedingPressure']
+            .some(key => touches(`health.combatMeta.${key}`))
+        || inventoryPaths.some(path => !itemLists.includes(path))
         || ['equipment', 'equipment.belt', 'equipment.vest', 'equipment.backpack', 'weapons']
             .some(path => path === 'equipment' ? allPaths.includes(path) : touches(path))) {
         tasks.push(renderInventoryTab(remoteData));
-    } else if (inventoryPaths.length || touches('equipment') || touches('skills.physical.strength') || artifactStrengthChanged
+    } else if (inventoryPaths.length || touches('equipment') || touches('skills.physical.strength') || artifactStrengthChanged || touches('_body_transport')
         || consumableModifiersChanged) {
         tasks.push(Promise.all(inventoryPaths.map(path => rerenderContainer(path.split('.'))))
             .then(() => recalculateInventoryTotals()));
@@ -1449,6 +1548,18 @@ function receiveSheetRemoteData(characterId, data) {
         return;
     }
     return queueRemoteSheetData(data, currentCharacterId);
+}
+
+async function reloadOpenCharacterSnapshot(characterId) {
+    const character = await Server.getCharacter(characterId);
+    if (Number(currentCharacterId) !== Number(characterId)) return;
+    document.getElementById('character-sheet-name').textContent = character.name;
+    const editChanged = currentCharacterCanEdit !== (character.can_edit === true);
+    currentCharacterCanEdit = character.can_edit === true;
+    const data = {...character.data, ownerId: character.owner_id, ownerUsername: character.owner_username,
+        visible_to: character.visible_to || [], editable_to: character.editable_to || []};
+    await receiveSheetRemoteData(characterId, data);
+    if (editChanged && Number(currentCharacterId) === Number(characterId)) await refreshSavedSheet(characterId);
 }
 
 async function applyPendingSheetRemoteUpdate(characterId) {
@@ -1527,6 +1638,13 @@ function getItemSlots(item) {
         }
     }
     slots = [...(slots || [])];
+    if ((item.attributes?.loader_attachment || getInventoryItemTemplate(item)?.attributes?.loader_attachment)
+            && !slots.some(slot => slot?.type === 'vest_loader')) {
+        slots.push({type:'vest_loader', label:'Крепление для снаряжателя магазина', maxItems:1});
+    }
+    if (item.installedModules?.some(module => module?.integratedVisor) && !slots.some(slot => slot?.type === 'visor')) {
+        slots.push({type:'visor', label:'Забрало', maxItems:1});
+    }
     if (artifactContainerKind(item) && !slots.some(slot => slot?.type === 'artifact')) {
         slots.push({type:'artifact', label:'Артефакт', maxItems:1});
     }
@@ -1539,15 +1657,25 @@ function getItemSlots(item) {
         if (canInstallVisorDevice(item)) visorSlots.push({type:'visor_device', label:'Фонарик или ПНВ'});
         return visorSlots;
     }
-    if ((item.modifications || []).some(record => record?.ruleId === 'armor-g25')
-        && !slots.some(slot => slot?.type === 'nvg')) {
-        slots.push({ type: 'nvg', label: 'ПНВ', maxItems: 1 });
+    if (item.category === 'helmet' && (item.modifications || []).some(record => record?.ruleId === 'armor-g25')) {
+        const helmetSlots = slots.filter(slot => !['nvg', 'light'].includes(slot.type));
+        for (const [type, label] of [['nvg', 'ПНВ'], ['light', 'Налобный фонарь']]) {
+            if ((item.installedModules || []).some(module => module?.slotType === type)) helmetSlots.push({type, label});
+        }
+        if (canInstallShroudDevice(item)) helmetSlots.push({type:'helmet_device', label:'Налобный фонарь или ПНВ'});
+        return helmetSlots;
     }
     return slots;
 }
 
 function canInstallVisorDevice(item) {
     return !item.protectionDisabled && (item.modifications || []).some(record => record?.ruleId === 'armor-g18')
+        && !(item.installedModules || []).some(module => ['nvg', 'light'].includes(module?.slotType));
+}
+
+function canInstallShroudDevice(item) {
+    return item?.category === 'helmet' && !item.protectionDisabled && !item.attributes?.soft_headwear
+        && (item.modifications || []).some(record => record?.ruleId === 'armor-g25')
         && !(item.installedModules || []).some(module => ['nvg', 'light'].includes(module?.slotType));
 }
 
@@ -1663,6 +1791,7 @@ function universalInstallModule(targetItem, targetPath, moduleItem, modulePath, 
     // Обработка стопки
     if (moduleItem.quantity > 1) {
         moduleItem = { ...moduleItem, quantity: 1 };
+        if (slotType === 'vest_loader') moduleItem.id = generateItemId();
         const originalItem = getItemByPath(modulePath);
         if (originalItem) {
             originalItem.quantity -= 1;
@@ -1696,11 +1825,12 @@ function universalInstallModule(targetItem, targetPath, moduleItem, modulePath, 
  */
 function createItemFromTemplate(template, quantity = 1, options = {}) {
     const isWeapon = ['weapon', 'melee_weapon'].includes(template.category);
+    const hasDurability = isWeapon || ['armor', 'helmet', 'gas_mask'].includes(template.category);
     const templateMaxDurability = template.attributes?.max_durability
         ?? template.attributes?.durability
         ?? (isWeapon ? 100 : null);
     const templateDurability = template.attributes?.durability
-        ?? (isWeapon ? templateMaxDurability : null);
+        ?? (hasDurability ? templateMaxDurability : null);
     const item = {
         id: generateItemId(),
         templateId: template.id,
@@ -1723,6 +1853,7 @@ function createItemFromTemplate(template, quantity = 1, options = {}) {
         isEquippable: ['weapon', 'armor', 'helmet', 'gas_mask', 'mask', 'device', 'detector', 'backpack'].includes(template.category),
         isStackable: ['consumable', 'crafting_material', 'artifact', 'ammo'].includes(template.category)
     };
+    if (Number.isInteger(template.templateVersion)) item.templateVersion = template.templateVersion;
     if (options.createdByPlayer) item.createdByPlayer = true;
 
     if (template.category === 'magazine') {
@@ -1764,7 +1895,7 @@ function createItemFromTemplate(template, quantity = 1, options = {}) {
 }
 
 function helmetHasVisor(helmet, template = null) {
-    return Boolean(template?.attributes?.integrated_visor || helmet?.attributes?.integrated_visor)
+    return Boolean(helmet?.integratedWithArmor || template?.attributes?.integrated_visor || helmet?.attributes?.integrated_visor)
         || (helmet?.installedModules || []).some(module => module?.slotType === 'visor'&&!module.protectionDisabled&&!module.stopLayerBroken);
 }
 
@@ -1839,11 +1970,16 @@ function syncIntegratedArmorHelmet(armor, template = null) {
         charismaPenalty: 0,
         accuracyPenalty: 0,
     };
+    const saved = currentHelmet?.integratedWithArmor
+        && currentHelmet.sourceArmorTemplateId === armor.templateId ? currentHelmet : armor.integratedHelmetState;
     currentCharacterData.equipment.helmet = {
+        id: `integrated-helmet:${armor.id || armor.templateId || 'armor'}`,
         category: 'helmet',
         templateId: `integrated:${armor.templateId || 'armor'}`,
         integratedWithArmor: true,
         sourceArmorTemplateId: armor.templateId,
+        itemClass: armor.itemClass ?? template?.item_class ?? armor.attributes?.item_class,
+        attributes: {integrated_visor: true, modification_category: 'Шлема с забралом'},
         name: getIntegratedHelmetName(armor, template),
         material: armor.material,
         protection: {
@@ -1862,15 +1998,21 @@ function syncIntegratedArmorHelmet(armor, template = null) {
         accuracyPenalty: profile.accuracyPenalty,
         ergonomicsPenalty: 0,
         charismaBonus: -profile.charismaPenalty,
-        modifications: [],
-        installedModules: [],
+        modifications: saved?.modifications || [],
+        installedModules: saved?.installedModules || [],
+        unlockedModificationSlots: saved?.unlockedModificationSlots,
+        faceProtectionLost: saved?.faceProtectionLost,
+        visorModifications: saved?.visorModifications,
+        neckBraceState: saved?.neckBraceState,
     };
 }
 
-function isGasMaskHelmet(template) {
-    const name = String(template?.name || '').trim().toLowerCase();
-    return Boolean(template?.attributes?.requires_filter)
-        || name.includes('противогазо-шлем');
+function isGasMaskHelmet(template, item = null) {
+    const attrs = {...template?.attributes, ...item?.attributes};
+    if (attrs.helmet_kind) return attrs.helmet_kind === 'gas_mask';
+    const name = String(template?.name || attrs.catalog_name || item?.name || '').trim().toLowerCase();
+    return Boolean(attrs.requires_filter) || attrs.modification_category === 'Шлема-противогазы'
+        || /^(?:шлем\s+)?(?:блокпост|воевода|кузнец)$/u.test(name) || name.includes('противогазо-шлем');
 }
 
 function notifyHelmetGasMaskConflict() {
@@ -2169,8 +2311,8 @@ function getConsumableStatValue(data, statName) {
     const modifiers = data?.health?.combatMeta?.consumableModifiers;
     if (!Array.isArray(modifiers)) return 0;
     return modifiers.reduce((total, modifier) => {
-        if (!modifier || ![statName, `${statName}_delta`].includes(modifier.stat)) return total;
-        if (modifier.remaining !== undefined && Number(modifier.remaining) <= 0) return total;
+        if (!modifier || modifier.active === false || ![statName, `${statName}_delta`].includes(modifier.stat)) return total;
+        if (modifier.remaining != null && Number(modifier.remaining) <= 0) return total;
         return total + (Number(modifier.value) || 0);
     }, 0);
 }
@@ -2253,7 +2395,9 @@ function calculateCarriedWeight(data) {
         ||item?.slotType==='belt_tool'&&(eq.belt?.protectionDisabled||!modificationRule(eq.belt,'belt_tool_mounts')));
     items.push(...beltItems);
     items.push(...(eq.armor?.installedModules||[]).filter(item=>item?.slotType==='auto_injector'));
-    items.push(...(data?.crafting?.current?.escrow || []).map(entry=>entry.item));
+    for (const job of [data?.crafting?.current, ...(data?.crafting?.queue || [])]) {
+        items.push(...(job?.escrow || []).map(entry=>entry.item));
+    }
     if (Array.isArray(inv.backpack)) items.push(...inv.backpack);
     if (Array.isArray(inv.pockets)) items.push(...inv.pockets);
     if (Array.isArray(inv.held)) items.push(...inv.held);
@@ -2281,6 +2425,7 @@ function getMovementPenaltyBreakdown(data, suppliedWeight = null) {
     const armor = eq.armor || {};
     const totalWeight = suppliedWeight ?? calculateCarriedWeight(data);
     const artifactPenalty=Number(data?._artifact_profile?.movement_penalty)||0;
+    const bodyTransportPenalty=Number(data?._body_transport?.penalty)||0;
     const weightPerPenalty = getWeightPerMovementPenalty(data);
     const rawWeightPenalty = Math.floor(totalWeight / weightPerPenalty);
     const backpackReduction = Math.max(0, Number(eq.backpack?.attributes?.weight_reduction) || 0);
@@ -2342,7 +2487,7 @@ function getMovementPenaltyBreakdown(data, suppliedWeight = null) {
     const coveredLimbs = activeTourniquetAreas(activeHealthEffects);
     const tourniquets = 2 * (Number(coveredLimbs.has('leftleg')) + Number(coveredLimbs.has('rightleg')));
     return {
-        total: armorPenalty + helmetPenalty + weightPenalty + temporary + injuries + tourniquets + intoxicationPenalty+passiveTraits(data).movementPenalty+artifactPenalty,
+        total: armorPenalty + helmetPenalty + weightPenalty + temporary + injuries + tourniquets + intoxicationPenalty+passiveTraits(data).movementPenalty+artifactPenalty+bodyTransportPenalty,
         totalWeight,
         weightPerPenalty,
         rawWeightPenalty,
@@ -2352,6 +2497,7 @@ function getMovementPenaltyBreakdown(data, suppliedWeight = null) {
         armorPenalty,
         helmetPenalty,
         artifactPenalty,
+        bodyTransportPenalty,
         temporary,
         injuries,
         tourniquets,
@@ -2366,9 +2512,9 @@ function applyModifier(base, mod) {
     if (mod === undefined || mod === null || mod === '') return base;
     const str = String(mod).trim();
     if (str.startsWith('=')) {
-        return parseInt(str.substring(1)) || 0;
+        return Number(str.substring(1)) || 0;
     }
-    return base + (parseInt(str) || 0);
+    return base + (Number(str) || 0);
 }
 
 function getEffectiveWeaponStats(weapon) {
@@ -2544,6 +2690,7 @@ function switchSheetTab(tabId) {
     });
     if (tabId === 'equipment') syncEquipmentAppearancePanel();
     else disposeEquipmentAppearancePreview();
+    if (tabId === 'skills' && currentCharacterData) void renderSkillsTab(currentCharacterData);
 }
 
 // ========== УНИВЕРСАЛЬНАЯ ФУНКЦИЯ ЗАПОЛНЕНИЯ ОБЪЕКТА ИЗ ШАБЛОНА ==========
@@ -2584,78 +2731,137 @@ function renderCreationHistory(history){
         </details>`;
 }
 
+function renderSheetAffiliation(basic, config) {
+    const groups = config?.groups;
+    const group = groups?.find(entry => entry.id === basic.group_id) ?? config?.group;
+    const factions = group?.factions || [];
+    const renderOptions = (entries, selected) => entries.map(({id, name}) =>
+        `<option value="${escapeHtml(id)}"${id === selected ? ' selected' : ''}>${escapeHtml(name)}</option>`).join('');
+    return `<div class="sheet-affiliation">
+        ${groups ? `<label>Группировка<select class="form-control" data-affiliation="group">
+            <option value="">Не указана</option>${renderOptions(groups, basic.group_id)}
+        </select></label>
+        ${factions.length ? `<label>Фракция<select class="form-control" data-affiliation="faction">
+            <option value="">Не указана</option>${renderOptions(factions, basic.faction_id)}
+        </select></label>` : ''}`
+        : `<div>Группировка<strong>${escapeHtml(group?.name || 'Не указана')}</strong></div>
+        ${group?.has_factions ? `<div>Фракция<strong>${escapeHtml(config?.faction?.name || 'Не указана')}</strong></div>` : ''}`}
+        ${!group && basic.organization ? `<small>Прежняя запись · ${escapeHtml(basic.organization)}</small>` : ''}
+    </div>`;
+}
+
+async function saveSheetAffiliation(root, control) {
+    if (!window.isGM || !currentCharacterCanEdit || sheetSaveBlocked) return;
+    const characterId = currentCharacterId;
+    const lobbyId = currentLobbyId;
+    const groupId = root.querySelector('[data-affiliation="group"]').value || null;
+    const factionId = control.dataset.affiliation === 'faction' ? control.value || null : null;
+    root.querySelectorAll('select').forEach(select => { select.disabled = true; });
+    try {
+        if (autoSaveTimer) await forceSyncCharacter();
+        await Server.waitForCharacterSave(characterId);
+        if (characterId !== currentCharacterId || lobbyId !== currentLobbyId || sheetSaveBlocked) return;
+        const result = await Server.assignWorldFaction(lobbyId, characterId, {
+            group_id: groupId, faction_id: factionId, character_revision: currentCharacterData._revision,
+        });
+        await queueRemoteSheetData(result.character.data, characterId);
+    } catch (error) {
+        showNotification(error.message || 'Не удалось сохранить принадлежность', 'system');
+    } finally {
+        if (root.isConnected && characterId === currentCharacterId && lobbyId === currentLobbyId) {
+            for (const select of root.querySelectorAll('select')) {
+                select.value = currentCharacterData.basic?.[`${select.dataset.affiliation}_id`] || '';
+                select.disabled = !currentCharacterCanEdit;
+            }
+        }
+    }
+}
+
 async function renderBasicTab(data) {
     const container = document.getElementById('sheet-tab-basic');
+    const characterId = currentCharacterId;
+
+    const lobbyId = currentLobbyId;
+    const [backgroundTemplates, affiliation] = await Promise.all([
+        loadTemplatesForLobby('background').catch(error => {
+            console.error('Failed to load templates', error);
+            return [];
+        }),
+        (window.isGM ? Server.getWorldFactions(lobbyId)
+            : Server.getCharacterAffiliation(lobbyId, characterId)).catch(() => null),
+    ]);
+    if (characterId !== currentCharacterId || !container?.isConnected) return;
+    data = currentCharacterData || data;
     const basic = data.basic || {};
     const bg = basic.background || {};
     const inv = data.inventory || {};
 
-    // Загружаем шаблоны предысторий
-    let backgroundTemplates = [];
-    try {
-        backgroundTemplates = await loadTemplatesForLobby('background');
-    } catch (e) {
-        console.error('Failed to load templates', e);
-    }
-
     const skillBonuses = Array.isArray(bg.skillBonuses) ? bg.skillBonuses : [];
+    const selectedBackground = backgroundTemplates.find(template =>
+        (bg.templateId != null && bg.templateId == template.id)
+        || (bg.ruleId && bg.ruleId === template.attributes?.ruleId)) ?? backgroundTemplates.find(template => template.name === bg.name);
+    const startingBonuses = selectedBackground?.attributes?.ruleId ? selectedBackground.attributes.skillBonuses || [] : [];
+    const shownBonuses = startingBonuses.length ? startingBonuses : skillBonuses;
     let skillBonusesHtml = '';
     skillBonuses.forEach((bonus, index) => {
         skillBonusesHtml += `
-            <div style="display: flex; gap: 5px; align-items: center; margin-bottom: 5px;">
-                <select name="basic.background.skillBonuses.${index}.skill" class="form-control" style="flex:2;">
+            <div class="sheet-background-skill">
+                <select name="basic.background.skillBonuses.${index}.skill" class="form-control" aria-label="Навык предыстории">
                     ${skillCategories.map(cat => `<option value="${cat.path}" ${bonus.skill === cat.path ? 'selected' : ''}>${cat.label}</option>`).join('')}
                 </select>
-                <input type="number" class="form-control number-input" name="basic.background.skillBonuses.${index}.bonus" value="${bonus.bonus || 0}" style="width: 60px;" placeholder="Бонус">
-                <button type="button" class="btn btn-sm btn-danger" onclick="removeBackgroundSkillBonus(${index})">✕</button>
+                <input type="number" class="form-control number-input" name="basic.background.skillBonuses.${index}.bonus" value="${bonus.bonus || 0}" aria-label="Бонус навыка предыстории">
+                <button type="button" class="btn btn-sm btn-danger" onclick="removeBackgroundSkillBonus(${index})" aria-label="Убрать бонус навыка">✕</button>
             </div>
         `;
     });
 
-    // Левая колонка
-    let leftHtml = `
-        <div class="character-identity-fields">
-            <div>
-                <label>Имя</label>
-                <input type="text" class="form-control" name="basic.name" value="${escapeHtml(basic.name || '')}" style="width:100%;">
+    const profileHtml = `
+        <section class="sheet-card sheet-character-actions">
+            <h4>Действия</h4>
+            <div class="sheet-overview-actions">
+                <button type="button" class="btn btn-primary scout-territory-btn" onclick="performCharacterTraitAction('scout_location')">Осмотреть территорию</button>
+                ${backgroundIs(data,'Бригадир')?`<button type="button" class="btn btn-secondary brigadier-order-btn" onclick="performCharacterTraitAction('brigadier_order')">Дать указание союзнику</button>`:''}
+                ${traitCount(data,'Истинное зрение')?'<button type="button" class="btn btn-secondary true-sight-btn" onclick="activateTrueSight()">Истинное зрение: различить оригиналы и копии</button>':''}
+                ${backgroundIs(data,'Хирург') ? '<button type="button" class="btn btn-secondary surgeon-menu-btn" onclick="openSurgeonMenu()">Вправить конечность без набора · 2 ОД</button>' : ''}
             </div>
-            <div class="character-age-field">
-                <label>Возраст</label>
-                <input type="number" class="form-control number-input" name="basic.age" value="${basic.age ?? ''}" style="width:100%;">
-            </div>
-            <div>
-                <label>Организация</label>
-                <input type="text" class="form-control" name="basic.organization" value="${escapeHtml(basic.organization || '')}" style="width:100%;">
-            </div>
-        </div>
-
-        <hr>
-        <h4>Предыстория</h4>
-        ${backgroundIs(data,'Бригадир')?`<button type="button" class="btn btn-secondary brigadier-order-btn" onclick="performCharacterTraitAction('brigadier_order')">Дать указание союзнику</button>`:''}
-        ${traitCount(data,'Истинное зрение')?'<button type="button" class="btn btn-secondary true-sight-btn" onclick="activateTrueSight()">Истинное зрение: различить оригиналы и копии</button>':''}
-        ${backgroundIs(data,'Хирург') ? '<button type="button" class="btn btn-secondary surgeon-menu-btn" onclick="openSurgeonMenu()">Вправить конечность без набора · 2 ОД</button>' : ''}
+        </section>
+        <section class="sheet-card sheet-character-profile">
+            <h4>Профиль</h4>
+            ${renderSheetAffiliation(basic, affiliation)}
+            <label class="sheet-profile-money">Деньги, ₽<input type="number" class="form-control number-input" name="inventory.money" value="${inv.money || 0}"></label>
+            <details class="sheet-profile-details" data-sheet-panel="identity">
+                <summary>Имя и возраст</summary>
+                <div class="sheet-identity">
+                    <label>Имя<input type="text" class="form-control" name="basic.name" value="${escapeHtml(basic.name || '')}"></label>
+                    <label>Возраст<input type="number" class="form-control number-input" name="basic.age" value="${basic.age ?? ''}"></label>
+                </div>
+            </details>
+        </section>
+        <details class="sheet-card sheet-background sheet-profile-details" data-sheet-panel="background" open>
+        <summary>Предыстория${selectedBackground?.name || bg.name
+            ? `<span class="sheet-background-caption">${escapeHtml(selectedBackground?.name || bg.name)}</span>` : ''}</summary>
         ${data.health?.combatMeta?.brigadierOrder?'<p>Принято указание: следующий бросок +3'+(data.health.combatMeta.brigadierOrder.advantage?' и Преимущество':'')+'</p>':''}
         ${backgroundIs(data,'Бригадир')?Object.entries(data.health?.combatMeta?.brigadierRefusals||{}).map(([id,entry])=>`<div style="margin:8px 0"><span>Отказ от указания · персонаж №${Number(id)}</span> ${entry.choice_pending?`<button class="btn btn-secondary" type="button" onclick="resolveBrigadierRefusal(${Number(id)},'stress')">Получить 1 стресс</button><button class="btn btn-secondary" type="button" onclick="resolveBrigadierRefusal(${Number(id)},'provoke')">Провоцировать</button>`:entry.must_provoke?`<button class="btn btn-secondary" type="button" onclick="resolveBrigadierRefusal(${Number(id)},'provoked')">Провокация разыграна</button>`:''}</div>`).join(''):''}
         ${backgroundIs(data,'Один для бандитов\nВторой для мутантов') ? `<div class="target-weapon-choices" style="display:grid;gap:8px;margin-bottom:12px;">${[['human','Против людей: +2, против мутантов: −5'],['mutant','Против мутантов: +2, против людей: −5']].map(([key,label])=>`<label>${label}<select class="form-control" data-target-weapon="${key}" onchange="setBackgroundTargetWeapon('${key}',this.value)"><option value="">Не выбрано</option>${carriedWeaponEntries(data).map(({weapon,path},index)=>`<option value="${escapeHtml(JSON.stringify({path,id:weapon.id||null,name:weapon.name}))}" ${weapon.id && data.ruleChoices?.targetWeapons?.[key]===weapon.id?'selected':''}>${escapeHtml(weapon.name||'Оружие')} · ${index+1}</option>`).join('')}</select></label>`).join('')}<small>Можно переназначить. Бонус действует только у владельца этой предыстории.</small></div>` : ''}
-        <div><strong>Метки персонажа</strong><p>${['Военный','Бандит','Торговец','Проходил военную службу'].map(tag=>`<label style="margin-right:12px"><input type="checkbox" ${basic.tags?.includes(tag)?'checked':''} ${window.isGM?'':'disabled'} onchange="setCharacterRuleTag('${tag}',this.checked)"> ${tag}</label>`).join('')}</p>${(basic.tags||[]).filter(t=>!['Военный','Бандит','Торговец','Проходил военную службу'].includes(t)).map(t=>`<span class="badge">${escapeHtml(t)}</span>`).join(' ')}</div>
-        ${renderCreationHistory(data.creation?.zoneHistory)}
-        <div style="margin-bottom: 10px;">
-            <label>Название</label>
-            <select name="basic.background.templateId" class="form-control" style="width:100%;" onchange="fillBackgroundFromTemplate(this)">
-                <option value="">-- Выберите предысторию --</option>
-                ${backgroundTemplates.map(t => `<option value="${t.id}" ${bg.templateId == t.id || bg.ruleId && bg.ruleId===t.attributes?.ruleId ? 'selected' : ''} ${t.attributes?.available===false?'disabled':''}>${escapeHtml(t.name)}</option>`).join('')}
+        <label class="sheet-background-name">
+            <select name="basic.background.templateId" class="form-control" aria-label="Предыстория" onchange="fillBackgroundFromTemplate(this)">
+                <option value="">Выбрать предысторию</option>
+                ${backgroundTemplates.map(t => `<option value="${t.id}" ${t === selectedBackground ? 'selected' : ''} ${t.attributes?.available===false?'disabled':''}>${escapeHtml(t.name)}</option>`).join('')}
             </select>
+        </label>
+        <details class="sheet-profile-details" data-sheet-panel="background-rules">
+        <summary>Правила и бонусы</summary>
+        <div class="sheet-background-effects">
+            <label>Плюсы<textarea class="form-control" name="basic.background.pluses" rows="4">${escapeHtml(ruleText(bg.pluses))}</textarea></label>
+            <label>Минусы<textarea class="form-control" name="basic.background.minuses" rows="4">${escapeHtml(ruleText(bg.minuses))}</textarea></label>
         </div>
-        <div style="display: flex; gap: 10px; margin-bottom: 10px;">
-            <div style="flex: 1;">
-                <label>Плюсы</label>
-                <textarea class="form-control" name="basic.background.pluses" rows="5" style="min-height: auto;">${escapeHtml(ruleText(bg.pluses))}</textarea>
-            </div>
-            <div style="flex: 1;">
-                <label>Минусы</label>
-                <textarea class="form-control" name="basic.background.minuses" rows="5" style="min-height: auto;">${escapeHtml(ruleText(bg.minuses))}</textarea>
-            </div>
-        </div>
+        ${shownBonuses.length ? `<div class="sheet-background-bonuses">
+            <strong>${startingBonuses.length ? 'Бонусы при создании' : 'Бонусы к навыкам'}</strong>
+            <div>${shownBonuses.map(({skill, bonus}) => {
+                const label = skillCategories.find(entry => entry.path === skill)?.label || skill;
+                return `<span>${escapeHtml(label)} <b>${Number(bonus) >= 0 ? '+' : ''}${Number(bonus) || 0}</b></span>`;
+            }).join('')}</div>
+        </div>` : ''}
         <div>
             <label>Бонусы к навыкам</label>
             <div id="background-skill-bonuses">
@@ -2664,28 +2870,31 @@ async function renderBasicTab(data) {
             <button type="button" class="btn btn-sm" onclick="addBackgroundSkillBonus()">+ Добавить бонус навыка</button>
         </div>
         ${window.isGM ? `<button type="button" class="btn btn-sm btn-secondary" onclick="openCreateBackgroundTemplateModal()" style="margin-top:10px;">➕ Создать кастомную предысторию</button>` : ''}
-
-        <div style="display: grid; grid-template-columns: 120px 1fr 1fr; gap: 20px; margin-bottom: 15px; align-items: start;">
-            <!-- Деньги -->
-            <div style="display: flex; flex-direction: column; gap: 5px;">
-                <label class="money-label">Деньги</label>
-                <input type="number" class="form-control number-input" name="inventory.money" value="${inv.money || 0}" style="width: 100px;">
-            </div>
-        </div>
-        <button type="button" class="btn btn-secondary scout-territory-btn" onclick="performCharacterTraitAction('scout_location')">Осмотреть территорию</button>
+        </details>
+        </details>
+        <section class="sheet-card sheet-character-history">
+            <details class="sheet-profile-details" data-sheet-panel="character-tags" ${basic.tags?.length ? 'open' : ''}>
+            <summary>Метки персонажа</summary>
+            <div class="sheet-character-tags">${['Военный','Бандит','Торговец','Проходил военную службу'].map(tag=>`<label><input type="checkbox" ${basic.tags?.includes(tag)?'checked':''} ${window.isGM?'':'disabled'} onchange="setCharacterRuleTag('${tag}',this.checked)"> ${tag}</label>`).join('')}
+            ${(basic.tags||[]).filter(t=>!['Военный','Бандит','Торговец','Проходил военную службу'].includes(t)).map(t=>`<span class="badge">${escapeHtml(t)}</span>`).join(' ')}</div>
+            </details>
+            ${renderCreationHistory(data.creation?.zoneHistory)}
+        </section>
     `;
 
-    // Правая колонка со здоровьем
-    let rightHtml = `<div id="health-right-column"></div>`;
-
-    let html = `
-        <div style="display: flex; gap: 20px;">
-            <div style="flex: 1;">${leftHtml}</div>
-            <div style="flex: 1;">${rightHtml}</div>
+    const html = `
+        <div class="sheet-overview-grid">
+            <section class="sheet-card sheet-overview-health"><h4>Здоровье и состояния</h4><div id="health-right-column"></div></section>
+            <div class="sheet-overview-profile">${profileHtml}</div>
         </div>
     `;
     const viewState = captureSheetViewState();
     container.innerHTML = html;
+    const affiliationRoot = container.querySelector('.sheet-affiliation');
+    affiliationRoot.querySelectorAll('select').forEach(select => {
+        select.disabled = !currentCharacterCanEdit;
+        select.addEventListener('change', () => void saveSheetAffiliation(affiliationRoot, select));
+    });
 
     const healthContainer = document.getElementById('health-right-column');
     if(data.creation?.completed&&!window.isGM){
@@ -2794,71 +3003,28 @@ window.repayCreationDebt = async function(button){
 };
 
 window.fillBackgroundFromTemplate = async function(select) {
-    const selectedId = parseInt(select.value, 10);
-    if (isNaN(selectedId)) {
-        // Пустой выбор — очищаем поля
-        const plusesInput = document.querySelector('textarea[name="basic.background.pluses"]');
-        const minusesInput = document.querySelector('textarea[name="basic.background.minuses"]');
-        if (plusesInput) plusesInput.value = '';
-        if (minusesInput) minusesInput.value = '';
-        document.getElementById('background-skill-bonuses').innerHTML = '';
-        if (currentCharacterData.basic?.background) {
-            delete currentCharacterData.basic.background.templateId;
-            delete currentCharacterData.basic.background.ruleId;
-            delete currentCharacterData.basic.background.name;
-            delete currentCharacterData.basic.background.pluses;
-            delete currentCharacterData.basic.background.minuses;
-            delete currentCharacterData.basic.background.skillBonuses;
-        }
-        ensureHealthMaximums(currentCharacterData);
-        refreshHealthPanel();
-        scheduleAutoSave();
-        return;
+    const id = currentCharacterId;
+    const value = select.value;
+    const template = value ? (await loadTemplatesForLobby('background')).find(entry => entry.id === Number(value)) : null;
+    if (id !== currentCharacterId || !select.isConnected || value !== select.value || (value && !template)) return;
+    updateDataFromFields();
+    const basic = currentCharacterData.basic ||= {};
+    const background = basic.background ||= {};
+    for (const key of ['templateId', 'name', 'pluses', 'minuses', 'skillBonuses', 'ruleId']) delete background[key];
+    if (template) {
+        const attributes = template.attributes || {};
+        Object.assign(background, {
+            templateId: template.id, name: template.name,
+            pluses: ruleText(attributes.pluses), minuses: ruleText(attributes.minuses),
+            skillBonuses: attributes.ruleId ? [] : structuredClone(attributes.skillBonuses || []),
+        });
+        if (attributes.ruleId) background.ruleId = attributes.ruleId;
+        select.closest('.sheet-background').querySelector('[data-sheet-panel="background-rules"]').open = true;
     }
-
-    const templates = await loadTemplatesForLobby('background');
-    const template = templates.find(t => t.id === selectedId);
-    if (!template) return;
-
-    // Заполняем поля
-    const plusesInput = document.querySelector('textarea[name="basic.background.pluses"]');
-    const minusesInput = document.querySelector('textarea[name="basic.background.minuses"]');
-    if (plusesInput) plusesInput.value = ruleText(template.attributes?.pluses);
-    if (minusesInput) minusesInput.value = ruleText(template.attributes?.minuses);
-
-    // Обновляем бонусы к навыкам
-    const skillBonuses = template.attributes?.skillBonuses || [];
-    const container = document.getElementById('background-skill-bonuses');
-    container.innerHTML = '';
-    skillBonuses.forEach((bonus, index) => {
-        const div = document.createElement('div');
-        div.style.display = 'flex';
-        div.style.gap = '5px';
-        div.style.alignItems = 'center';
-        div.style.marginBottom = '5px';
-        div.innerHTML = `
-            <select name="basic.background.skillBonuses.${index}.skill" class="form-control" style="flex:2;">
-                ${skillCategories.map(cat => `<option value="${cat.path}" ${bonus.skill === cat.path ? 'selected' : ''}>${cat.label}</option>`).join('')}
-            </select>
-            <input type="number" class="form-control number-input" name="basic.background.skillBonuses.${index}.bonus" value="${bonus.bonus || 0}" style="width: 60px;" placeholder="Бонус">
-            <button type="button" class="btn btn-sm btn-danger" onclick="removeBackgroundSkillBonus(${index})">✕</button>
-        `;
-        container.appendChild(div);
-    });
-
-    // Сохраняем в данные
-    if (!currentCharacterData.basic) currentCharacterData.basic = {};
-    if (!currentCharacterData.basic.background) currentCharacterData.basic.background = {};
-    currentCharacterData.basic.background.templateId = template.id;
-    currentCharacterData.basic.background.name = template.name;
-    currentCharacterData.basic.background.pluses = ruleText(template.attributes?.pluses);
-    currentCharacterData.basic.background.minuses = ruleText(template.attributes?.minuses);
-    currentCharacterData.basic.background.skillBonuses = skillBonuses;
-    currentCharacterData.basic.background.ruleId = template.attributes?.ruleId;
-
     ensureHealthMaximums(currentCharacterData);
-    refreshHealthPanel();
     scheduleAutoSave();
+    await renderBasicTab(currentCharacterData);
+    applySheetEditPermissions();
 };
 
 // ========== 11. МОДАЛЬНЫЕ ОКНА ШАБЛОНОВ ==========
@@ -2982,7 +3148,44 @@ window.removeBackgroundSkillBonus = function(index) {
     scheduleAutoSave();
 };
 
-window.openCreateModuleTemplateModal = function(template = null) {
+async function loadTemplateEditorOptions(category) {
+    if (category==='ammo') return {ammoChoices: ammoTemplateEditorChoices()};
+    if (category==='grenade') return {grenadeEditor:(await Server.getWorldRules(currentLobbyId)).grenade_editor};
+    if (category==='artifact') {
+        const rules = await Server.getWorldRules(currentLobbyId);
+        if (!rules.artifact_editor) throw Error('Каталог свойств артефактов недоступен. Обновите страницу.');
+        return {artifactEditor:rules.artifact_editor};
+    }
+    if (!['weapon','magazine','weapon_module'].includes(category)) return {};
+    const [ammunition, compatibleWeapons] = await Promise.all([
+        loadTemplatesForLobby('ammo'), loadTemplatesForLobby('weapon'),
+    ]);
+    const catalogWeapons=compatibleWeapons.filter(item=>item.source==='global');
+    return { compatibleWeapons, caliberChoices:templateCaliberChoices(ammunition,catalogWeapons,normalizeCaliberText),
+        normalizeCaliber:normalizeCaliberText };
+}
+
+function ammoTemplateEditorChoices() {
+    return {
+        options:Object.keys(AMMO_VARIANT_MODIFIERS).map(value=>[value,getAmmoVariantLabel(value)]),
+        selected:attrs=>normalizeAmmoVariants(attrs.ammo_variants?.length ? attrs.ammo_variants
+            : attrs.ammo_variant || attrs.ammo_kind || attrs.special_version || attrs.effect),
+    };
+}
+
+async function loadFirearmEditorOptions(category) {
+    try { return await loadTemplateEditorOptions(category); }
+    catch (error) { showNotification(error.message || 'Не удалось загрузить оружие и патроны'); return null; }
+}
+
+const moduleTemplateModifiers = [
+    ['ergonomics', 'Эргономика'], ['accuracy', 'Точность'],
+    ['range', 'Дальность, м'], ['noise', 'Шум'],
+];
+
+window.openCreateModuleTemplateModal = async function(template = null) {
+    const options = await loadFirearmEditorOptions('weapon_module');
+    if (!options) return;
     let modal = document.getElementById('create-module-template-modal');
     if (!modal) {
         modal = document.createElement('div');
@@ -2994,13 +3197,18 @@ window.openCreateModuleTemplateModal = function(template = null) {
                 <h3>${template ? 'Редактировать' : 'Создать'} модуль</h3>
                 <input type="hidden" id="module-template-id">
                 <div class="form-group"><label>Название</label><input type="text" id="module-name" class="form-control"></div>
-                <div class="form-group"><label>Тип слота</label><select id="module-slot-type" class="form-control"><option value="scope">Прицел</option><option value="barrel">Ствол</option><option value="handguard">Цевье</option></select></div>
-                <div class="form-group" id="module-caliber-group"><label>Калибр</label><input type="text" id="module-caliber" class="form-control"></div>
-                <h4>Модификаторы</h4>
-                <div class="form-group"><label>Эргономика</label><input type="text" id="module-ergonomics" class="form-control" value="0"></div>
-                <div class="form-group"><label>Точность</label><input type="text" id="module-accuracy" class="form-control" value="0"></div>
-                <div class="form-group"><label>Дальность</label><input type="text" id="module-range" class="form-control" value="0"></div>
-                <div class="form-group"><label>Шум</label><input type="text" id="module-noise" class="form-control" value="0"></div>
+                <div class="form-group"><label>Место установки</label><select id="module-slot-type" class="form-control"><option value="scope">Прицел</option><option value="barrel">Ствол</option><option value="handguard">Цевьё</option></select></div>
+                <div class="form-group" id="module-caliber-group"><label>Калибр</label><select id="module-caliber" class="form-control"></select></div>
+                <h4>Как модуль меняет оружие</h4>
+                <p>В режиме «Прибавить» отрицательное число снижает значение. В режиме «Установить» число заменяет значение оружия.</p>
+                ${moduleTemplateModifiers.map(([key,label])=>`
+                    <div class="form-group">
+                        <label for="module-${key}">${label}</label>
+                        <select id="module-${key}-mode" class="form-control" aria-label="Что меняется · ${label}">
+                            <option value="add">Прибавить</option><option value="set">Установить</option>
+                        </select>
+                        <input type="number" step="any" id="module-${key}" class="form-control number-input" value="0">
+                    </div>`).join('')}
                 <div class="form-group"><label>Объём</label><input type="number" id="module-volume" class="form-control number-input" value="0" step="0.1"></div>
                 <div class="form-group"><label>Вес</label><input type="number" id="module-weight" class="form-control number-input" value="0.5" step="0.1"></div>
                 <div class="form-group"><label>Цена</label><input type="number" id="module-price" class="form-control number-input" value="0"></div>
@@ -3010,23 +3218,29 @@ window.openCreateModuleTemplateModal = function(template = null) {
     }
     const caliberGroup = document.getElementById('module-caliber-group');
     const slotSelect = document.getElementById('module-slot-type');
-    slotSelect.onchange = () => caliberGroup.style.display = slotSelect.value === 'barrel' ? 'block' : 'none';
+    const launcher = template?.attributes?.type === 'grenade_launcher';
+    slotSelect.onchange = () => caliberGroup.hidden = slotSelect.value !== 'barrel' && !launcher;
+    prepareTemplateEditor(modal, template);
+    fillTemplateChoice(document.getElementById('module-caliber'), options.caliberChoices, template?.attributes?.caliber,
+        'Любой подходящий калибр', options.normalizeCaliber);
     if (template) {
         document.getElementById('module-template-id').value = template.id;
         document.getElementById('module-name').value = template.name || '';
         document.getElementById('module-slot-type').value = template.attributes?.slot_type || 'scope';
-        caliberGroup.style.display = template.attributes?.slot_type === 'barrel' ? 'block' : 'none';
-        document.getElementById('module-caliber').value = template.attributes?.caliber || '';
-        document.getElementById('module-ergonomics').value = template.attributes?.modifiers?.ergonomics || '0';
-        document.getElementById('module-accuracy').value = template.attributes?.modifiers?.accuracy || '0';
-        document.getElementById('module-range').value = template.attributes?.modifiers?.range || '0';
-        document.getElementById('module-noise').value = template.attributes?.modifiers?.noise || '0';
+        for (const [key] of moduleTemplateModifiers) {
+            const value = String(template.attributes?.modifiers?.[key] ?? 0);
+            const fixed = value.startsWith('=');
+            document.getElementById(`module-${key}-mode`).value = fixed ? 'set' : 'add';
+            document.getElementById(`module-${key}`).value = Number(fixed ? value.slice(1) : value);
+        }
         document.getElementById('module-volume').value = template.volume || 0;
-        document.getElementById('module-weight').value = template.weight || 0.5;
+        document.getElementById('module-weight').value = template.weight ?? 0.5;
         document.getElementById('module-price').value = template.price || 0;
     } else {
         document.getElementById('module-template-id').value = '';
     }
+    slotSelect.onchange();
+    modal._editingTemplate = template;
     modal.style.display = 'flex';
 };
 
@@ -3035,20 +3249,26 @@ window.saveModuleTemplate = async function() {
     const name = document.getElementById('module-name').value.trim();
     if (!name) { showNotification('Введите название'); return; }
     const slotType = document.getElementById('module-slot-type').value;
-    const caliber = slotType === 'barrel' ? document.getElementById('module-caliber').value.trim() : null;
-    const modifiers = {
-        ergonomics: document.getElementById('module-ergonomics').value.trim(),
-        accuracy: document.getElementById('module-accuracy').value.trim(),
-        range: document.getElementById('module-range').value.trim(),
-        noise: document.getElementById('module-noise').value.trim()
-    };
+    const original = document.getElementById('create-module-template-modal')._editingTemplate;
+    const launcher = original?.attributes?.type === 'grenade_launcher';
+    const caliber = slotType === 'barrel' || launcher ? document.getElementById('module-caliber').value || null : null;
+    if (launcher && !caliber) { showNotification('Выберите калибр подствольного гранатомёта'); return; }
+    const modifiers = {};
+    for (const [key,label] of moduleTemplateModifiers) {
+        const input = document.getElementById(`module-${key}`);
+        const value = Number(input.value);
+        if (!input.value.trim() || !Number.isFinite(value)) { showNotification(`Укажите число для поля «${label}»`); return; }
+        const fixed = document.getElementById(`module-${key}-mode`).value === 'set';
+        modifiers[key] = fixed ? `=${value}` : value;
+    }
     const data = {
         name, category: 'weapon_module', subcategory: slotType,
-        price: parseInt(document.getElementById('module-price').value) || 0,
-        weight: parseFloat(document.getElementById('module-weight').value) || 0.5,
+        price: Number(document.getElementById('module-price').value) || 0,
+        weight: Number(document.getElementById('module-weight').value),
         volume: parseFloat(document.getElementById('module-volume').value) || 0,
         attributes: { slot_type: slotType, caliber, modifiers }
     };
+    preserveTemplateEditorFields('create-module-template-modal', data);
     try {
         if (id) await Server.updateLobbyTemplate(currentLobbyId, id, data);
         else await Server.createLobbyTemplate(currentLobbyId, data);
@@ -3062,7 +3282,9 @@ window.saveModuleTemplate = async function() {
     } catch (e) { showNotification(e.message); }
 };
 
-window.openCreateMagazineTemplateModal = function(template = null) {
+window.openCreateMagazineTemplateModal = async function(template = null) {
+    const options = await loadFirearmEditorOptions('magazine');
+    if (!options) return;
     let modal = document.getElementById('create-magazine-template-modal');
     if (!modal) {
         modal = document.createElement('div');
@@ -3074,36 +3296,64 @@ window.openCreateMagazineTemplateModal = function(template = null) {
                 <h3>${template ? 'Редактировать' : 'Создать'} магазин</h3>
                 <input type="hidden" id="magazine-template-id">
                 <div class="form-group"><label>Название</label><input type="text" id="magazine-name" class="form-control"></div>
-                <div class="form-group"><label>Калибр</label><input type="text" id="magazine-caliber" class="form-control" placeholder="например, 5.45x39"></div>
-                <div class="form-group"><label>Ёмкость</label><input type="number" id="magazine-capacity" class="form-control number-input" value="30"></div>
-                <div class="form-group"><label>Вес пустого</label><input type="number" id="magazine-empty-weight" class="form-control number-input" value="0" step="0.1"></div>
-                <div class="form-group"><label>Вес снаряжённого</label><input type="number" id="magazine-loaded-weight" class="form-control number-input" value="0" step="0.1"></div>
+                <div class="form-group"><label>Калибр</label><select id="magazine-caliber" class="form-control"></select></div>
+                <div class="form-group"><label>Вместимость, патронов</label><input type="number" id="magazine-capacity" class="form-control number-input" value="30" min="1" step="1"></div>
+                <div class="form-group"><label>Замена магазина, ОД</label><input type="number" id="magazine-reload-od" class="form-control number-input" value="1" min="0" step="1"></div>
+                <div class="form-group"><label>Изменение эргономики</label><input type="number" id="magazine-ergonomics" class="form-control number-input" value="0" step="any"></div>
+                <div class="form-group"><label>Вес пустого, кг</label><input type="number" id="magazine-empty-weight" class="form-control number-input" value="0" min="0" step="any"></div>
+                <div class="form-group"><label>Вес снаряжённого, кг</label><input type="number" id="magazine-loaded-weight" class="form-control number-input" value="0" min="0" step="any"></div>
                 <div class="form-group"><label>Объём</label><input type="number" id="magazine-volume" class="form-control number-input" value="0" step="0.1"></div>
                 <div class="form-group"><label>Цена</label><input type="number" id="magazine-price" class="form-control number-input" value="0"></div>
-                <div class="form-group"><label><input type="checkbox" id="magazine-is-loader"> Это спидлоадер / лента</label></div>
-                <div class="form-group">
-                    <label>Совместимые ID оружия (через запятую)</label>
-                    <input type="text" id="magazine-compatible-weapons" class="form-control" placeholder="Например: 100,102">
-                </div>
+                <div class="form-group"><label for="magazine-kind">Назначение</label><select class="form-control" id="magazine-kind">
+                    <option value="magazine">Сменный магазин</option>
+                    <option value="loader">Спидлоадер или лента</option>
+                </select></div>
+                <fieldset class="template-compatible-weapons">
+                    <legend>Совместимое оружие</legend>
+                    <small>Сначала выберите калибр. Если модели не отмечены, подходит любое оружие этого калибра.</small>
+                    <div id="magazine-compatible-weapons"></div>
+                </fieldset>
                 <div class="form-actions"><button class="btn btn-primary" onclick="saveMagazineTemplate()">Сохранить</button><button class="btn btn-secondary" onclick="document.getElementById('create-magazine-template-modal').style.display='none'">Отмена</button></div>
             </div>`;
         document.body.appendChild(modal);
     }
+    prepareTemplateEditor(modal, template);
+    const caliber = document.getElementById('magazine-caliber');
+    fillTemplateChoice(caliber, options.caliberChoices,
+        template?.attributes?.caliber || template?.subcategory, 'Выберите калибр', options.normalizeCaliber);
     if (template) {
         document.getElementById('magazine-template-id').value = template.id;
         document.getElementById('magazine-name').value = template.name || '';
-        document.getElementById('magazine-caliber').value = template.attributes?.caliber || '';
-        document.getElementById('magazine-capacity').value = template.attributes?.capacity || 30;
-        document.getElementById('magazine-empty-weight').value = template.attributes?.emptyWeight || 0;
-        document.getElementById('magazine-loaded-weight').value = template.attributes?.loadedWeight || 0;
+        document.getElementById('magazine-capacity').value = template.attributes?.capacity ?? 30;
+        document.getElementById('magazine-reload-od').value = template.attributes?.reload_time_od ?? 0;
+        document.getElementById('magazine-ergonomics').value = template.attributes?.ergonomics ?? 0;
+        document.getElementById('magazine-empty-weight').value = template.attributes?.emptyWeight ?? template.weight ?? 0;
+        document.getElementById('magazine-loaded-weight').value = template.attributes?.loadedWeight
+            ?? template.attributes?.emptyWeight ?? template.weight ?? 0;
         document.getElementById('magazine-volume').value = template.volume || 0;
         document.getElementById('magazine-price').value = template.price || 0;
-        document.getElementById('magazine-is-loader').checked = template.attributes?.isLoader || false;
-        const compatible = template.attributes?.compatible_weapons || [];
-        document.getElementById('magazine-compatible-weapons').value = compatible.join(',');
+        document.getElementById('magazine-kind').value = template.attributes?.isLoader ? 'loader' : 'magazine';
     } else {
         document.getElementById('magazine-template-id').value = '';
     }
+    const compat = document.getElementById('magazine-compatible-weapons');
+    const showCompatibleWeapons = selected => {
+        const current = getItemCaliber({category:'magazine',attributes:{caliber:caliber.value}});
+        const weapons = options.compatibleWeapons.filter(weapon => current && getItemCaliber(weapon) === current);
+        if (weapons.length || selected.length) renderCompatibleWeaponChoices(compat, weapons, selected);
+        else compat.textContent = current ? 'Для этого калибра пока нет оружия.' : 'Выберите калибр, чтобы увидеть модели.';
+    };
+    const originalSelection = template?.attributes?.compatible_weapons || [];
+    const selections = new Map([[caliber.value,originalSelection]]);
+    let previousCaliber = caliber.value;
+    caliber.onchange = () => {
+        selections.set(previousCaliber,[...compat.querySelectorAll('input:checked')].map(input=>Number(input.value)));
+        showCompatibleWeapons(selections.get(caliber.value) || []);
+        previousCaliber = caliber.value;
+    };
+    modal._originalMagazineCaliber = caliber.value;
+    showCompatibleWeapons(originalSelection);
+    modal._editingTemplate = template;
     modal.style.display = 'flex';
 };
 
@@ -3112,23 +3362,45 @@ window.saveMagazineTemplate = async function() {
     const name = document.getElementById('magazine-name').value.trim();
     if (!name) { showNotification('Введите название'); return; }
 
-    const compatibleStr = document.getElementById('magazine-compatible-weapons').value.trim();
-    const compatible_weapons = compatibleStr ? compatibleStr.split(',').map(s => parseInt(s.trim(), 10)).filter(n => !isNaN(n)) : [];
+    const compatible_weapons = Array.from(document.querySelectorAll('#magazine-compatible-weapons input:checked'),
+        input => Number(input.value));
+    const caliber = document.getElementById('magazine-caliber').value.trim();
+    if (!caliber) { showNotification('Выберите калибр'); return; }
+    const capacity = Number(document.getElementById('magazine-capacity').value);
+    if (!Number.isSafeInteger(capacity) || capacity < 1) {
+        showNotification('Укажите вместимость магазина целым числом патронов'); return;
+    }
+    const reloadTime = Number(document.getElementById('magazine-reload-od').value);
+    if (!Number.isSafeInteger(reloadTime) || reloadTime < 0) {
+        showNotification('Укажите время замены магазина целым числом ОД'); return;
+    }
+    const emptyWeight = Number(document.getElementById('magazine-empty-weight').value);
+    const loadedWeight = Number(document.getElementById('magazine-loaded-weight').value);
+    if (emptyWeight < 0 || loadedWeight < emptyWeight) {
+        showNotification('Вес снаряжённого магазина должен быть не меньше веса пустого'); return;
+    }
 
     const data = {
-        name, category: 'magazine', subcategory: null,
-        price: parseInt(document.getElementById('magazine-price').value) || 0,
+        name, category: 'magazine', subcategory: caliber,
+        price: Number(document.getElementById('magazine-price').value) || 0,
         volume: parseFloat(document.getElementById('magazine-volume').value) || 0,
-        weight: 0,
+        weight: emptyWeight,
         attributes: {
-            caliber: document.getElementById('magazine-caliber').value.trim(),
-            capacity: parseInt(document.getElementById('magazine-capacity').value) || 30,
-            emptyWeight: parseFloat(document.getElementById('magazine-empty-weight').value) || 0,
-            loadedWeight: parseFloat(document.getElementById('magazine-loaded-weight').value) || 0,
-            isLoader: document.getElementById('magazine-is-loader').checked,
-            compatible_weapons: compatible_weapons
+            caliber,
+            capacity,
+            reload_time_od: reloadTime,
+            ergonomics: Number(document.getElementById('magazine-ergonomics').value),
+            emptyWeight,
+            loadedWeight,
+            isLoader: document.getElementById('magazine-kind').value === 'loader',
         }
     };
+    preserveTemplateEditorFields('create-magazine-template-modal', data);
+    const modal = document.getElementById('create-magazine-template-modal');
+    const originalSelection = modal._editingTemplate?.attributes?.compatible_weapons || [];
+    const unchanged = caliber === modal._originalMagazineCaliber && compatible_weapons.length === originalSelection.length
+        && compatible_weapons.every(id => originalSelection.includes(id));
+    if (!modal._editingTemplate || !unchanged) applyMagazineWeaponChoices(data.attributes, compatible_weapons);
     try {
         if (id) await Server.updateLobbyTemplate(currentLobbyId, id, data);
         else await Server.createLobbyTemplate(currentLobbyId, data);
@@ -3154,27 +3426,16 @@ window.openCreateAmmoTemplateModal = function(template = null) {
                 <h3>${template ? 'Редактировать' : 'Создать'} патроны</h3>
                 <input type="hidden" id="ammo-template-id">
                 <div class="form-group"><label>Название</label><input type="text" id="ammo-name" class="form-control"></div>
-                <div class="form-group"><label>Калибр</label><input type="text" id="ammo-caliber" class="form-control" placeholder="например, 5.45x39"></div>
-                <div class="form-group">
-                    <label>Вариация патрона</label>
-                    <select id="ammo-variant" class="form-control">
-                        <option value="">Обычные</option>
-                        <option value="bp">БП</option>
-                        <option value="ep">ЭП</option>
-                        <option value="ubp">УБП</option>
-                        <option value="rip">RIP</option>
-                        <option value="explosive">Взрывные</option>
-                        <option value="incendiary">Зажигательные</option>
-                        <option value="flashbang">Светошумовые</option>
-                        <option value="smoke">Дымовые</option>
-                        <option value="gas">Газовые</option>
-                    </select>
-                    <small style="display:block; margin-top:4px; opacity:0.75;">Выбирается только один вариант.</small>
-                </div>
-                <div class="form-group"><label>Категория покупки</label><input type="text" id="ammo-purchase-category" class="form-control" placeholder="например, боевые, охотничьи"></div>
+                <div class="form-group"><label>Калибр</label><input type="text" id="ammo-caliber" class="form-control" placeholder="Например, 5.45×39"></div>
+                <fieldset class="template-ammo-variants">
+                    <legend>Дополнительные вариации</legend>
+                    <small>Обычные патроны доступны всегда. Вариант выбирается при добавлении.</small>
+                    <div id="ammo-template-variants"></div>
+                </fieldset>
+                <div class="form-group"><label>Категория покупки</label><select id="ammo-purchase-category" class="form-control"></select></div>
                 <div class="form-group"><label>Урон</label><input type="number" id="ammo-damage" class="form-control number-input" value="0"></div>
-                <div class="form-group"><label>Пробитие, %</label><input type="number" id="ammo-penetration" class="form-control number-input" value="0" min="0" max="100"></div>
-                <div class="form-group"><label>Дальность</label><input type="number" id="ammo-range" class="form-control number-input" value="0"></div>
+                <div class="form-group"><label>Бронепробитие, %</label><input type="number" id="ammo-penetration" class="form-control number-input" value="0" min="0" max="100" step="any"></div>
+                <div class="form-group"><label>Дальность, м</label><input type="number" id="ammo-range" class="form-control number-input" value="0" min="0"></div>
                 <div class="form-group"><label>Примечания</label><textarea id="ammo-notes" class="form-control" rows="3"></textarea></div>
                 <div class="form-group"><label>Цена</label><input type="number" id="ammo-price" class="form-control number-input" value="0"></div>
                 <div class="form-group"><label>Вес</label><input type="number" id="ammo-weight" class="form-control number-input" value="0" step="0.1"></div>
@@ -3183,14 +3444,17 @@ window.openCreateAmmoTemplateModal = function(template = null) {
             </div>`;
         document.body.appendChild(modal);
     }
+    prepareTemplateEditor(modal, template);
+    fillTemplateChoice(document.getElementById('ammo-purchase-category'),templatePurchaseCategories('ammo'),
+        template?.attributes?.purchase_category || template?.item_class);
+    const choices=ammoTemplateEditorChoices();
+    renderAmmoTemplateVariants(document.getElementById('ammo-template-variants'),choices.options,choices.selected(template?.attributes || {}));
     if (template) {
         document.getElementById('ammo-template-id').value = template.id;
         document.getElementById('ammo-name').value = template.name || '';
         document.getElementById('ammo-caliber').value = template.attributes?.caliber || '';
-        document.getElementById('ammo-variant').value = normalizeAmmoVariant(template.attributes?.ammo_variant || template.attributes?.ammo_kind || template.attributes?.special_version || template.attributes?.effect) || '';
-        document.getElementById('ammo-purchase-category').value = template.attributes?.purchase_category || '';
         document.getElementById('ammo-damage').value = template.attributes?.damage ?? 0;
-        document.getElementById('ammo-penetration').value = formatAmmoPenetration(template.attributes?.penetration ?? 0).replace('%', '');
+        document.getElementById('ammo-penetration').value = protectionPercentValue(template.attributes?.penetration);
         document.getElementById('ammo-range').value = template.attributes?.range ?? 0;
         document.getElementById('ammo-notes').value = template.attributes?.notes || '';
         document.getElementById('ammo-price').value = template.price || 0;
@@ -3200,8 +3464,6 @@ window.openCreateAmmoTemplateModal = function(template = null) {
         document.getElementById('ammo-template-id').value = '';
         document.getElementById('ammo-name').value = '';
         document.getElementById('ammo-caliber').value = '';
-        document.getElementById('ammo-variant').value = '';
-        document.getElementById('ammo-purchase-category').value = '';
         document.getElementById('ammo-damage').value = 0;
         document.getElementById('ammo-penetration').value = 0;
         document.getElementById('ammo-range').value = 0;
@@ -3210,6 +3472,7 @@ window.openCreateAmmoTemplateModal = function(template = null) {
         document.getElementById('ammo-weight').value = 0;
         document.getElementById('ammo-volume').value = 0;
     }
+    modal._editingTemplate = template;
     modal.style.display = 'flex';
 };
 
@@ -3219,31 +3482,37 @@ window.saveAmmoTemplate = async function() {
     if (!name) { showNotification('Введите название'); return; }
 
     const caliber = document.getElementById('ammo-caliber').value.trim();
-    const ammoVariant = document.getElementById('ammo-variant').value.trim();
+    if (!caliber) { showNotification('Укажите калибр патронов'); return; }
+    const variants=Array.from(document.querySelectorAll('#ammo-template-variants input:checked'),input=>input.value);
     const purchaseCategory = document.getElementById('ammo-purchase-category').value.trim();
+    if (!purchaseCategory) { showNotification('Выберите категорию покупки патронов'); return; }
     const notes = document.getElementById('ammo-notes').value.trim();
-    const penetrationPercent = parseFloat(document.getElementById('ammo-penetration').value);
-    const penetration = Number.isFinite(penetrationPercent) ? Math.max(0, penetrationPercent) / 100 : 0;
+    const penetrationPercent = Number(document.getElementById('ammo-penetration').value);
+    if (penetrationPercent < 0 || penetrationPercent > 100) {
+        showNotification('Укажите бронепробитие от 0 до 100%'); return;
+    }
+    const penetration = fromPercentInput(penetrationPercent);
 
     const data = {
         name,
         category: 'ammo',
-        subcategory: caliber || ammoVariant || null,
+        subcategory: caliber || null,
         item_class: purchaseCategory || null,
-        price: parseInt(document.getElementById('ammo-price').value) || 0,
+        price: Number(document.getElementById('ammo-price').value) || 0,
         weight: parseFloat(document.getElementById('ammo-weight').value) || 0,
         volume: parseFloat(document.getElementById('ammo-volume').value) || 0,
         attributes: {
             caliber,
-            ammo_variant: ammoVariant || null,
             purchase_category: purchaseCategory,
-            damage: parseInt(document.getElementById('ammo-damage').value) || 0,
+            damage: Number(document.getElementById('ammo-damage').value) || 0,
             penetration,
-            range: parseInt(document.getElementById('ammo-range').value) || 0,
+            range: Number(document.getElementById('ammo-range').value) || 0,
             notes: notes || null
         }
     };
 
+    preserveTemplateEditorFields('create-ammo-template-modal', data);
+    applyAmmoTemplateVariants(data.attributes,variants);
     try {
         if (id) await Server.updateLobbyTemplate(currentLobbyId, id, data);
         else await Server.createLobbyTemplate(currentLobbyId, data);
@@ -3261,6 +3530,14 @@ window.saveAmmoTemplate = async function() {
 // ----- МЕНЕДЖЕР ШАБЛОНОВ -----
 window.openTemplatesManager = function() {
     document.getElementById('templates-modal').style.display = 'flex';
+    const tabs = document.querySelector('#templates-modal .settings-tabs');
+    for (const [category, label] of Object.entries(templateCategories)) {
+        if (!canCreateRoomTemplate(category)) continue;
+        if (tabs.querySelector(`[data-cat="${category}"]`)) continue;
+        const button=document.createElement('button');button.className='tab-btn';
+        button.dataset.cat=category;button.textContent=label;tabs.append(button);
+    }
+    document.querySelectorAll('#templates-modal .tab-btn').forEach(button=>button.classList.toggle('active',button.dataset.cat==='weapon'));
     loadTemplatesForManager('weapon');
 
     // Обработчики вкладок
@@ -3277,17 +3554,241 @@ window.closeTemplatesManager = function() {
     document.getElementById('templates-modal').style.display = 'none';
 };
 
+window.exportRoomTemplates = async function() {
+    try{downloadTransfer(await Server.exportTemplates(currentLobbyId),'perimeter_templates.json');}
+    catch(error){showNotification(error.message||'Не удалось экспортировать шаблоны');}
+};
+
+window.importRoomTemplates = async function(input) {
+    const file=input.files?.[0];input.value='';
+    const status=document.getElementById('templates-transfer-status');
+    if(status)status.textContent=file?'Читаю файл шаблонов…':'Файл не выбран';
+    let failed=false;
+    const result=await importTemplateFile(currentLobbyId,file,message=>{failed=true;if(status)status.textContent=message;});
+    if(result){
+        if(status)status.textContent=`Импорт завершён. Новых шаблонов: ${result.created}; уже были в комнате: ${result.reused}.`;
+        clearAllTemplatesCache();
+        loadTemplatesForManager(document.querySelector('#templates-modal .tab-btn.active')?.dataset.cat||'weapon');
+    }else if(!failed&&status)status.textContent='Импорт отменён';
+};
+
+const specializedTemplateEditors = {
+    weapon: ['openCreateWeaponTemplateModal', 'оружие', 'create-weapon-template-modal'],
+    armor: ['openCreateArmorTemplateModal', 'броню', 'create-armor-template-modal'],
+    helmet: ['openCreateHelmetTemplateModal', 'шлем', 'create-helmet-template-modal'],
+    gas_mask: ['openCreateGasMaskTemplateModal', 'противогаз', 'create-gasMask-template-modal'],
+    backpack: ['openCreateBackpackTemplateModal', 'рюкзак', 'create-backpack-template-modal'],
+    vest: ['openCreateVestTemplateModal', 'разгрузку', 'create-vest-template-modal'],
+    weapon_module: ['openCreateModuleTemplateModal', 'модуль', 'create-module-template-modal'],
+    magazine: ['openCreateMagazineTemplateModal', 'магазин', 'create-magazine-template-modal'],
+    ammo: ['openCreateAmmoTemplateModal', 'патроны', 'create-ammo-template-modal'],
+    consumable: ['openCreateInventoryItemModal', 'расходник', 'create-inventory-item-modal'],
+    crafting_material: ['openCreateInventoryItemModal', 'материал', 'create-inventory-item-modal'],
+};
+
 function getTemplateManagerActionButtons(category) {
-    const buttons = [];
-    if (category === 'magazine') {
-        buttons.push(`<button type="button" class="btn btn-sm btn-primary" onclick="openCreateMagazineTemplateModal()">➕ Создать магазин</button>`);
+    if (!canCreateRoomTemplate(category)) {
+        return '<p>Используйте готовые предметы из каталога. Здесь можно изменить ранее созданные шаблоны.</p>';
     }
-    return buttons.join('');
+    const creator = specializedTemplateEditors[category];
+    const call = category === 'crafting_material' ? "openCreateInventoryCategory('crafting_material')" : `${creator?.[0]}()`;
+    const create = creator ? `<button type="button" class="btn btn-sm btn-primary"
+        onclick="${call}">➕ Создать ${creator[1]}</button>`
+        : `<button type="button" class="btn btn-sm btn-primary" onclick="createRoomTemplate('${category}')">Создать шаблон с нуля</button>`;
+    return create + `<button type="button" class="btn btn-sm btn-secondary"
+        onclick="copyRoomTemplate('${category}')">Создать на основе предмета</button>`;
 }
+
+window.createRoomTemplate = async function(category) {
+    if (!canCreateRoomTemplate(category)) return showNotification('Используйте готовые предметы из каталога');
+    try {
+        const [templates,options]=await Promise.all([loadTemplatesForLobby(category),loadTemplateEditorOptions(category)]);
+        openTemplatePropertiesEditor({category,templates,...options,createEmpty:true,getModelOptions:equipmentVisualOptions,onSave:async payload=>{
+            await Server.createLobbyTemplate(currentLobbyId,payload);
+            clearAllTemplatesCache();await loadTemplatesForManager(category);
+            showNotification('Шаблон комнаты создан','success');
+        }});
+    } catch (error) { showNotification(error.message); }
+};
+
+window.copyRoomTemplate = async function(category) {
+    if (!canCreateRoomTemplate(category)) return showNotification('Используйте готовые предметы из каталога');
+    try {
+        const templates=await loadTemplatesForLobby(category);
+        if (!templates.length) return showNotification('В этой категории пока нет предметов для копирования');
+        const sources=[...templates.filter(item=>item.source==='local'),...templates.filter(item=>item.source!=='local')];
+        const openProperties = async preparedSources => {
+            const options=await loadTemplateEditorOptions(category);
+            openTemplatePropertiesEditor({category,templates:preparedSources,...options,getModelOptions:equipmentVisualOptions,
+                onSave:async payload=>{
+                await Server.createLobbyTemplate(currentLobbyId,payload);
+                clearAllTemplatesCache();await loadTemplatesForManager(category);
+                showNotification('Шаблон комнаты создан','success');
+            }});
+        };
+        const editor = specializedTemplateEditors[category];
+        if (!editor) {
+            await openProperties(sources);
+            return;
+        }
+        showTemplateCopySource(category,sources,async source => {
+            if (category === 'magazine' && (source.attributes?.loadingTool || source.attributes?.loadingDevice)) {
+                await openProperties([source]);
+                return true;
+            }
+            const draft = makeTemplateCopyDraft(source);
+            if (category === 'weapon') await window[editor[0]](null,draft);
+            else await window[editor[0]](draft);
+            return document.getElementById(editor[2])?.style.display === 'flex';
+        });
+    } catch(error){showNotification(error.message);}
+};
+
+function makeTemplateCopyDraft(source) {
+    const draft = structuredClone(source);
+    draft.id = '';
+    draft.name = `${source.name} · копия`;
+    draft.attributes ||= {};
+    draft.attributes.catalog_name ||= source.name;
+    return draft;
+}
+
+function showTemplateCopySource(category, sources, openEditor) {
+    document.getElementById('template-source-modal')?.remove();
+    const modal = document.createElement('div');
+    modal.id = 'template-source-modal';
+    modal.className = 'modal';
+    modal.style.cssText = 'display:flex;z-index:1390';
+    modal.innerHTML = `
+        <div class="modal-content equipment-template-dialog">
+            <form>
+                <h3>Создать на основе предмета</h3>
+                <div class="form-group">
+                    <label for="template-copy-source">Исходный предмет</label>
+                    <select id="template-copy-source" class="form-control"></select>
+                </div>
+                <section class="template-properties-preview" aria-live="polite"></section>
+                <div class="form-actions">
+                    <button class="btn btn-primary" type="submit">Настроить копию</button>
+                    <button class="btn btn-secondary" type="button">Отмена</button>
+                </div>
+            </form>
+        </div>`;
+    const select = modal.querySelector('select');
+    const preview = modal.querySelector('section');
+    const title = modal.querySelector('h3');
+    title.textContent += ` · ${templateCategories[category]}`;
+    for (const [local,label] of [[true,'Шаблоны комнаты'],[false,'Игровой каталог']]) {
+        const group = document.createElement('optgroup');
+        group.label = label;
+        sources.forEach((source,index) => {
+            if ((source.source === 'local') === local) group.append(new Option(source.name,index));
+        });
+        if (group.children.length) select.append(group);
+    }
+    const renderPreview = () => {
+        const source = sources[Number(select.value)];
+        const stats = itemTooltipModel(source);
+        preview.replaceChildren(...[...stats.metrics,...stats.rules].map(text => {
+            const line = document.createElement('div'); line.textContent = text; return line;
+        }));
+    };
+    select.onchange = renderPreview;
+    renderPreview();
+    const next = modal.querySelector('[type="submit"]');
+    const cancel = modal.querySelector('[type="button"]');
+    cancel.onclick = () => modal.remove();
+    modal.querySelector('form').onsubmit = async event => {
+        event.preventDefault();
+        next.disabled = cancel.disabled = select.disabled = true;
+        next.textContent = 'Открываю редактор…';
+        try {
+            if (await openEditor(sources[Number(select.value)])) modal.remove();
+        } catch (error) {
+            showNotification(error.message || 'Не удалось открыть редактор');
+        } finally {
+            next.disabled = cancel.disabled = select.disabled = false;
+            next.textContent = 'Настроить копию';
+        }
+    };
+    document.body.append(modal);
+    select.focus();
+}
+
+async function openOtherTemplateEditor(template) {
+    try {
+        const [templates,options]=await Promise.all([
+            loadTemplatesForLobby(template.category),loadTemplateEditorOptions(template.category),
+        ]);
+        openTemplatePropertiesEditor({category:template.category,templates,template,...options,getModelOptions:equipmentVisualOptions,onSave:async payload=>{
+            await Server.updateLobbyTemplate(currentLobbyId,template.id,payload);
+            clearAllTemplatesCache();await loadTemplatesForManager(template.category);
+            showNotification('Шаблон обновлён','success');
+        }});
+    } catch (error) { showNotification(error.message); }
+}
+
+function prepareTemplateEditor(modal, template) {
+    modal.querySelector('.modal-content').classList.add('equipment-template-dialog','equipment-template-fields');
+    const title = modal.querySelector('h3');
+    const visualCategory = template?.category || (modal.id === 'create-inventory-item-modal' ? 'consumable'
+        : Object.keys(specializedTemplateEditors).find(key=>specializedTemplateEditors[key][2]===modal.id));
+    title.textContent = `${template?.id ? 'Редактировать шаблон' : template ? 'Создать на основе предмета' : 'Создать шаблон'} · ${templateCategories[visualCategory]}`;
+    if (!modal.querySelector('[data-template-common]')) {
+        const common=document.createElement('fieldset');common.dataset.templateCommon='';
+        common.innerHTML='<legend>Описание и стоимость</legend><label>Описание<textarea class="form-control" data-template-description aria-label="Описание"></textarea></label>'
+            +(modal.id==='create-vest-template-modal'?'<label>Собственный объём<input type="number" min="0" step="any" class="form-control" data-template-volume aria-label="Собственный объём"></label>':'')
+            +(!modal.querySelector('#ammo-purchase-category')?'<label>Категория покупки<select class="form-control" data-template-class aria-label="Категория покупки"></select></label>':'')
+            +(!modal.querySelector('[id$="-price"]')?'<label>Цена, ₽<input type="number" min="0" step="1" class="form-control" data-template-price aria-label="Цена, ₽"></label>':'');
+        modal.querySelector('.form-actions').before(common);
+    }
+    const inputs=[...modal.querySelectorAll('input,select,textarea')];
+    if(!modal._templateDefaults)modal._templateDefaults=inputs.map(input=>({input,value:input.value,checked:input.checked}));
+    if(!template)for(const {input,value,checked} of modal._templateDefaults){input.value=value;input.checked=checked;}
+    modal.querySelector('[data-template-model-choice]')?.remove();
+    appendTemplateModelChoice(modal.querySelector('[data-template-common]'),visualCategory,template,equipmentVisualOptions,{createEmpty:!template});
+    modal.querySelector('[data-template-description]').value=template?.description??'';
+    const commonPrice=modal.querySelector('[data-template-price]');
+    if(commonPrice)commonPrice.value=template?.price??0;
+    const commonClass=modal.querySelector('[data-template-class]');
+    if (commonClass) {
+        fillTemplatePurchaseClass(commonClass,templatePurchaseCategories(visualCategory),template?.item_class);
+    }
+    const commonVolume=modal.querySelector('[data-template-volume]');
+    if(commonVolume)commonVolume.value=template?.volume??0;
+    for(const label of modal.querySelectorAll('label')){
+        const input=label.nextElementSibling;
+        if(input?.id && input.matches('input,select,textarea'))label.htmlFor=input.id;
+    }
+}
+
+function preserveTemplateEditorFields(modalId, data) {
+    const modal=document.getElementById(modalId);
+    const original=modal?._editingTemplate;
+    if(original)Object.assign(data,templateEditPayload(original,data,{preservePrice:!modal.querySelector('[id$="-price"]')}));
+    const description=modal?.querySelector('[data-template-description]');
+    if(description)data.description=description.value.trim();
+    const commonPrice=modal?.querySelector('[data-template-price]');
+    if(commonPrice)data.price=Number(commonPrice.value);
+    const itemClass=modal?.querySelector('[data-template-class]');
+    if(itemClass)data.item_class=itemClass.value.trim()||null;
+    const commonVolume=modal?.querySelector('[data-template-volume]');
+    if(commonVolume)data.volume=Number(commonVolume.value);
+    const model=modal?.querySelector('[data-template-model]');
+    if(model){data.attributes||={};if(model.value)data.attributes.appearance_model=model.value;else delete data.attributes.appearance_model;}
+}
+
+window.openCreateInventoryCategory = function(category) {
+    if(category==='artifact')return window.createRoomTemplate(category);
+    window.openCreateInventoryItemModal();
+    const select = document.getElementById('item-category-select');
+    select.value = category === 'crafting_material' ? 'material' : category;
+    window.itemCategoryChanged(select);
+};
 
 function renderTemplateManagerCards(category, templates) {
     const isAmmo = category === 'ammo';
-    const showActions = category !== 'ammo';
+    const showActions = true;
     const gridStyle = 'display:grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 10px;';
     let html = `<div style="${gridStyle}">`;
     templates.forEach(t => {
@@ -3313,7 +3814,7 @@ function renderTemplateManagerCards(category, templates) {
                 <div style="display:flex; justify-content:space-between; gap:10px; align-items:flex-start;">
                     <div>
                         <div style="font-weight:700; font-size:15px; line-height:1.2;">${escapeHtml(t.name)}</div>
-                        <div style="opacity:0.7; font-size:12px; margin-top:2px;">ID ${t.id}${t.subcategory ? ` • ${escapeHtml(t.subcategory)}` : ''}</div>
+                        <div style="opacity:0.7; font-size:12px; margin-top:2px;">${showActions ? 'Шаблон комнаты' : 'Каталог'}${t.subcategory ? ` • ${escapeHtml(t.subcategory)}` : ''}</div>
                     </div>
                     <div style="font-size:12px; opacity:0.7;">${escapeHtml(category === 'ammo' ? 'Патроны' : 'Магазин')}</div>
                 </div>
@@ -3330,16 +3831,18 @@ function renderTemplateManagerCards(category, templates) {
     return html;
 }
 
+let templateManagerLoadRevision = 0;
+
 async function loadTemplatesForManager(category) {
+    const revision = ++templateManagerLoadRevision;
     const container = document.getElementById('templates-list');
     const actionsContainer = document.getElementById('templates-manager-actions');
     if (actionsContainer) actionsContainer.innerHTML = getTemplateManagerActionButtons(category);
     container.innerHTML = 'Загрузка...';
     try {
         const data = await Server.getLobbyTemplates(currentLobbyId, category);
-        const templates = category === 'ammo'
-            ? [...(data.global || [])]
-            : data.local;
+        if (revision !== templateManagerLoadRevision) return;
+        const templates = data.local;
         if (!templates.length) {
             container.innerHTML = '<p>Нет кастомных шаблонов</p>';
             return;
@@ -3355,9 +3858,10 @@ async function loadTemplatesForManager(category) {
             container.innerHTML = renderTemplateManagerCards(category, uniqueTemplates);
             return;
         }
-        let html = '<table style="width:100%"><tr><th>ID</th><th>Название</th><th>Подкатегория</th><th></th></tr>';
+        let html = '<table style="width:100%"><tr><th>Название</th><th>Подкатегория</th><th></th></tr>';
         uniqueTemplates.forEach(t => {
-            html += `<tr><td>${t.id}</td><td>${escapeHtml(t.name)}</td><td>${t.subcategory || ''}</td>
+            const kind = category==='helmet' ? helmetTemplateKinds.find(([key])=>key===helmetTemplateKind(t))?.[1] : t.subcategory;
+            html += `<tr><td>${escapeHtml(t.name)}</td><td>${escapeHtml(kind || '')}</td>
             <td>
                 <button class="btn-sm btn-primary" onclick="editTemplate(${t.id}, '${category}')">✏️</button>
                 <button class="btn-sm btn-danger" onclick="deleteTemplate(${t.id}, '${category}')">🗑️</button>
@@ -3366,13 +3870,17 @@ async function loadTemplatesForManager(category) {
         html += '</table>';
         container.innerHTML = html;
     } catch(e) {
+        if (revision !== templateManagerLoadRevision) return;
         container.innerHTML = '<p class="error">Ошибка загрузки</p>';
     }
 }
 
 window.deleteTemplate = async function(id, category) {
-    if (!confirm('Удалить шаблон?')) return;
     try {
+        const templates=await Server.getLobbyTemplates(currentLobbyId,category);
+        const template=templates.local.find(item=>item.id===id);
+        if(!template)throw Error('Шаблон уже удалён или отсутствует в этой комнате');
+        if(!await confirmTemplateDeletion(template.name))return;
         await Server.deleteLobbyTemplate(currentLobbyId, id);
         clearTemplatesCache(category);
         clearAllTemplatesCache();
@@ -3397,10 +3905,17 @@ window.editTemplate = async function(templateId, category) {
         case 'backpack': openCreateBackpackTemplateModal(template); break;
         case 'vest': openCreateVestTemplateModal(template); break;
         case 'weapon_module': openCreateModuleTemplateModal(template); break;
-        case 'magazine': openCreateMagazineTemplateModal(template); break;
-        case 'ammo': showNotification('Патроны — глобальные шаблоны только для просмотра'); break;
-        case 'melee_weapon': openCreateMeleeWeaponTemplateModal(template); break; // если будет модалка
-        default: showNotification('Редактирование не поддерживается');
+        case 'magazine':
+            if (template.attributes?.loadingTool || template.attributes?.loadingDevice) openOtherTemplateEditor(template);
+            else openCreateMagazineTemplateModal(template);
+            break;
+        case 'ammo': openCreateAmmoTemplateModal(template); break;
+        case 'consumable':
+        case 'material':
+        case 'crafting_material':
+            openCreateInventoryItemModal({...template, id: template.id + 1_000_000, source: 'local'});
+            break;
+        default: openOtherTemplateEditor(template);
     }
 };
 
@@ -3524,12 +4039,132 @@ function isStressManifestationEffect(effect) {
 
 const INSTANT_HEALTH_EFFECTS = new Set(['heal','radiation','pain','exhaustion','stress','intoxication','infection']);
 
+function radiationSicknessHint(profile) {
+    if (!profile) return '';
+    if (profile.immune) return 'Действует защита от лучевой болезни';
+    if (profile.death) return 'Смертельная доза';
+    const bleeding = {light: 'слабое', medium: 'среднее', severe: 'сильное'}[profile.bleeding_stage];
+    const details = [
+        profile.damage ? `−${profile.damage} ОЗ` : '',
+        bleeding ? `${bleeding} кровотечение ×${profile.bleeding_count}` : '',
+        profile.critical ? 'критическое состояние' : '',
+    ].filter(Boolean);
+    return details.length ? `Каждые ${profile.interval_minutes} мин на глобальной карте: ${details.join(', ')}` : '';
+}
+
+function renderHealthModifier(modifier, collection, index, labels) {
+    if (!modifier || typeof modifier !== 'object' || modifier.active === false
+        || (modifier.remaining != null && Number(modifier.remaining) <= 0)) return '';
+    const stat = modifier.stat?.replace(/_delta$/, '') || '';
+    const label = labels[stat] || (collection === 'bleedingModifiers' ? 'Кровотечение' : 'Модификатор');
+    const value = Number(modifier.value || 0);
+    const countsEvents = modifier.time_unit === 'movement'
+        || (!modifier.time_unit && ['turn_end','round_end','day_start','movement_end'].includes(modifier.tick));
+    const duration = effectDurationLabel(countsEvents ? {...modifier, remaining_seconds: null} : modifier);
+    const mark = stat.endsWith('_immunity') ? 'активно' : stat.endsWith('_multiplier') ? `×${value}` : `${value >= 0 ? '+' : ''}${value}`;
+    const rawSource = String(modifier.source || '').replace(/^consumable:/, '');
+    const templateId = rawSource.match(/^consumable-template:(\d+)$/)?.[1];
+    const source = modifier.note || (templateId
+        ? (allTemplatesCache || []).find(item => Number(item.id) === Number(templateId))?.name || 'Применение предмета'
+        : /[А-Яа-яЁё]/.test(rawSource) ? rawSource : '');
+    const context = [source, duration].filter(Boolean).join(' · ');
+    const summary = `<span class="sheet-modifier-name">${escapeHtml(label)} <strong>${escapeHtml(mark)}</strong></span>
+        ${context ? `<small>${escapeHtml(context)}</small>` : ''}`;
+    if (!window.isGM || !currentCharacterCanEdit) return `<div class="sheet-modifier-row">${summary}</div>`;
+    const unit = {second:'с', minute:'мин', hour:'ч', day:'дней', movement:'переходов'}[modifier.time_unit]
+        || {time_elapsed:'мин', hour_start:'ч', day_start:'дней', movement_end:'переходов', round_end:'раундов'}[modifier.tick]
+        || 'ходов';
+    return `
+        <details class="sheet-modifier-row" data-gm-modifier data-sheet-panel="modifier-${collection}-${index}" data-collection="${collection}" data-index="${index}">
+            <summary>${summary}<span class="sheet-modifier-edit">Изменить</span></summary>
+            <div class="health-modifier-editor">
+                <label>Значение <input class="form-control" type="number" step="any" required data-modifier-value value="${value}"></label>
+                <label>Осталось, ${unit} <input class="form-control" type="number" min="1" step="1" data-modifier-remaining value="${escapeHtml(modifier.remaining ?? '')}" placeholder="Без срока"></label>
+                <div>
+                    <button type="button" class="btn btn-sm btn-primary" data-modifier-operation="update">Сохранить</button>
+                    <button type="button" class="btn btn-sm btn-danger" data-modifier-operation="remove">Удалить</button>
+                </div>
+            </div>
+        </details>`;
+}
+
+async function changeHealthModifier(editor, button, data) {
+    if (!window.isGM || !currentCharacterCanEdit || button.disabled || medicalOperationInProgress) return;
+    const characterId = currentCharacterId;
+    const {collection, index} = editor.dataset;
+    const operation = button.dataset.modifierOperation;
+    const original = data.health?.combatMeta?.[collection]?.[index];
+    const changes = {};
+    if (operation === 'update') {
+        const value = editor.querySelector('[data-modifier-value]');
+        const remaining = editor.querySelector('[data-modifier-remaining]');
+        if (!value.reportValidity() || !remaining.reportValidity()) return;
+        if (value.valueAsNumber !== Number(original.value || 0)) changes.value = value.valueAsNumber;
+        const nextRemaining = remaining.value ? remaining.valueAsNumber : null;
+        if (nextRemaining !== (original.remaining == null ? null : Number(original.remaining))) changes.remaining = nextRemaining;
+        if (!Object.keys(changes).length) return;
+    }
+    button.disabled = true;
+    try {
+        if (autoSaveTimer) await forceSyncCharacter();
+        await Server.waitForCharacterSave(characterId);
+        if (characterId !== currentCharacterId) return;
+        if (sheetSaveBlocked || JSON.stringify(currentCharacterData.health?.combatMeta?.[collection]?.[index]) !== JSON.stringify(original)) {
+            throw new Error('Лист изменился. Откройте модификатор заново');
+        }
+        const result = await Server.editTemporaryModifier(currentLobbyId, characterId, {
+            collection, index: Number(index), operation, changes, character_revision: currentCharacterData._revision,
+        });
+        if (operation === 'remove') editor.open = false;
+        await queueRemoteSheetData(result.data, characterId);
+        showNotification(operation === 'remove' ? 'Модификатор удалён' : 'Модификатор сохранён', 'success');
+    } catch (error) {
+        showNotification(error.message || 'Не удалось изменить модификатор', 'system');
+    } finally {
+        button.disabled = false;
+    }
+}
+
+function renderHealthMeter(current, max, label) {
+    const capacity = Math.max(1, Number(max) || 1);
+    return `<meter class="sheet-health-meter" min="0" max="${capacity}" low="${capacity * .35}" high="${capacity * .7}" optimum="${capacity}" value="${Number(current) || 0}" aria-label="${label}"></meter>`;
+}
+
+function renderZoneInjuryIcons(effects) {
+    const bone = '<path d="M8 14 5 17a2.5 2.5 0 1 1-3-3 2.5 2.5 0 1 1 3-3l3-3m1 1 3-3a2.5 2.5 0 1 1 3-3 2.5 2.5 0 1 1 3 3l-3 3"/>';
+    const icons = {
+        bleeding: {path: '<path d="M10 2C8 6 4 9 4 13a6 6 0 0 0 12 0c0-4-4-7-6-11Z" fill="currentColor" stroke="none"/>', labels: []},
+        fracture: {path: `${bone}<path d="m8 8 4 1-3 3 3 1"/>`, labels: []},
+        fixed: {path: `${bone}<path d="m8 8 5 5m-6-3 4 4m-1-7 4 4"/>`, labels: []},
+        concussion: {path: '<path d="M9 3a6 6 0 0 0-6 6l-1 3h2v3a1 1 0 0 0 1 1h2v2h6v-4a6 6 0 0 0 2-4"/><path d="m15 1-3 5h4l-2 4 5-6h-4l1-3"/>', labels: []},
+    };
+    for (const effect of effects) {
+        const bleeding = getBleedingInfo(effect);
+        if (bleeding) icons.bleeding.labels.push(getBleedingEffectLabel(effect, bleeding) + ' кровотечение');
+        else if (effect.type === 'bleeding') icons.bleeding.labels.push(getEffectDisplayName(effect));
+        if (['fracture', 'fracture_unfixed'].includes(effect.type)) icons.fracture.labels.push('Незафиксированный перелом');
+        if (effect.type === 'fracture_fixed') icons.fixed.labels.push('Зафиксированный перелом');
+        if (effect.type === 'concussion') icons.concussion.labels.push('Контузия');
+    }
+    return Object.entries(icons).filter(([, icon]) => icon.labels.length).map(([kind, icon]) => {
+        const label = escapeHtml([...new Set(icon.labels)].join(' · '));
+        return `<span class="sheet-injury-icon" data-injury-icon="${kind}" tabindex="0" role="img" aria-label="${label}" data-sheet-tooltip="${label}">
+            <svg viewBox="0 0 20 20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">${icon.path}</svg>
+        </span>`;
+    }).join('');
+}
+
 function renderHealthTab(data, container = null) {
     const targetContainer = container || document.getElementById('sheet-tab-health');
     if (!targetContainer) return;
 
     const health = ensureHealthMaximums(data);
     syncHealthDerivedStatuses(health);
+    const prostheses = Object.entries(health.prostheses || {}).filter(([, slot]) => slot?.base);
+    const prosthesesOverview = prostheses.length ? `<div class="sheet-health-loadout">
+        <div><small>Протезы</small>${prostheses.map(([area, slot]) =>
+            `<span><strong>${escapeHtml(slot.base.name || 'Протез')}</strong> · ${escapeHtml(getEffectAreaLabel(area))}</span>`).join('')}</div>
+        </div>` : '';
     const zones = health.zones || {};
     const organs = health.organs || {};
     const bleeding = health.bleeding || {};
@@ -3543,33 +4178,45 @@ function renderHealthTab(data, container = null) {
 
     const bloodOptions = [
         { value: 'normal', label: 'Нормально' },
-        { value: 'light', label: 'Легкая кровопотеря' },
-        { value: 'medium', label: 'Средняя кровопотеря' },
-        { value: 'severe', label: 'Сильная кровопотеря' },
-        { value: 'critical', label: 'Критическая кровопотеря' },
-        { value: 'fatal', label: 'Смертельная кровопотеря' }
+        { value: 'light', label: 'Лёгкая' },
+        { value: 'medium', label: 'Средняя' },
+        { value: 'severe', label: 'Сильная' },
+        { value: 'critical', label: 'Критическая' },
+        { value: 'fatal', label: 'Смертельная' }
     ];
     const bloodSelect = bloodOptions.map(opt =>
         `<option value="${opt.value}" ${currentBlood === opt.value ? 'selected' : ''}>${opt.label}</option>`
     ).join('');
     const bloodTypeKnown = Boolean(health.combatMeta?.bloodTypeKnown);
     const bloodTypeValue = health.combatMeta?.bloodType;
+    const psyState = Number(health.psyState ?? health.psy_state) || 0;
     const directStatusChips = [
         { key: 'radiation', label: 'Радиация', value: health.radiation, color: '#d88f4b' },
         { key: 'intoxication', label: 'Опьянение', value: health.intoxication, color: '#9bb8ff' },
         { key: 'painLevel', label: 'Боль', value: health.painLevel, color: '#ff8a8a' },
         { key: 'stress', label: 'Стресс', value: health.stress, color: '#d4a5ff' },
-        { key: 'psyState', label: 'Пси-состояние', value: health.psyState ?? health.psy_state, color: '#72d6c9' },
         { key: 'exhaustion', label: 'Истощение', value: health.exhaustion, color: '#ffd67d' },
         { key: 'infection', label: 'Заражение', value: health.infection, color: '#86d48f' },
     ].filter(item => Number.isFinite(Number(item.value)) && Number(item.value) !== 0);
     const storedEffects = Array.isArray(health.effects) ? normalizeEffectList(health.effects) : [];
+    const activeEffects = storedEffects.filter(effect => effect.active !== false && (effect.remaining == null || Number(effect.remaining) > 0));
+    const vitalCondition = activeEffects.some(effect => effect.type === 'death') ? 'Мёртв'
+        : activeEffects.some(effect => effect.type === 'critical_condition') ? 'Критическое состояние' : '';
     const stressEffects = storedEffects
         .map((effect, index) => ({ effect, index }))
         .filter(({ effect }) => isStressManifestationEffect(effect) && effect?.active !== false);
-    const disabledZoneChips = Object.entries(zones)
-        .filter(([, zone]) => Number(zone?.max || 0) > 0 && Number(zone?.current) <= 0)
-        .map(([area]) => `Выбита зона: ${getEffectAreaLabel(area)}`);
+    const bodyZones = ['head', 'rightArm', 'chest', 'leftArm', 'rightLeg', 'abdomen', 'leftLeg'];
+    const bodyInjuries = Object.fromEntries(bodyZones.map(area => {
+        const effects = activeEffects.filter(effect => (effect.type === 'concussion' ? 'head' : effect.area) === area);
+        const status = effects.some(effect => effect.type === 'amputation') ? 'Утеряна'
+            : effects.some(effect => effect.type === 'mangled_limb') ? 'Искорёжена' : '';
+        return [area, {effects, status}];
+    }));
+    const disabledZoneChips = bodyZones.flatMap(area => {
+        const {status} = bodyInjuries[area];
+        const disabled = Number(zones[area]?.max || 0) > 0 && Number(zones[area]?.current) <= 0;
+        return status || disabled ? [`${getEffectAreaLabel(area)} · ${status || 'выбита'}`] : [];
+    });
     const needs = normalizeDailyNeeds(health.needs);
     health.needs = needs;
     const modifierLabels = {
@@ -3580,20 +4227,16 @@ function renderHealthTab(data, container = null) {
         darkness_shooting_immunity: 'Без помехи к стрельбе в темноте',
         action_points: 'ОД', organ_toughness_multiplier: 'Живучесть органов', rest_heal_multiplier: 'Лечение на отдыхе'
     };
-    const modifierChips = (health.combatMeta?.consumableModifiers || []).filter(modifier => modifier.active !== false && (modifier.remaining == null || Number(modifier.remaining) > 0)).map(modifier => {
-        const label = modifierLabels[modifier.stat] || 'Модификатор';
-        const value = Number(modifier.value || 0);
-        const duration = effectDurationLabel(modifier);
-        const remaining = duration ? ` · ${duration}` : '';
-        return `${label}: ${modifier.stat?.endsWith('_immunity') ? 'активно' : modifier.stat?.endsWith('_multiplier') ? `×${value}` : `${value >= 0 ? '+' : ''}${value}`}${remaining}`;
-    });
+    const modifierChips = ['consumableModifiers', 'bleedingModifiers'].flatMap(collection =>
+        (Array.isArray(health.combatMeta?.[collection]) ? health.combatMeta[collection] : []).map((modifier, index) =>
+            renderHealthModifier(modifier, collection, index, modifierLabels))).filter(Boolean);
+    const radiation = radiationSicknessHint(data._radiation_sickness);
     const visibleEffectChips = [...new Set([
         ...directStatusChips.map((item) => {
             const value = Number(item.value);
             return `${item.label}: ${value}`;
         }),
         ...disabledZoneChips,
-        ...modifierChips,
         ...(Number(health.combatMeta?.willShockBonus) ? [`Следующая проверка Воли против шока: ${Number(health.combatMeta.willShockBonus)>0?'+':''}${health.combatMeta.willShockBonus}`] : []),
         ...(health.combatMeta?.willShockAdvantage ? ['Следующая проверка Воли против шока: преимущество'] : []),
     ])];
@@ -3656,31 +4299,32 @@ function renderHealthTab(data, container = null) {
             </div>`;
     }).join('');
 
+    const healthStats = [
+        ['painLevel', 'Боль'], ['exhaustion', 'Истощение'], ['radiation', 'Радиация'], ['intoxication', 'Опьянение'],
+    ];
+    const statusReadings = visibleEffectChips.map(status => `<span class="health-modifier-chip"${status.startsWith('Радиация: ') && radiation ? ` title="${escapeHtml(radiation)}"` : ''}>${escapeHtml(status)}</span>`).join('');
+    const healthSummary = `<section class="sheet-health-modifiers">
+        <h4 data-widget-block="health-summary">${modifierChips.length ? 'Временные модификаторы' : 'Показатели и модификаторы'}</h4>
+        ${modifierChips.length ? `<div class="sheet-modifier-list">${modifierChips.join('')}</div>` : ''}
+        ${modifierChips.length && statusReadings
+            ? `<details class="sheet-profile-details" data-sheet-panel="health-other-readings"><summary>Другие показатели</summary><div class="sheet-status-readings">${statusReadings}</div></details>`
+            : statusReadings ? `<div class="sheet-status-readings">${statusReadings}</div>`
+            : modifierChips.length ? '' : '<span class="text-muted">Активных модификаторов нет</span>'}
+        </section>`;
     let html = `
         <div class="health-tab">
-            ${window.isGM ? '<div style="display:flex;justify-content:flex-end;margin-bottom:10px;"><button type="button" class="btn btn-sm btn-warning" onclick="healCharacterFully()">Вылечить персонажа</button></div>' : ''}
-            <div style="display:flex;align-items:center;gap:10px;margin-bottom:12px;flex-wrap:wrap;">
-                <button type="button" class="btn btn-sm btn-secondary" onclick="openCharacterSleepSetup()" ${currentCharacterCanEdit ? '' : 'disabled'}>Сон · выбрать место</button>
-                <span style="font-size:12px;opacity:.8;">${escapeHtml(({none:'Без удобств · 0% ОЗ',bed:'Кровать · 50% ОЗ',tent:'Палатка · 50% ОЗ',sleeping_bag:'Спальный мешок · 37,5% ОЗ'})[health.combatMeta?.sleepMode] || 'Без удобств · 0% ОЗ')}</span>
-            </div>
-            <div class="health-vitals-grid">
-                <div class="health-field health-field-pool">
-                    <label>Общий пул ОЗ</label>
+            <div class="health-vitals-grid${psyState ? ' has-psy-state' : ''}">
+                <div class="health-field health-field-pool"${vitalCondition ? ' data-health-alert' : ''}>
+                    <span class="sheet-health-caption">Общий запас здоровья</span>
+                    ${vitalCondition ? `<strong class="sheet-health-condition">${vitalCondition}</strong>` : ''}
                     <div class="health-pool-inputs">
-                        <input type="number" min="0" class="form-control" name="health.current" value="${Number(health.current || 0)}">
+                        <input type="number" min="0" class="form-control" name="health.current" value="${Number(health.current || 0)}" aria-label="Текущие ОЗ">
                         <span>/</span>
-                        <input type="number" min="1" class="form-control" name="health.max" value="${Number(health.max || 700)}">
+                        <input type="number" min="1" class="form-control" name="health.max" value="${Number(health.max || 700)}" aria-label="Максимальные ОЗ">
                     </div>
+                    ${renderHealthMeter(health.current, health.max, 'Общий запас здоровья')}
                 </div>
-                <div class="health-field health-field-blood">
-                    <label>Кровь</label>
-                    <select class="form-control" name="health.blood">${bloodSelect}</select>
-                </div>
-                <div class="health-field health-field-blood-type">
-                    <label>Группа крови</label>
-                    <div class="health-readonly-value">${bloodTypeKnown ? formatBloodType(bloodTypeValue) : 'Неизвестна'}</div>
-                </div>
-                <div class="health-field">
+                <div class="health-field sheet-vital"${Number(health.stress) ? ' data-health-alert' : ''}>
                     <label>Стресс</label>
                     <div class="health-stress-controls">
                         ${window.isGM ? '<button type="button" class="btn btn-sm btn-secondary" onclick="adjustCharacterStress(-1)" title="Снизить стресс на 1" aria-label="Снизить стресс">−</button>' : ''}
@@ -3688,24 +4332,29 @@ function renderHealthTab(data, container = null) {
                         ${window.isGM ? '<button type="button" class="btn btn-sm btn-secondary" onclick="adjustCharacterStress(1)" title="Повысить стресс на 1" aria-label="Повысить стресс">+</button>' : ''}
                     </div>
                 </div>
-                <div class="health-field">
-                    <label>Ур. боли</label>
-                    <input type="number" class="form-control" name="health.painLevel" value="${health.painLevel || 0}">
+                ${healthStats.map(([key, label]) => `
+                    <div class="health-field sheet-vital"${Number(health[key]) ? ' data-health-alert' : ''}>
+                        <label for="sheet-vital-${key}">${label}</label>
+                        <input type="number" step="any" class="form-control" id="sheet-vital-${key}" name="health.${key}" value="${health[key] || 0}"${key === 'intoxication' ? ' min="0"' : ''}>
+                    </div>`).join('')}
+                ${psyState ? `<div class="health-field sheet-vital sheet-psy-state" data-health-alert>
+                    <label for="sheet-psy-state">Пси-состояние</label>
+                    <output class="health-readonly-value" id="sheet-psy-state" data-widget-readout="health.psyState" data-widget-label="Пси-состояние">${psyState.toLocaleString('ru-RU')}</output>
+                </div>` : ''}
+                <div class="health-field health-field-blood">
+                    <label for="sheet-vital-blood">Кровопотеря</label>
+                    <select class="form-control" id="sheet-vital-blood" name="health.blood">${bloodSelect}</select>
                 </div>
-                <div class="health-field">
-                    <label>Истощение</label>
-                    <input type="number" class="form-control" name="health.exhaustion" value="${health.exhaustion || 0}">
+                <div class="health-field health-field-blood-type">
+                    <label>Группа крови</label>
+                    <div class="health-readonly-value">${bloodTypeKnown ? formatBloodType(bloodTypeValue) : 'Не определена'}</div>
                 </div>
-                <div class="health-field">
-                    <label>Радиация</label>
-                    <input type="number" class="form-control" name="health.radiation" value="${health.radiation || 0}">
-                </div>
-                <div class="health-field">
+                <div class="health-field sheet-health-temperature">
                     <label>Температура</label>
                     <output class="health-readonly-value" aria-label="Температура">${Number(health.temperature).toLocaleString('ru-RU')} °C</output>
                 </div>
                 <div class="health-needs-panel">
-                    ${[['mealsToday','Еда сегодня'],['drinksToday','Вода сегодня']].map(([key,label])=>`
+                    ${[['mealsToday','Еда'],['drinksToday','Вода']].map(([key,label])=>`
                         <div class="health-field health-need-field">
                             <label>${label}</label>
                             <div class="health-need-controls">
@@ -3716,6 +4365,41 @@ function renderHealthTab(data, container = null) {
                         </div>`).join('')}
                 </div>
             </div>
+            <div class="sheet-health-actions">
+                <button type="button" class="btn btn-sm btn-secondary" onclick="openCharacterSleepSetup()" ${currentCharacterCanEdit ? '' : 'disabled'}>Настроить сон</button>
+                ${health.combatMeta?.sleepMode && health.combatMeta.sleepMode !== 'none' ? `<span>${escapeHtml(({bed:'Кровать · 50% ОЗ',tent:'Палатка · 50% ОЗ',sleeping_bag:'Спальный мешок · 37,5% ОЗ'})[health.combatMeta.sleepMode] || '')}</span>` : ''}
+                ${window.isGM ? '<button type="button" class="btn btn-sm btn-warning" onclick="healCharacterFully()">Вылечить персонажа</button>' : ''}
+            </div>
+            ${modifierChips.length ? healthSummary : ''}
+            <section class="sheet-body">
+                <h4>Зоны тела</h4>
+                <div class="sheet-body-grid">
+                    ${bodyZones.map(key => {
+                        const area = getEffectAreaLabel(key);
+                        const label = area[0].toUpperCase() + area.slice(1);
+                        const current = zones[key]?.current ?? 0;
+                        const max = zones[key]?.max || 100;
+                        const {effects, status: limbInjury} = bodyInjuries[key];
+                        const icons = renderZoneInjuryIcons(effects);
+                        const disabled = Boolean(limbInjury) || Number(current) <= 0;
+                        return `<div class="zone-item-vertical sheet-zone" data-body-zone="${key}"${disabled ? ' data-health-alert' : ''}${limbInjury ? ' data-limb-injury="true"' : ''}>
+                            <div class="zone-label">${label} <small class="sheet-zone-disabled"${disabled ? '' : ' hidden'}>${limbInjury || 'Выбита'}</small></div>
+                            <div class="sheet-zone-line">
+                                <div class="zone-fields">
+                                    <input type="number" class="number-input" name="health.zones.${key}.current" value="${current}" aria-label="${label}, текущие ОЗ">
+                                    <span class="slash">/</span>
+                                    <input type="number" class="number-input" name="health.zones.${key}.max" value="${max}" aria-label="${label}, максимальные ОЗ">
+                                </div>
+                                ${icons ? `<div class="sheet-zone-injuries">${icons}</div>` : ''}
+                            </div>
+                            ${renderHealthMeter(current, max, label)}
+                        </div>`;
+                    }).join('')}
+                </div>
+                ${prosthesesOverview}
+            </section>
+            <details class="health-compact-panel sheet-health-details" data-sheet-panel="health-details" ${bleedingEffects.length || Number(health.infection) > 0 || addictionRecords.length || stressEffects.length ? 'open' : ''}>
+            <summary>Медицинские подробности</summary>
             <details class="health-compact-panel health-blood-check" data-sheet-panel="blood-check">
                 <summary>
                     <span>Проверка кровопотери</span>
@@ -3739,7 +4423,7 @@ function renderHealthTab(data, container = null) {
                 <div class="health-infection-fields">
                     <div class="health-field">
                         <label>Текущее заражение</label>
-                        <input type="number" min="0" max="100" class="form-control" name="health.infection" value="${health.infection || 0}">
+                        <input type="number" min="0" max="100" step="any" class="form-control" name="health.infection" value="${health.infection || 0}">
                     </div>
                     <div class="health-field">
                         <label>Нарастание в сутки</label>
@@ -3747,12 +4431,7 @@ function renderHealthTab(data, container = null) {
                     </div>
                 </div>
             </details>
-            <div style="margin: 0 0 14px 0; padding: 10px 12px; border-radius: 12px; background: rgba(255,255,255,0.04); border: 1px solid rgba(255,255,255,0.06);">
-                <div data-widget-block="health-summary" style="font-size: 12px; opacity: 0.78; margin-bottom: 8px;">Показатели и модификаторы</div>
-                <div style="display:flex; flex-wrap:wrap; gap:8px;">
-                    ${visibleEffectChips.length ? visibleEffectChips.map((text) => `<span style="display:inline-flex; align-items:center; gap:6px; padding:5px 10px; border-radius:999px; background:rgba(255,255,255,0.07); border:1px solid rgba(255,255,255,0.08); font-size:12px;">${escapeHtml(text)}</span>`).join('') : '<span style="opacity:0.7; font-size:12px;">Числовых изменений нет; состояния показаны ниже</span>'}
-                </div>
-            </div>
+            ${modifierChips.length ? '' : healthSummary}
             <details class="health-compact-panel" data-sheet-panel="addictions" ${addictionRecords.length || addictionProtectionLabel ? 'open' : ''}>
                 <summary><span>Зависимости</span><strong>${addictionRecords.length}</strong></summary>
                 <div style="display:grid;gap:7px;padding-top:8px;">
@@ -3765,70 +4444,6 @@ function renderHealthTab(data, container = null) {
                     <summary><span>\u042d\u0444\u0444\u0435\u043a\u0442\u044b \u0441\u0442\u0440\u0435\u0441\u0441\u0430</span><strong>${stressEffects.length}</strong></summary>
                     <div style="display:grid;gap:7px;padding-top:8px;">${stressEffectsHtml}</div>
                 </details>` : ''}
-            <hr>
-            <h4>Зоны тела</h4>
-            <div style="display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 10px; margin-bottom: 15px;">
-                <div></div>
-                <div class="zone-item-vertical">
-                    <div class="zone-label">Голова</div>
-                    <div class="zone-fields">
-                        <input type="number" class="number-input" name="health.zones.head.current" value="${(zones.head || {}).current || 0}" placeholder="Тек">
-                        <span class="slash">/</span>
-                        <input type="number" class="number-input" name="health.zones.head.max" value="${(zones.head || {}).max || 100}" placeholder="Макс">
-                    </div>
-                </div>
-                <div></div>
-
-                <div class="zone-item-vertical">
-                    <div class="zone-label">Правая рука</div>
-                    <div class="zone-fields">
-                        <input type="number" class="number-input" name="health.zones.rightArm.current" value="${(zones.rightArm || {}).current || 0}">
-                        <span class="slash">/</span>
-                        <input type="number" class="number-input" name="health.zones.rightArm.max" value="${(zones.rightArm || {}).max || 100}">
-                    </div>
-                </div>
-                <div class="zone-item-vertical">
-                    <div class="zone-label">Грудь</div>
-                    <div class="zone-fields">
-                        <input type="number" class="number-input" name="health.zones.chest.current" value="${(zones.chest || {}).current || 0}">
-                        <span class="slash">/</span>
-                        <input type="number" class="number-input" name="health.zones.chest.max" value="${(zones.chest || {}).max || 100}">
-                    </div>
-                </div>
-                <div class="zone-item-vertical">
-                    <div class="zone-label">Левая рука</div>
-                    <div class="zone-fields">
-                        <input type="number" class="number-input" name="health.zones.leftArm.current" value="${(zones.leftArm || {}).current || 0}">
-                        <span class="slash">/</span>
-                        <input type="number" class="number-input" name="health.zones.leftArm.max" value="${(zones.leftArm || {}).max || 100}">
-                    </div>
-                </div>
-
-                <div class="zone-item-vertical">
-                    <div class="zone-label">Правая нога</div>
-                    <div class="zone-fields">
-                        <input type="number" class="number-input" name="health.zones.rightLeg.current" value="${(zones.rightLeg || {}).current || 0}">
-                        <span class="slash">/</span>
-                        <input type="number" class="number-input" name="health.zones.rightLeg.max" value="${(zones.rightLeg || {}).max || 100}">
-                    </div>
-                </div>
-                <div class="zone-item-vertical">
-                    <div class="zone-label">Живот</div>
-                    <div class="zone-fields">
-                        <input type="number" class="number-input" name="health.zones.abdomen.current" value="${(zones.abdomen || {}).current || 0}">
-                        <span class="slash">/</span>
-                        <input type="number" class="number-input" name="health.zones.abdomen.max" value="${(zones.abdomen || {}).max || 100}">
-                    </div>
-                </div>
-                <div class="zone-item-vertical">
-                    <div class="zone-label">Левая нога</div>
-                    <div class="zone-fields">
-                        <input type="number" class="number-input" name="health.zones.leftLeg.current" value="${(zones.leftLeg || {}).current || 0}">
-                        <span class="slash">/</span>
-                        <input type="number" class="number-input" name="health.zones.leftLeg.max" value="${(zones.leftLeg || {}).max || 100}">
-                    </div>
-                </div>
-            </div>
             <details class="health-compact-panel" data-sheet-panel="organs">
                 <summary><span>Органы</span></summary>
                 <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:8px;padding-top:8px;">
@@ -3849,10 +4464,26 @@ function renderHealthTab(data, container = null) {
                         </div>`).join('')}
                 </div>
             </details>
+            </details>
     `;
 
     const effects = normalizeEffectList(Array.isArray(health.effects) ? health.effects : []);
     const effectTypeOptions = getEffectTypeOptions();
+    const effectTypeGroups = [
+        ['instant', 'Разовые изменения'], ['status', 'Состояния'], ['injury', 'Травмы'],
+        ['critical', 'Критические состояния'], ['sense', 'Зрение и слух'], ['disease', 'Заболевания'],
+        ['medical', 'Лечение и препараты'], ['mental', 'Психика'], ['need', 'Потребности'],
+    ];
+    const renderEffectOption = (option, selected) =>
+        `<option value="${option.value}" ${option.value === selected ? 'selected' : ''}>${escapeHtml(option.label)}</option>`;
+    const renderEffectOptions = selected => [
+        ...(selected === 'generic' ? [renderEffectOption(effectTypeOptions.find(option => option.value === 'generic'), selected)] : []),
+        ...effectTypeGroups.map(([group, title]) => {
+            const options = effectTypeOptions.filter(option =>
+                (INSTANT_HEALTH_EFFECTS.has(option.value) ? 'instant' : option.group) === group);
+            return options.length ? `<optgroup label="${title}">${options.map(option => renderEffectOption(option, selected)).join('')}</optgroup>` : '';
+        }),
+    ].join('');
     const effectSourceLabels = {
         combat_damage: 'получение урона',
         disabled_body_zone: 'ОЗ части тела опустились до 0',
@@ -3863,7 +4494,11 @@ function renderHealthTab(data, container = null) {
         zero_skull_health: 'ОЗ черепа опустились до 0',
         hit_disabled_vital_zone: 'повторное попадание в выбитую жизненно важную зону',
         maximum_pain: 'уровень боли достиг 10',
+        maximum_exhaustion: 'истощение достигло 6',
+        critical_exhaustion: 'получена 1 единица истощения в критическом состоянии',
         fracture: 'перелом',
+        psy_strike: 'Пси-удар Псионика',
+        psyionik: 'атака Псионика',
         direct: 'служебное описание действия предмета',
     };
     const effectRuleDescriptions = {
@@ -3917,6 +4552,8 @@ function renderHealthTab(data, container = null) {
         } else if (effect.type === 'tourniquet') {
             const area = tourniquetArea(effect);
             details.push('Кровотечения этой конечности перекрыты, пока жгут наложен.');
+            const seconds = Math.max(0, 3600 - Number(effect.applied_seconds || 0));
+            details.push(`До порога некроза: ${formatTreatmentWindow(seconds)} игрового времени.`);
             if (area.endsWith('leg')) details.push('Штраф к перемещению: 2.');
             if (area.endsWith('arm')) details.push('Помеха при бросках.');
         } else if (INSTANT_HEALTH_EFFECTS.has(effect.type)) {
@@ -3931,6 +4568,8 @@ function renderHealthTab(data, container = null) {
                     ? 'Окно восстановления органа истекло.'
                     : `Возможно вылечить ещё: ${formatTreatmentWindow(effect.treatment_window_seconds)}.`,
             );
+        } else if (effect.type === 'necrosis') {
+            details.push('Если конечность ещё на месте при истечении срока, персонаж погибнет.');
         } else if (effect.note) {
             details.push(effect.note);
         } else if (effectRuleDescriptions[effect.type]) {
@@ -3938,7 +4577,7 @@ function renderHealthTab(data, container = null) {
         }
         if (effect.type.startsWith('bleeding')) {
             const info = getBleedingInfo(effect);
-            if (info) details.push(bleedingIsSuppressed(effect, tourniquetAreas)
+            if (info) details.push(bleedingIsSuppressed(effect, tourniquetAreas, health.combatMeta?.manualBleedingPressure?.area)
                 ? 'Кровотечение перекрыто.'
                 : 'Учитывается при проверке кровопотери.');
         }
@@ -4063,8 +4702,8 @@ function renderHealthTab(data, container = null) {
                 ${source ? `<div class="health-effect-source">Источник · ${escapeHtml(source)}</div>` : ''}
                 ${INSTANT_HEALTH_EFFECTS.has(selectedType) && currentCharacterCanEdit ? `<button type="button" data-sheet-control class="btn btn-sm" onclick="applyManualNumericEffect(${index},this)">Применить разово</button>` : ''}
                 <details class="health-effect-editor" data-sheet-panel="effect-editor-${effect.id || index}" ${isCustomOrUnknown && effect.name === 'Пользовательский эффект' ? 'open' : ''}><summary>Изменить эффект</summary><div class="health-effect-fields">
-                <label>Тип<select class="form-control" name="health.effects.${index}.type" style="width:100%;" ${managedDisabled}>
-                    ${effectTypeOptions.map(opt => `<option value="${opt.value}" ${opt.value === selectedType ? 'selected' : ''}>${escapeHtml(opt.label)}</option>`).join('')}
+                <label class="health-effect-type">Тип<select class="form-control" name="health.effects.${index}.type" ${managedDisabled}>
+                    ${renderEffectOptions(selectedType)}
                 </select>
                 </label><label>Область<select class="form-control" name="health.effects.${index}.area" style="width:100%;" ${managedDisabled}>
                     ${[
@@ -4080,15 +4719,15 @@ function renderHealthTab(data, container = null) {
                         ['spine', 'Позвоночник'], ['internalOrgan', 'Внутренний орган']
                     ].map(([key, label]) => `<option value="${key}" ${key === (effect.area || '') ? 'selected' : ''}>${label}</option>`).join('')}
                 </select>
-                </label><label>Значение<input type="number" class="form-control number-input" name="health.effects.${index}.value" value="${value}" step="any" ${managedDisabled}></label>
+                </label><label>${instant ? 'Изменить на' : isCustomOrUnknown ? 'Величина для описания' : 'Величина'}<input type="number" class="form-control number-input" name="health.effects.${index}.value" value="${value}" step="any" ${managedDisabled}></label>
                 ${hasRemaining ? `<label>Осталось${effect.time_unit ? ` (${({hour:'ч',minute:'мин',second:'с'})[effect.time_unit] || 'ед.'})` : effect.tick === 'round_end' ? ' (раундов)' : effect.tick === 'turn_end' ? ' (ходов)' : ''}<input type="text" class="form-control number-input" name="health.effects.${index}.remaining" value="${escapeHtml(remaining)}" placeholder="Бессрочно" data-nullable-number="true" ${managedDisabled}></label>` : '<div></div>'}
                 ${INSTANT_HEALTH_EFFECTS.has(selectedType) ? '' : `<label>Срок уменьшается<select class="form-control" name="health.effects.${index}.tick" ${managedDisabled}>
                     ${[['manual','Только вручную'],['turn_end','В конце хода'],['round_end','В конце раунда'],['time_elapsed','По времени, минуты'],['hour_start','По времени, часы'],['day_start','В начале суток'],['movement_end','После перехода']].map(([key,text])=>`<option value="${key}" ${effect.tick === key ? 'selected' : ''}>${text}</option>`).join('')}
                 </select></label>`}
                 ${selectedType === 'fracture_unfixed' ? `<button type="button" class="btn btn-sm btn-warning" onclick="rebreakUnfixedFracture(${index})" title="Сломать повторно и лечить как обычный перелом">↻</button>` : ''}
-                ${isManagedEffect ? '<span title="Системный эффект">⌁</span>' : `<button type="button" class="btn btn-sm btn-danger" onclick="removeEffect(${index})">${selectedType === 'tourniquet' ? 'Снять жгут' : '×'}</button>`}
-                ${isCustomOrUnknown ? `<input class="form-control" name="health.effects.${index}.name" value="${escapeHtml(visibleName)}" placeholder="Название эффекта" style="grid-column:1/-1;">` : ''}
-                ${isCustomOrUnknown ? `<label style="grid-column:1/-1;">Описание<textarea class="form-control" name="health.effects.${index}.note" rows="2" placeholder="Что меняет этот эффект">${escapeHtml(effect.note || '')}</textarea></label>` : ''}
+                ${isManagedEffect ? '<span title="Системный эффект">⌁</span>' : `<button type="button" class="btn btn-sm btn-danger" onclick="removeEffect(${index})" aria-label="${selectedType === 'tourniquet' ? 'Снять жгут' : 'Удалить эффект'}">${selectedType === 'tourniquet' ? 'Снять жгут' : '×'}</button>`}
+                ${isCustomOrUnknown ? `<label class="health-effect-full">Название<input class="form-control" name="health.effects.${index}.name" value="${escapeHtml(visibleName)}"></label>` : ''}
+                ${isCustomOrUnknown ? `<label class="health-effect-full">Описание<textarea class="form-control" name="health.effects.${index}.note" rows="2" placeholder="Что означает этот эффект">${escapeHtml(effect.note || '')}</textarea></label>` : ''}
                 </div></details>
                 ${fractureStatus ? `<div class="text-muted" style="grid-column:1/-1;font-size:12px;">${escapeHtml(fractureStatus)}</div>` : ''}
             </div>
@@ -4098,6 +4737,7 @@ function renderHealthTab(data, container = null) {
     html += `
         <section data-widget-block="effects"><h4>Эффекты</h4>
         <div id="effects-container">
+            <p data-nvg-blindness hidden><strong>Слепота 100</strong> · Фонарь светит в объектив ПНВ</p>
             ${effectsHtml}
         </div>
         <div style="display:flex; flex-wrap:wrap; gap:8px; margin-top:8px;">
@@ -4109,6 +4749,10 @@ function renderHealthTab(data, container = null) {
     `;
 
     targetContainer.innerHTML = html;
+    refreshNightVisionBlindness(targetContainer);
+    targetContainer.querySelectorAll('[data-modifier-operation]').forEach(button => {
+        button.addEventListener('click', () => changeHealthModifier(button.closest('[data-gm-modifier]'), button, data));
+    });
     if(backgroundIs(data,'Крепкий орешек')||health.combatMeta?.toughNut){
         const state=health.combatMeta?.toughNut||{uses:1,minimumPain:0};
         targetContainer.insertAdjacentHTML('afterbegin',`<section class="health-section"><h4>Крепкий орешек</h4><label>Оставшиеся спасения <input type="number" min="0" max="100" class="form-control" name="health.combatMeta.toughNut.uses" value="${Number(state.uses)||0}" ${window.isGM?'':'disabled'}></label><p>Постоянный минимум боли: ${Number(state.minimumPain)||0}. Запас пополняет ГМ; минимум боли от пополнения не сбрасывается.</p></section>`);
@@ -4347,6 +4991,40 @@ window.endStressEffect = function(index) {
 };
 
 // ========== 4. ВКЛАДКА "НАВЫКИ" ==========
+function skillLevelModifierText(data, path) {
+    const modifier = Math.floor((getSkillEffectiveValue(data, path) - 10) / 2);
+    return modifier > 0 ? `+${modifier}` : String(modifier);
+}
+
+function getEquipmentCharismaBonus(data) {
+    const equipment = data?.equipment || {};
+    const integrated = getIntegratedHelmetProfile(equipment.armor);
+    let total = 0;
+    for (const key of ['glasses', 'gloves', 'ring', 'necklace', 'earrings',
+        'bracelet1', 'bracelet2', 'helmet', 'gasMask', 'mask']) {
+        const item = equipment[key];
+        if (key === 'helmet' && integrated && (!item || item.integratedWithArmor)) {
+            total -= integrated.charismaPenalty;
+            continue;
+        }
+        if (!item || typeof item !== 'object') continue;
+        let raw = item.charismaBonus ?? item.charisma_bonus ?? item.attributes?.charisma_bonus ?? 0;
+        if (key === 'helmet' && typeof raw === 'string' && raw.includes('/')) {
+            raw = raw.split('/').at(-1).trim().replace(',', '.');
+        }
+        let bonus = Number(raw) || 0;
+        if (key === 'glasses' && traitCount(data, 'Сварщик') && (item.attributes?.welding_glasses
+            || ['очки сварщика', 'сварочные защитные очки'].includes(item.name?.trim().toLowerCase()))) bonus = 1;
+        const gearStat = (stat, base) => (item.installedModules || []).reduce(
+            (value, module) => module && typeof module === 'object' ? modificationStat(module, stat, value) : value,
+            modificationStat(item, stat, base),
+        );
+        if (bonus < 0) bonus = -Math.max(0, gearStat('charisma_penalty', -bonus));
+        total += bonus + gearStat('charisma', 0);
+    }
+    return Number(total.toFixed(6));
+}
+
 async function renderSkillsTab(data) {
     const container = document.getElementById('sheet-tab-skills');
     const skills = data.skills ||= {};
@@ -4379,49 +5057,50 @@ async function renderSkillsTab(data) {
     ];
 
     function renderSkillRow(label, base, bonus, xp, path) {
-        const required = getRequiredXp(base);
+        const modifier = skillLevelModifierText(data, path);
         const transientBonus = (path==='physical.strength'&&getExoskeletonPowerProfile(data).powered?8:0)
             + getConsumableStatValue(data, path.split('.').at(-1))
             + artifactSkillBonus(data._artifact_profile, path)
+            + (path === 'social.charisma' ? getEquipmentCharismaBonus(data) : 0)
             + (path === 'physical.will' ? willLevelModifier(data) : 0)
             +(backgroundIs(data,'Пожарный')&&data.health?.combatMeta?.firefighterNearby&&['physical.strength','physical.agility'].includes(path)?2:0);
         return `
-            <div style="display: flex; align-items: center; gap: 3px; margin-bottom: 5px; flex-wrap: wrap;">
-                <span style="width: 125px; word-break: break-word; line-height: 1.3;" onclick="window.rollSkill('${path}', '${label}')" title="${label}">${label}</span>
-                <input type="number" class="form-control number-input" name="skills.${path}.base" value="${base}" style="width: 55px;">
-                <span>+</span>
-                <input type="number" class="form-control number-input" name="skills.${path}.bonus" value="${Number(bonus || 0) + transientBonus}" data-transient-bonus="${transientBonus}" style="width: 55px;">
-                <span data-skill-progress="${path}" style="font-size: 0.7rem;">Опыт: ${xp}/${required}</span>
-                <button type="button" class="btn btn-sm btn-secondary" data-skill-increase="${path}" ${Number(base) >= 20 ? 'hidden' : ''} onclick="addSkillXpFromPoints('${path}')" style="padding: 2px 4px; font-size: 0.7rem;" title="Взять 1 свободное очко навыка">➕</button>
-                <span style="cursor: pointer; font-size: 1.1em;" onclick="window.rollSkill('${path}', '${label}')">🎲</span>
+            <div class="sheet-skill-row">
+                <button type="button" class="sheet-skill-roll" onclick="window.rollSkill('${path}', '${label}')" title="Бросок · ${label}">${label}
+                    <svg class="sheet-skill-die" viewBox="0 0 20 20" aria-hidden="true" focusable="false">
+                        <rect x="2" y="2" width="16" height="16" rx="3" fill="none" stroke="currentColor" stroke-width="1.5"/>
+                        <path d="M6 6h.01M14 6h.01M10 10h.01M6 14h.01M14 14h.01" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"/>
+                    </svg>
+                </button>
+                <input type="number" class="form-control number-input" name="skills.${path}.base" value="${base}" aria-label="${label} · значение">
+                <input type="number" step="any" class="form-control number-input" name="skills.${path}.bonus" value="${Number(bonus || 0) + transientBonus}" data-transient-bonus="${transientBonus}" aria-label="${label} · бонус" title="Временный бонус ${transientBonus >= 0 ? '+' : ''}${transientBonus}">
+                <span data-skill-modifier="${path}" data-modifier-sign="${Math.sign(Number(modifier))}" title="Модификатор от значения навыка">${modifier}</span>
+                <span data-skill-progress="${path}" aria-label="Опыт">${skillProgressText(base, xp)}</span>
+                <button type="button" class="btn btn-sm btn-secondary sheet-skill-plus" data-skill-increase="${path}" ${Number(base) >= 20 ? 'hidden' : ''} onclick="addSkillXpFromPoints('${path}')" title="Использовать 1 свободное очко навыка" aria-label="${label} · использовать 1 свободное очко навыка">+</button>
             </div>
         `;
     }
 
-    let html = `
-        <div style="display: grid; grid-template-columns: repeat(4, minmax(320px, 1fr)); gap: 20px; margin-bottom: 20px;">
-            <div>
-                <h4>Физические</h4>
-                ${physicalSkills.map(s => {
-                    const skillObj = physical[s.key] ||= { base: 5, bonus: 0, xp: 0 };
-                    return renderSkillRow(s.label, skillObj.base, skillObj.bonus, skillObj.xp || 0, `physical.${s.key}`);
+    const groups = [
+        ['Физические', 'physical', physical, physicalSkills],
+        ['Социальные', 'social', social, socialSkills],
+        ['Прочие', 'other', other, otherSkills],
+    ];
+    const html = `
+        <div class="sheet-card sheet-skills-toolbar">
+            <label>Свободные очки навыков <input type="number" class="form-control number-input" name="skills.skillPoints" value="${skills.skillPoints ?? 30}"></label>
+            ${window.isGM?'<button type="button" class="btn btn-secondary" onclick="openSessionReward()">Награждение опытом</button>':''}
+        </div>
+        <div class="sheet-skills-grid">
+            ${groups.map(([heading,key,values,entries]) => `<section class="sheet-card sheet-skill-group" data-skill-group="${key}">
+                <h4>${heading}</h4>
+                <div class="sheet-skill-row sheet-skill-heading" aria-hidden="true"><span>Навык</span><span>Знач.</span><span>Бонус</span><span>Мод.</span><span>Опыт</span></div>
+                ${entries.map(({key: skillKey,label}) => {
+                    const skill = values[skillKey] ||= {base:5,bonus:0,xp:0};
+                    return renderSkillRow(label, skill.base, skill.bonus, skill.xp || 0, `${key}.${skillKey}`);
                 }).join('')}
-            </div>
-            <div>
-                <h4>Социальные</h4>
-                ${socialSkills.map(s => {
-                    const skillObj = social[s.key] ||= { base: 5, bonus: 0, xp: 0 };
-                    return renderSkillRow(s.label, skillObj.base, skillObj.bonus, skillObj.xp || 0, `social.${s.key}`);
-                }).join('')}
-            </div>
-            <div>
-                <h4>Прочие</h4>
-                ${otherSkills.map(s => {
-                    const skillObj = other[s.key] ||= { base: 5, bonus: 0, xp: 0 };
-                    return renderSkillRow(s.label, skillObj.base, skillObj.bonus, skillObj.xp || 0, `other.${s.key}`);
-                }).join('')}
-            </div>
-            <div>
+            </section>`).join('')}
+            <section class="sheet-card sheet-weapon-skills" data-skill-group="weapons">
                 <h4>Владение оружием</h4>
                 ${(() => {
                     const levelOptions = [
@@ -4451,33 +5130,31 @@ async function renderSkillsTab(data) {
                         const level = current.level;
                         const xp = current.xp || 0;
                         const required = getRequiredXpForWeapon(level);
-                        const progressDisplay = required > 0 ? `${xp}/${required}` : 'максимум';
+                        const progressDisplay = required > 0 ? `${xp}/${required}` : 'макс.';
                         const canAdd = level !== 'professional';
                         specHtml += `
-                            <div style="display: flex; align-items: center; gap: 5px; margin-bottom: 5px; flex-wrap: wrap;">
-                                <span style="width: 115px;">${label}</span>
-                                <select name="skills.specialized.${key}.level" class="form-control" style="width: 100px;" onchange="setWeaponLevel('${key}', this.value)">
+                            <div class="sheet-weapon-skill-row">
+                                <span>${label}</span>
+                                <select name="skills.specialized.${key}.level" class="form-control" aria-label="${label} · владение" onchange="setWeaponLevel('${key}', this.value)">
                                     ${levelOptions.map(opt => `<option value="${opt.value}" ${level === opt.value ? 'selected' : ''}>${opt.label}</option>`).join('')}
                                 </select>
-                                <span style="font-size: 0.7rem;">Прогресс: ${progressDisplay}</span>
-                                ${canAdd ? `<button type="button" class="btn btn-sm btn-secondary" onclick="addWeaponXp('${key}')" style="padding: 2px 4px; font-size: 0.7rem;" title="Добавить прогресс за сражение">➕</button>` : ''}
+                                <span class="sheet-weapon-progress">${progressDisplay}</span>
+                                ${canAdd ? `<button type="button" class="btn btn-sm btn-secondary sheet-skill-plus" onclick="addWeaponXp('${key}')" title="Добавить прогресс за сражение" aria-label="${label} · добавить прогресс за сражение">+</button>` : ''}
                             </div>
                         `;
                     }
                     return specHtml;
                 })()}
-            </div>
+            </section>
         </div>
-        <hr>
-        <div style="display: flex; gap: 15px;">
-            <div><label>Очки навыков</label><input type="number" class="form-control number-input" name="skills.skillPoints" value="${skills.skillPoints ?? 30}"></div>
-            <div><label>Специализации</label><input type="number" class="form-control number-input" name="skills.specializations" value="${skills.specializations ?? 10}"></div>
-        </div>
-        ${window.isGM?'<button type="button" class="btn btn-secondary" onclick="openSessionReward()">Награждение опытом</button>':''}
-        <h4>Особые черты</h4>
-        <div id="special-traits-container"></div>
-        <button type="button" class="btn btn-sm" onclick="addSpecialTrait()" ${data.creation?.completed&&!window.isGM?'disabled':''}>+ Добавить</button>
-        ${window.isGM ? `<button type="button" class="btn btn-sm btn-secondary" onclick="openCreateSpecialTraitTemplateModal()">➕ Создать кастом</button>` : ''}
+            <section class="sheet-card sheet-traits">
+                <h4>Особые черты</h4>
+                <div id="special-traits-container"></div>
+                <div class="sheet-overview-actions">
+                    <button type="button" class="btn btn-sm btn-secondary" onclick="addSpecialTrait()" ${data.creation?.completed&&!window.isGM?'disabled':''}>+ Добавить особую черту</button>
+                    ${window.isGM ? `<button type="button" class="btn btn-sm btn-secondary" onclick="openCreateSpecialTraitTemplateModal()">Создать шаблон черты</button>` : ''}
+                </div>
+            </section>
     `;
 
     container.innerHTML = html;
@@ -4493,6 +5170,24 @@ async function renderSkillsTab(data) {
     if (document.getElementById('special-traits-container') !== traitsRoot) return;
     renderSpecialTraits(data.features?.specialTraits || [], specialTraitTemplates);
     applySheetEditPermissions(container);
+}
+
+function renderTraitEffect(value) {
+    const modifier = /^([\p{L}\p{Zs},()]+)\s+([+−-])\d+(?:[.,]\d+)?%?\.?$/u;
+    const positive = [], negative = [], narrative = [];
+    for (const line of String(value ?? '').split(/\r?\n/u)) {
+        const text = ruleText(line);
+        if (!text) continue;
+        const clauses = text.split(/(?<=[\d%]),\s+(?=[А-ЯЁ])/u);
+        if (!clauses.every(part => modifier.test(part))) {
+            narrative.push(text);
+            continue;
+        }
+        for (const part of clauses) (modifier.exec(part)[2] === '+' ? positive : negative).push(part);
+    }
+    return [...positive.map(text => `<div class="sheet-trait-bonus">${escapeHtml(text)}</div>`),
+        ...negative.map(text => `<div class="sheet-trait-penalty">${escapeHtml(text)}</div>`),
+        ...(narrative.length ? [escapeHtml(narrative.join('\n'))] : [])].join('');
 }
 
 function renderSpecialTraits(traits, templates) {
@@ -4511,11 +5206,14 @@ function renderSpecialTraits(traits, templates) {
         const limit = template?.attributes?.maxCount;
         const metadata = [cost != null && `Стоимость: ${cost}`, limit && `Не более ${limit}`].filter(Boolean).join(' · ');
         const choices = Object.values(trait.choices || {}).join(' · ');
+        const templateEffect = template?.attributes?.effect;
+        const effect = ruleText(trait.effect) === ruleText(templateEffect)
+            ? templateEffect : (trait.effect ?? templateEffect);
         const row = document.createElement('div');
         row.className = 'trait-item';
         row.innerHTML = `
             ${name ? `<div><strong>${escapeHtml(name)}</strong>${metadata ? `<small>${escapeHtml(metadata)}</small>` : ''}</div>
-                <div class="trait-item-effect">${escapeHtml(ruleText(trait.effect ?? template?.attributes?.effect))}
+                <div class="trait-item-effect">${renderTraitEffect(effect)}
                     ${choices ? `<small>${escapeHtml(choices)}</small>` : ''}</div>`
                 : `<select class="form-control" aria-label="Особая черта">
                     <option value="">Выберите особую черту</option>
@@ -4633,15 +5331,29 @@ window.saveSpecialTraitTemplate = async function() {
 };
 
 // ========== 5. ВКЛАДКА "ЭКИПИРОВКА" ==========
+function openEquipmentPanels(container) {
+    return new Set([...container.querySelectorAll('details[data-equipment-panel][open]')]
+        .map(panel => panel.dataset.equipmentStateKey || panel.dataset.equipmentPanel));
+}
+
+function rememberEquipmentView() {
+    const container = document.getElementById('sheet-tab-equipment');
+    if (currentCharacterId != null && container?.querySelector('.equipment-workspace')) {
+        equipmentViews.set(String(currentCharacterId), {
+            panel: equipmentActivePanel, openPanels: openEquipmentPanels(container),
+        });
+    }
+}
+
 async function renderEquipmentTab(data, { focusWeaponIndex = null } = {}) {
     const renderVersion = ++equipmentRenderVersion;
     const container = document.getElementById('sheet-tab-equipment');
     if (!container) return;
-    const restoreWeaponPanels = Boolean(container.querySelector('.loadout-weapon-details'));
-    equipmentOpenPanels = new Set(
-        [...container.querySelectorAll('details[data-equipment-panel][open]')]
-            .map(panel => panel.dataset.equipmentPanel)
-    );
+    const existingWorkspace = container.querySelector('.equipment-workspace');
+    const savedView = equipmentViews.get(String(currentCharacterId));
+    const restoreWeaponPanels = Boolean(existingWorkspace || savedView);
+    equipmentOpenPanels = existingWorkspace ? openEquipmentPanels(container) : savedView?.openPanels || new Set();
+    if (!existingWorkspace) equipmentActivePanel = savedView?.panel || 'weapons';
 
     const eq = data.equipment || {};
     const gloveTemplate = getInventoryItemTemplate(eq.gloves);
@@ -4789,7 +5501,7 @@ async function renderEquipmentTab(data, { focusWeaponIndex = null } = {}) {
                         </div>
                         <div class="field-group field-number"><label>Штраф Точности</label><input type="number" class="number-input form-control" name="equipment.helmet.accuracyPenalty" value="${helmet.accuracyPenalty || 0}"></div>
                         <div class="field-group field-number field-ergonomics-penalty"><label>Штраф Эргономики</label><input type="number" class="number-input form-control" name="equipment.helmet.ergonomicsPenalty" value="${helmet.ergonomicsPenalty || 0}"></div>
-                        <div class="field-group field-number"><label>Бонус Харизмы</label><input type="number" class="number-input form-control" name="equipment.helmet.charismaBonus" value="${helmet.charismaBonus || 0}"></div>
+                        <div class="field-group field-number"><label>Бонус Харизмы</label><input type="number" step="0.1" class="number-input form-control" name="equipment.helmet.charismaBonus" value="${helmet.charismaBonus || 0}"></div>
                         <div class="field-group field-number field-movement-penalty"><label>Штраф перемещения</label><input type="number" class="number-input form-control" name="equipment.helmet.movementPenalty" value="${helmet.movementPenalty || 0}"></div>
                     </div>
                 </div>
@@ -4803,9 +5515,13 @@ async function renderEquipmentTab(data, { focusWeaponIndex = null } = {}) {
                         ${(() => {
                             const template = helmetTemplates.find(t => t.id == helmet.templateId);
                             if (helmet.integratedWithArmor) return '<div style="grid-column:span 2;">Голова</div>';
-                            if (!template?.attributes?.protection_zones?.length) return '<span style="color:#aaa; grid-column: span 2;">Не указаны</span>';
+                            const zones = helmet.attributes?.protection_zones ?? template?.attributes?.protection_zones;
+                            if (!Array.isArray(zones) || !zones.length) return '<span style="color:#aaa; grid-column: span 2;">Не указаны</span>';
                             const zoneNames = { crown: 'Темя', back: 'Затылок', ears: 'Уши', face: 'Забрало' };
-                            return template.attributes.protection_zones.map(z => `<div>${zoneNames[z] || z}</div>`).join('');
+                            const faceLost = helmetFaceProtectionLost(helmet);
+                            return zones.map(zone => zone === 'face' && faceLost
+                                ? '<div class="loadout-zone-lost">Забрало утрачено до ремонта</div>'
+                                : `<div>${escapeHtml(zoneNames[zone] || zone)}</div>`).join('');
                         })()}
                     </div>
                 </div>
@@ -4817,7 +5533,7 @@ async function renderEquipmentTab(data, { focusWeaponIndex = null } = {}) {
                 </div>
             ` : ''}
             ${helmet.templateId || helmet.name || helmet.model ? `<div class="modifications-block">
-                ${canModifyHelmet ? modificationMapButton(['equipment',helmet.integratedWithArmor?'armor':'helmet']) : ''}
+                ${canModifyHelmet || helmet.integratedWithArmor ? modificationMapButton(['equipment','helmet']) : ''}
                 <div id="helmet-modifications-container">${renderHelmetModifications(helmet.modifications, groupedHelmetMods)}</div>
             </div>` : ''}
         </div>
@@ -4841,6 +5557,7 @@ async function renderEquipmentTab(data, { focusWeaponIndex = null } = {}) {
                             <label>Прочность</label>
                             <input type="number" class="number-input form-control" name="equipment.gasMask.durability" value="${gasMask.durability || 0}">
                         </div>
+                        ${gasMask.templateId || gasMask.name ? `<p class="equipment-care-status">Противогаз нельзя чинить. Пули и ближний бой: −10 прочности; аномалии: −1.</p>` : ''}
                         <div class="field-group field-number"><label>Штраф Точности</label><input type="number" class="number-input form-control" name="equipment.gasMask.accuracyPenalty" value="${gasMask.accuracyPenalty || 0}"></div>
                         <div class="field-group field-number field-ergonomics-penalty"><label>Штраф Эргономики</label><input type="number" class="number-input form-control" name="equipment.gasMask.ergonomicsPenalty" value="${gasMask.ergonomicsPenalty || 0}"></div>
                         <div class="field-group field-number"><label>Бонус Харизмы</label><input type="number" class="number-input form-control" name="equipment.gasMask.charismaBonus" value="${gasMask.charismaBonus || 0}"></div>
@@ -4989,23 +5706,21 @@ async function renderEquipmentTab(data, { focusWeaponIndex = null } = {}) {
         </div>
 
         <!-- Детектор аномалий -->
-        <div class="equipment-group" data-equipment-group="detector">
+        <div class="equipment-group equipment-device-list" data-equipment-group="detector">
             <div class="equipment-row">
                 <div class="equipment-main-block">
                     <div class="block-header">
-                        <h4>Детектор аномалий</h4>
+                        <h4>${escapeHtml(eq.detector?.name || 'Детектор аномалий')}</h4>
                         ${eq.detector?.templateId ? `<button type="button" class="btn btn-sm btn-danger" onclick="unequipDetector()">Снять</button>` : ''}
                     </div>
-                    <div class="fields-container">
-                        <div class="field-group field-name">
-                            <label>Название</label>
-                            <strong>${escapeHtml(eq.detector?.name || 'Не надет')}</strong>
-                        </div>
+                    <div class="equipment-device-status">${escapeHtml(detectorStatus(eq.detector, data))}</div>
+                    ${eq.detector ? `<details class="equipment-item-details" data-equipment-panel="detector-specs" ${equipmentOpenPanels.has('detector-specs') ? 'open' : ''}>
+                        <summary>Характеристики</summary>
                         <div class="field-group field-number">
                             <label>Базовый бонус</label>
                             <input type="number" class="number-input form-control" name="equipment.detector.bonus" value="${eq.detector?.bonus || 0}">
                         </div>
-                    </div>
+                    </details>` : ''}
                 </div>
             </div>
             ${eq.detector ? renderSlotsUniversal(eq.detector, ['equipment', 'detector']) : ''}
@@ -5025,7 +5740,7 @@ async function renderEquipmentTab(data, { focusWeaponIndex = null } = {}) {
                     <div style="display: flex; flex-direction: column; gap: 5px;">
                         ${eq.headphones ? `
                             <div><strong>${escapeHtml(eq.headphones.name)}</strong></div>
-                            <div><label>Коэф. оглушения</label> <input type="number" class="form-control number-input" name="equipment.headphones.deafeningCoef" value="${eq.headphones.deafeningCoef || 0}" step="0.1" style="width: 100%; min-width: 180px;"></div>
+                            <div><label>Получаемое оглушение, % от обычного</label> <input type="number" data-percent-factor="true" class="form-control number-input" name="equipment.headphones.deafeningCoef" value="${toPercentInput(eq.headphones.deafeningCoef ?? 1)}" step="any" min="0" style="width: 100%; min-width: 180px;"></div>
                             <div><label>Поглощение шума</label> <input type="number" class="form-control number-input" name="equipment.headphones.noiseAbsorption" value="${eq.headphones.noiseAbsorption || 0}" style="width: 100%; min-width: 180px;"></div>
                             <div><label>Бонус внимания (слух)</label> <input type="number" class="form-control number-input" name="equipment.headphones.awarenessBonus" value="${eq.headphones.awarenessBonus || 0}" style="width: 100%; min-width: 180px;"></div>
                         ` : '<em>Не надеты</em>'}
@@ -5041,7 +5756,7 @@ async function renderEquipmentTab(data, { focusWeaponIndex = null } = {}) {
                         ${eq.glasses ? `
                             <div><strong>${escapeHtml(eq.glasses.name)}</strong></div>
                             <div><label>Бонус харизмы</label> <input type="number" class="form-control number-input" name="equipment.glasses.charismaBonus" value="${eq.glasses.charismaBonus || 0}" step="0.1" style="width: 100%; min-width: 180px;"></div>
-                            <div><label>Защита от ослепления</label> <input type="number" class="form-control number-input" name="equipment.glasses.flashProtection" value="${eq.glasses.flashProtection || 1}" step="0.05" style="width: 100%; min-width: 180px;"></div>
+                            <div><label>Сила ослепления, % от обычной</label> <input type="number" data-percent-factor="true" class="form-control number-input" name="equipment.glasses.flashProtection" value="${toPercentInput(eq.glasses.flashProtection ?? 1)}" step="any" min="0" style="width: 100%; min-width: 180px;"></div>
                             <div><label>Физ. защита глаз (%)</label> <input type="number" class="form-control number-input" name="equipment.glasses.eyePhysicalProtection" value="${eq.glasses.eyePhysicalProtection || 0}" style="width: 100%; min-width: 180px;"></div>
                         ` : '<em>Не надеты</em>'}
                     </div>
@@ -5198,6 +5913,82 @@ function disposeEquipmentAppearancePreview() {
     equipmentAppearancePreview = null;
 }
 
+function renderEmblemControls() {
+    return `<details class="character-appearance__emblems">
+        <summary>Эмблемы группировок</summary>
+        ${Object.entries(EMBLEM_PLACEMENTS).map(([slot,label]) => `<div data-emblem-placement="${slot}">
+            <label class="character-appearance__field"><span>${label}</span>
+                <select class="form-control" data-emblem-group aria-label="${label}"${currentCharacterCanEdit ? '' : ' disabled'}></select>
+            </label>
+            ${currentCharacterCanEdit ? `<label class="character-appearance__upload btn btn-sm btn-secondary">
+                <span>Загрузить PNG</span><input type="file" data-emblem-png accept="image/png,.png" aria-label="PNG · ${label}">
+            </label>` : ''}
+        </div>`).join('')}
+    </details>`;
+}
+
+function bindEmblemControls(panel, characterId, lobbyId) {
+    const rows = [...panel.querySelectorAll('[data-emblem-placement]')];
+    const emblemData = () => normalizeEmblems(currentCharacterData?.appearance?.emblems);
+    const stillOpen = () => panel.isConnected && currentCharacterId === characterId && currentLobbyId === lobbyId;
+    let groups = PRESET_EMBLEMS;
+    function fill() {
+        const entries = emblemData();
+        for (const row of rows) {
+            const entry = entries[row.dataset.emblemPlacement];
+            const selected = entry?.png ? 'png' : entry?.group ? 'group:' + entry.group : '';
+            const names = [...new Set([...groups, ...(entry?.group ? [entry.group] : [])])];
+            const select = row.querySelector('[data-emblem-group]');
+            select.replaceChildren(new Option('Без эмблемы',''),
+                ...names.map(name=>new Option(name,'group:' + name)));
+            if (entry?.png) select.add(new Option('Загруженный PNG','png'));
+            select.value = selected;
+        }
+    }
+    function save(slot, entry) {
+        const appearance = currentCharacterData.appearance ??= {};
+        const selected = emblemData();
+        if (entry) selected[slot] = entry;
+        else delete selected[slot];
+        appearance.emblems = selected;
+        scheduleAutoSave(200);
+        fill();
+        syncEquipmentAppearancePanel();
+    }
+    for (const row of rows) {
+        const slot = row.dataset.emblemPlacement;
+        const selector = row.querySelector('[data-emblem-group]');
+        selector.onchange = () => {
+            if (!currentCharacterCanEdit || !stillOpen() || selector.value === 'png') return;
+            save(slot,selector.value ? {group:selector.value.slice(6)} : null);
+        };
+        const upload = row.querySelector('[data-emblem-png]');
+        if (!upload) continue;
+        upload.onchange = async () => {
+            const file = upload.files?.[0];
+            upload.value = '';
+            if (!file || !currentCharacterCanEdit || !stillOpen()) return;
+            upload.disabled = true;
+            selector.disabled = true;
+            try {
+                const png = await prepareEmblemPng(file);
+                if (stillOpen()) save(slot,{png});
+            } catch (error) {
+                if (stillOpen()) showNotification(error.message || 'Не удалось прочитать PNG','system');
+            } finally {
+                upload.disabled = selector.disabled = !currentCharacterCanEdit;
+            }
+        };
+    }
+    fill();
+    panel.refreshEmblems = fill;
+    void Server.getFactionEmblems(lobbyId).then(({groups: names})=>{
+        if (!stillOpen()) return;
+        groups = names;
+        fill();
+    }).catch(()=>{});
+}
+
 function syncEquipmentAppearancePanel() {
     const panel = document.querySelector('#sheet-tab-equipment.active [data-character-appearance]');
     if (!panel || equipmentActivePanel !== 'appearance') {
@@ -5211,15 +6002,36 @@ function syncEquipmentAppearancePanel() {
     syncCharacterAppearanceControls(panel);
     const host = panel.querySelector('[data-character-appearance-preview]');
     if (!host) return;
-    const normalized = normalizeCharacterAppearance({ ...appearance, gear: characterEquipmentVisuals(currentCharacterData?.equipment) });
-    if (equipmentAppearancePreview) equipmentAppearancePreview.update(normalized);
-    else equipmentAppearancePreview = mountCharacterAppearancePreview(host, normalized);
+    const data = currentCharacterData;
+    const normalized = normalizeCharacterAppearance({
+        ...appearance, gear: characterEquipmentVisuals(data?.equipment),
+        emblems: data?.appearance?.emblems,
+        belt: beltPouchAppearance(data?.equipment?.belt),
+        vest: vestAppearance(data?.equipment, getInventoryItemTemplate(data?.equipment?.vest)),
+    });
+    const devices = { ...characterNightVisionPreviewDevices(data?.equipment?.helmet), ...appearanceLights.get(data)?.devices };
+    if (equipmentAppearancePreview) equipmentAppearancePreview.update(normalized, devices);
+    else equipmentAppearancePreview = mountCharacterAppearancePreview(host, normalized, devices);
+    if (!data || appearanceLights.has(data)) return;
+    const preview = {};
+    appearanceLights.set(data, preview);
+    void Server.getPortableLights(currentCharacterId).then(({lights}) => {
+        preview.devices = Object.fromEntries(lights.filter(light => light.head_visual).map(light => [
+            light.head_visual,
+            light.binding?.on && light.mount_available && !light.blocked_reason && light.uses_left > 0 ? '#ffe5b5' : null,
+        ]));
+        if (data === currentCharacterData && host.isConnected && equipmentActivePanel === 'appearance') syncEquipmentAppearancePanel();
+    }).catch(() => appearanceLights.delete(data));
 }
 
 function syncCharacterAppearanceControls(panel, equipment = currentCharacterData?.equipment) {
     const value = name => panel.querySelector(`[name="appearance.${name}"]`)?.value;
     const gear = characterEquipmentVisuals(equipment);
+    const hasNvg = Object.keys(characterNightVisionPreviewDevices(equipment?.helmet)).length > 0;
     const visibility = {
+        armorColor: Boolean(armorModel(gear)),
+        nvgPosition: hasNvg,
+        visorPosition: !hasNvg && characterGearHasLiftableVisor(gear),
         hairColor: value('hair') === 'short',
         sweaterColor: value('top') === 'sweater',
         leatherCoatColor: value('top') === 'leather_coat',
@@ -5227,7 +6039,8 @@ function syncCharacterAppearanceControls(panel, equipment = currentCharacterData
         jeansColor: value('bottom') === 'jeans',
         tacticalColor: value('bottom') === 'tactical',
         huntingColor: value('bottom') === 'hunting',
-        ...Object.fromEntries(Object.entries(GEAR_COLOR_FIELDS).map(([model, [key]]) => [key, gear.includes(model)])),
+        ...Object.fromEntries(Object.entries(GEAR_COLOR_FIELDS).map(([model, [key, , , models = [model]]]) =>
+            [key, models.some(option => gear.includes(option))])),
     };
     for (const [name, visible] of Object.entries(visibility)) {
         const field = panel.querySelector(`[data-appearance-dependent="${name}"]`);
@@ -5262,33 +6075,154 @@ function equipmentModule(item, slotType) {
     ));
 }
 
-function equipmentStatusLines(equipment, helmetTemplates, gasMaskTemplates) {
-    const lines = [];
-    const supportsFilter = (item, templates) => Boolean(
-        hasFilterSlot(item)
-        || (item?.attributes?.slots || []).some(slot => slot?.type === 'filter')
-        || templates.find(template => template.id == item?.templateId)?.attributes?.slots?.some(slot => slot?.type === 'filter')
-    );
-    const filterOwner = [equipment.gasMask, equipment.helmet]
-        .find((item, index) => item?.templateId && supportsFilter(item, index === 0 ? gasMaskTemplates : helmetTemplates));
-    if (filterOwner) {
-        const filter = equipmentModule(filterOwner, 'filter');
-        lines.push(filter
-            ? `Фильтр: ${filter.durability ?? filter.attributes?.durability ?? 0}/${filter.maxDurability ?? filter.attributes?.max_durability ?? '?'} (${filterOwner.name || 'противогаз'})`
-            : 'Фильтр: не установлен');
+function detectorStatus(item, data) {
+    if (!item?.templateId && !item?.name) return 'Не надет';
+    if (item.electronicsState?.burned) return 'Прибор сгорел';
+    const blocked = data._artifact_profile?.blocked_devices;
+    if (blocked?.detector?.length || blocked?.electronics?.length) return 'Подавлен артефактом';
+    const battery = equipmentModule(item, 'battery');
+    if (battery) return `Заряд ${battery.attributes?.power ?? battery.power ?? 0}%`;
+    if (getItemSlots(item).some(slot => slot.type === 'battery')) return 'Нет батарейки';
+    if (item.attributes?.isActive === false) return 'Выключен';
+    if (item.attributes?.avoidance_chance != null) return `Шанс избежать аномалии: ${item.attributes.avoidance_chance}`;
+    return 'Готов к работе';
+}
+
+function protectionCondition(item, key) {
+    if (!item?.templateId && !item?.name && !item?.integratedWithArmor) return key === 'armor' ? 'Не надета' : 'Не надет';
+    if (key === 'gasMask' && (item.protectionDisabled || Number(item.durability) <= 0)) return 'Сломан';
+    if (item.protectionDisabled || Number(item.stage) === 5) return 'Сломано';
+    if (key === 'gasMask') return item.durability == null ? '' : `Прочность ${item.durability}/${item.maxDurability ?? item.durability}`;
+    return ['Целое', 'Немного повреждено', 'Повреждено', 'Сильно повреждено'][Math.max(0, (Number(item.stage) || 1) - 1)] || '';
+}
+
+function organizeProtectionGroup(group, key, item) {
+    if (!group) return;
+    const row = group.querySelector(':scope > .equipment-row');
+    const fields = row?.querySelector('.fields-container');
+    if (!fields) return;
+    const equipped = Boolean(item?.templateId || item?.name || item?.integratedWithArmor);
+    const overview = document.createElement('div');
+    overview.className = 'equipment-protection-overview';
+    if (helmetFaceProtectionLost(item)) overview.innerHTML = '<span class="loadout-zone-lost">Забрало утрачено до ремонта</span>';
+    const actions = document.createElement('div');
+    actions.className = 'equipment-protection-actions';
+    const originalHeader = row.querySelector('.equipment-main-block > .block-header');
+    for (const child of [...(originalHeader?.children || [])]) {
+        if (child.matches('.equipment-care-status') || child.querySelector('button')) actions.append(child);
     }
-    if (equipment.detector?.templateId) {
-        const battery = equipmentModule(equipment.detector, 'battery');
-        lines.push(battery
-            ? `Детектор: заряд ${battery.attributes?.power ?? battery.power ?? '?'}%`
-            : 'Детектор: батарея не установлена');
+    originalHeader?.remove();
+    for (const action of fields.querySelectorAll(':scope > button, :scope > .equipment-care-status')) actions.append(action);
+    const removeItem = actions.querySelector('.btn-danger');
+    if (removeItem && key === 'gasMask') removeItem.textContent = 'Снять противогаз';
+    fields.querySelector('.field-name')?.remove();
+    const modifications = group.querySelector(':scope > .modifications-block');
+    const modificationButton = modifications?.querySelector(':scope > [data-modification-target]');
+    if (modificationButton) actions.prepend(modificationButton);
+    if (modifications && !modifications.textContent.trim()) modifications.hidden = true;
+    if (actions.childElementCount) overview.append(actions);
+    const statsHeading = row.querySelector('.equipment-protection-block h5');
+    if (statsHeading) statsHeading.textContent = 'Базовая защита';
+
+    const details = document.createElement('details');
+    details.className = 'equipment-item-details';
+    details.dataset.equipmentPanel = `${key}-specs`;
+    details.open = equipmentOpenPanels.has(details.dataset.equipmentPanel);
+    const summary = document.createElement('summary');
+    summary.textContent = key === 'gasMask' ? 'Характеристики' : 'Характеристики и зоны защиты';
+    details.append(summary, row);
+    if (!equipped && !window.isGM) details.hidden = true;
+    const controls = document.createElement('div');
+    controls.className = 'equipment-protection-controls';
+    controls.append(details, overview);
+    group.append(controls);
+}
+
+const radiationPercent = new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 2 });
+
+function protectionRadiationSummary(data) {
+    const profile = data._radiation_protection;
+    if (!profile) return '';
+    const sources = { ...profile.sources };
+    const combat = window.locationCombatState;
+    if (profile.combat_bonus && combat?.status === 'active' && combat.characters?.some(character =>
+        Number(character.character_id) === Number(currentCharacterId)
+        && combat.turn_order?.includes(character.location_character_id))) {
+        sources.combat = profile.combat_bonus;
     }
-    if (getExoskeletonPowerProfile({ equipment }).isExoskeleton) {
-        const battery = equipmentModule(equipment.armor, 'exoskeleton_battery');
-        const days = Number(battery?.attributes?.remaining_days) || 0;
-        lines.push(battery ? `Экзоскелет: ${days > 0 ? `${days} сут. заряда` : 'аккумулятор разряжен'}` : 'Экзоскелет: аккумулятор не установлен');
+    const total = Math.max(0, Object.values(sources).reduce((sum, value) => sum + value, 0));
+    const labels = { armor: 'Броня', helmet: 'Шлем', gasMask: 'Противогаз',
+        artifacts: 'Артефакты', gloves: 'Перчатки', combat: 'Стойкий' };
+    const breakdown = Object.entries(labels).filter(([key]) => sources[key])
+        .map(([key, label]) => `<span>${label} <b>${radiationPercent.format(sources[key])}%</b></span>`);
+    return `<div class="equipment-radiation-total">
+        <div class="equipment-radiation-value">Действующая радиозащита <strong>${radiationPercent.format(total)}%</strong></div>
+        ${breakdown.length ? `<div class="equipment-radiation-breakdown">${breakdown.join('')}</div>` : ''}
+    </div>`;
+}
+
+function protectionStageProgress(item, key) {
+    if (key === 'gasMask') {
+        const state = gasMaskRepairState(item || {}, getInventoryItemTemplate(item) || {});
+        const current = Number(state?.durability), maximum = Number(state?.maximum);
+        if (!state || state.durability == null || !Number.isFinite(current)) return '';
+        if (!(maximum > 0)) return `<span class="equipment-stage-progress"><small>Прочность ${current}</small></span>`;
+        return `<span class="equipment-stage-progress"><meter min="0" max="${maximum}" value="${Math.max(0, Math.min(current, maximum))}"
+            aria-label="Прочность противогаза"></meter><small>${current}/${maximum}</small></span>`;
     }
-    return lines;
+    const remaining = Number(item?.currentStageDurability);
+    const capacity = Number(item?.stageDurability);
+    if (key === 'gasMask' || !Number.isFinite(remaining) || !(capacity > 0)) return '';
+    return `<span class="equipment-stage-progress"><meter min="0" max="${capacity}" value="${Math.max(0, Math.min(remaining, capacity))}"
+        aria-label="Прочность текущей стадии"></meter><small>${remaining}/${capacity}</small></span>`;
+}
+
+function advanceArmorStageOnEmpty(item) {
+    const stage = Math.max(1, Math.min(5, parseInt(item.stage, 10) || 1));
+    if (Number(item.currentStageDurability) !== 0 || stage === 5) return false;
+    item.stage = stage + 1;
+    item.currentStageDurability = item.stage < 5 ? item.stageDurability : 0;
+    if (item.stage === 3 && !item.stage3DamageType) item.stage3DamageType = 'physical';
+    return true;
+}
+
+function refreshEditedProtection(key, { advanceStage = false } = {}) {
+    const item = currentCharacterData.equipment?.[key];
+    if (!item) return;
+    const root = document.getElementById('sheet-tab-equipment');
+    const section = root?.querySelector(`.loadout-protection-details[data-equipment-panel="${key}"]`);
+    if (key !== 'gasMask') {
+        item.stageDurability = calculateStageDurability(item.durability || 0, item.material || 'Текстиль');
+        if (advanceStage && advanceArmorStageOnEmpty(item)) {
+            for (const field of ['stage', 'currentStageDurability']) {
+                const control = section?.querySelector(`[name="equipment.${key}.${field}"]`);
+                if (control) setRemoteControlValue(control, item[field]);
+            }
+        }
+        item.condition = ['1. Целая', '2. Немного повреждена', '3. Повреждена', '4. Сильно повреждена', '5. Поломана'][Number(item.stage || 1) - 1];
+        const maximum = section?.querySelector('.field-stage-durability-max input');
+        if (maximum) maximum.value = maximum.defaultValue = String(item.stageDurability);
+    }
+    const progress = section?.querySelector('summary .equipment-stage-progress');
+    const progressHtml = protectionStageProgress(item, key);
+    if (progress) progress.outerHTML = progressHtml;
+    else if (progressHtml) section?.querySelector('summary .equipment-protection-status')?.insertAdjacentHTML('afterbegin', progressHtml);
+    const condition = section?.querySelector('summary .equipment-protection-state:not(.needs-repair)')
+        || section?.querySelector('summary .equipment-protection-state:last-child');
+    if (condition) {
+        const text = protectionCondition(item, key);
+        condition.textContent = text;
+        condition.classList.toggle('needs-repair', Boolean(item.protectionDisabled || Number(item.stage) >= 3 || text === 'Сломан'));
+    }
+    const tooltip = root?.querySelector(`[data-equipment-open="${key}"] .loadout-slot-tooltip`);
+    if (tooltip) tooltip.innerHTML = buildItemTooltipHtml(getInventoryItemTemplate(item), item);
+    const integratedHelmet = currentCharacterData.equipment?.helmet;
+    if (key === 'armor' && integratedHelmet?.integratedWithArmor) {
+        for (const field of ['durability', 'stage', 'condition', 'stageDurability', 'currentStageDurability', 'material', 'stage3DamageType']) {
+            integratedHelmet[field] = item[field];
+        }
+        refreshEditedProtection('helmet');
+    }
 }
 
 function equipmentSlotMetrics(item, kind, template = null) {
@@ -5448,31 +6382,101 @@ function renderEquipmentFigure(equipment, armorTemplates, helmetTemplates, gasMa
     </div>`;
 }
 
-function equipmentHandsContents(data) {
-    const meta = data.health?.combatMeta || {};
-    const weapons = data.weapons || [];
+function equipmentHandsLayout(data) {
     const actor = window.isLocationActive && window.locationCombatState?.characters?.find(
         entry => Number(entry.character_id) === Number(currentCharacterId));
-    const primary = weapons[actor ? actor.drawn_weapon_index : data.activeWeaponIndex];
-    const secondary = actor ? weapons[actor.secondary_weapon_index] : weapons.find(
-        weapon => meta.secondaryWeaponId != null && weapon.id === meta.secondaryWeaponId);
-    const left = meta.weaponPrimaryHand === 'left';
-    const grip = actor?.weapon_grip_hands ?? meta.weaponGripHands;
-    const rows = [];
-    if (primary) rows.push([secondary || grip === 1 ? left ? 'Левая рука' : 'Правая рука' : 'Обе руки',primary.name]);
-    if (secondary) rows.push([left ? 'Правая рука' : 'Левая рука',secondary.name]);
-    const held = data.inventory?.held || [];
-    for (const item of held) rows.push(['В руке',item.name]);
-    const heldIds = new Set(held.map(item => item.id));
-    for (const id of [meta.heldPda?.id, meta.pdaDynamo?.id,
-        ...(meta.portableLights || []).filter(binding => binding.mount === 'hand').map(binding => binding.id)]) {
-        if (id == null || heldIds.has(id)) continue;
-        const item = findInventoryItemById(data,id)?.item;
-        if (item) { rows.push(['В руке',item.name]); heldIds.add(id); }
+    if (Array.isArray(actor?.hand_layout) && Number(actor.hands_revision) >= Number(data._revision)) return actor.hand_layout;
+    return Array.isArray(data._hand_layout) ? data._hand_layout : null;
+}
+
+function equipmentHandsContents(data) {
+    const entries = equipmentHandsLayout(data);
+    if (!entries) return '<span>Состояние рук загружается</span>';
+    const actor = window.isLocationActive && window.locationCombatState?.characters?.find(
+        entry => Number(entry.character_id) === Number(currentCharacterId));
+    const inCombat = Boolean(actor && window.locationCombatState?.status === 'active');
+    const canStow = currentCharacterCanEdit && (!inCombat
+        || Number(window.locationCombatState.current_character?.character_id) === Number(actor.character_id));
+    const label = sides => sides.includes('left') && sides.includes('right') ? 'Обе руки'
+        : sides.includes('left') ? 'Левая рука' : 'Правая рука';
+    const rows = entries.map((entry, index) => {
+        const movable = !['reservation', 'unavailable'].includes(entry.kind);
+        const price = inCombat && entry.kind !== 'weapon' ? ' · 1 ОД' : '';
+        const quantity = Number(entry.quantity) > 1 ? ` ×${escapeHtml(String(entry.quantity))}` : '';
+        const uses = Number.isFinite(entry.uses) ? `<small> · Осталось применений: ${entry.uses}${Number.isFinite(entry.max_uses) ? `/${entry.max_uses}` : ''}</small>` : '';
+        const control = movable && currentCharacterCanEdit ? `<button type="button" class="btn btn-sm btn-secondary"
+            data-held-item-id="${escapeHtml(entry.id || '')}" data-held-hand="${entry.sides[0]}"
+            onclick="operateHands({operation:this.dataset.heldItemId?'stow':'release',item_id:this.dataset.heldItemId||undefined,hand:this.dataset.heldHand})"
+            ${canStow ? '' : 'disabled'}>Убрать${entry.kind === 'heldPda' ? ' КПК' : ''}${price}</button>` : '';
+        return `<span class="equipment-hand-item" data-hand-entry-index="${index}">${label(entry.sides)} <strong>${escapeHtml(entry.name || 'Предмет')}${quantity}</strong>${uses} ${control}</span>`;
+    });
+    const occupied = new Set(entries.flatMap(entry => entry.sides));
+    for (const side of ['left', 'right']) {
+        if (!occupied.has(side)) rows.push(`<span class="equipment-hand-item" data-free-hand="${side}">${label([side])} <strong>Свободна</strong></span>`);
     }
-    if (meta.heldWaterItem?.name && !heldIds.has(meta.heldWaterItem.id)) rows.push(['В руке',meta.heldWaterItem.name]);
-    return rows.length ? rows.map(([side,name]) => `<span>${side} <strong>${escapeHtml(name || 'Предмет')}</strong></span>`).join('')
-        : '<span>Руки свободны</span>';
+    return rows.join('');
+}
+
+function refreshEquipmentHands(data) {
+    const summary = document.getElementById('equipment-hands-items');
+    if (!summary) return;
+    const existing = summary.querySelector('#held-items-container');
+    if (existing?.dataset.handSignature === handsDisplaySignature(data)) return;
+    summary.innerHTML = `<div id="held-items-container">${equipmentHandsContents(data)}</div>`;
+    const heldContainer = summary.querySelector('#held-items-container');
+    const handEntries = equipmentHandsLayout(data) || [];
+    heldContainer.dataset.handSignature = handsDisplaySignature(data);
+    handEntries.forEach((entry, index) => {
+        const path = entry.path;
+        if (!Array.isArray(path) || path[0] !== 'inventory' || path[1] !== 'held') return;
+        const item = path.reduce((value, key) => value?.[key], data);
+        if (!item || item.id !== entry.id) return;
+        const row = heldContainer.querySelector(`[data-hand-entry-index="${index}"]`);
+        if (!row) return;
+        row.classList.add('item-name');
+        row.dataset.path = path.join(',');
+        row.dataset.itemTooltip = 'true';
+        if (item.templateId) row.dataset.itemTemplateId = String(item.templateId);
+        row.draggable = currentCharacterCanEdit;
+        appendInventoryPowerWarning(row, item);
+        bindInventoryRow(row, path);
+        row.addEventListener('dragstart', event => {
+            draggedItem = item;
+            draggedItemPath = path;
+            event.dataTransfer.setData('application/x-inventory-path', JSON.stringify(path));
+            event.dataTransfer.effectAllowed = 'move';
+        });
+        row.addEventListener('dragend', () => {
+            draggedItem = null;
+            draggedItemPath = null;
+        });
+        if (currentCharacterCanEdit) {
+            const supplies = createWeaponSuppliesButton(item, path);
+            if (supplies) row.append(' ', supplies);
+        }
+        if (currentCharacterCanEdit && ['consumable','grenade'].includes(item.category) && !isLauncherGrenade(item)) {
+            const use = document.createElement('button');
+            use.type = 'button';
+            use.className = 'btn btn-sm btn-secondary';
+            use.textContent = item.category === 'grenade' ? 'Метнуть' : 'Использовать';
+            use.onclick = () => useItem(getItemByPath(path),path).catch(error=>showNotification(error.message,'system'));
+            row.append(' ',use);
+        }
+        if (currentCharacterCanEdit && window.isLocationActive) {
+            const drop = document.createElement('button');
+            drop.type = 'button';
+            drop.className = 'btn btn-sm btn-secondary';
+            drop.textContent = 'Положить на землю';
+            drop.onclick = () => window.dropBackpackItemAtPath(path.join(','));
+            row.append(' ', drop);
+        }
+    });
+}
+
+function handsDisplaySignature(data) {
+    const state = window.locationCombatState;
+    return JSON.stringify([equipmentHandsLayout(data), currentCharacterCanEdit,
+        state?.status, state?.current_character?.character_id]);
 }
 
 function renderEquipmentLoadout(container, data, weaponTemplates, helmetTemplates, gasMaskTemplates, armorTemplates,
@@ -5487,6 +6491,9 @@ function renderEquipmentLoadout(container, data, weaponTemplates, helmetTemplate
     const inventory = container.querySelector('#sheet-tab-inventory');
     if (inventory) groups.set('inventory', inventory);
     const equipment = data.equipment || {};
+    for (const key of Object.keys(protectionLabels)) {
+        organizeProtectionGroup(groups.get(key), key, equipment[key]);
+    }
     const weapons = data.weapons || [];
     const weaponEntries = weapons.map((item, index) => ({
         item, index,
@@ -5515,7 +6522,6 @@ function renderEquipmentLoadout(container, data, weaponTemplates, helmetTemplate
         ['Браслет I', 'bracelet1', 'I'], ['Браслет II', 'bracelet2', 'II'],
     ];
     const extraWeapons = [...ranged.slice(2), ...melee.slice(1)];
-    const statusLines = equipmentStatusLines(equipment, helmetTemplates, gasMaskTemplates);
     const filterStatus = item => {
         const filter = equipmentModule(item, 'filter');
         return filter ? `Фильтр ${filter.durability ?? filter.attributes?.durability ?? 0}/${filter.maxDurability ?? filter.attributes?.max_durability ?? '?'}` : '';
@@ -5538,21 +6544,20 @@ function renderEquipmentLoadout(container, data, weaponTemplates, helmetTemplate
                 ${slot('Броня', equipment.armor?.templateId ? equipment.armor : null, 'armor', 'Б', 'armor', null,
                     exoskeletonBattery ? `${Number(exoskeletonBattery.attributes?.remaining_days) || 0} сут. заряда` : '')}
                 ${slot('Детектор', equipment.detector?.templateId ? equipment.detector : null, 'detector', 'Д', 'detector', null,
-                    equipmentModule(equipment.detector, 'battery') ? `${equipmentModule(equipment.detector, 'battery').attributes?.power ?? '?'}% заряда` : '')}
-                ${slot('Пояс', equipment.belt?.templateId || equipment.belt?.model ? equipment.belt : null, 'inventory', 'П')}
+                    equipment.detector?.templateId ? detectorStatus(equipment.detector, data) : '')}
+                ${slot('Пояс', equipment.belt?.templateId || equipment.belt?.model ? equipment.belt : null, 'inventory-belt', 'П')}
             </div>
             ${renderEquipmentFigure(equipment, armorTemplates, helmetTemplates, gasMaskTemplates)}
             <div class="loadout-column">
                 ${weaponSlot('Оружие I', ranged[0], 'I', 'weapons')}
                 ${weaponSlot('Оружие II', ranged[1], 'II', 'weapons')}
                 ${weaponSlot('Ближний бой', melee[0], 'ББ', 'weapon--1')}
-                ${slot('Разгрузка', equipment.vest?.templateId || equipment.vest?.model ? equipment.vest : null, 'inventory', 'Р')}
-                ${slot('Рюкзак', equipment.backpack?.templateId ? equipment.backpack : null, 'inventory', 'РК')}
+                ${slot('Разгрузка', equipment.vest?.templateId || equipment.vest?.model ? equipment.vest : null, 'inventory-vest', 'Р')}
+                ${slot('Рюкзак', equipment.backpack?.templateId ? equipment.backpack : null, 'inventory-backpack', 'РК')}
             </div>
         </div>
         ${extraWeapons.length ? `<div class="loadout-extra"><span>Дополнительное оружие</span>${extraWeapons.map(entry => weaponSlot('Оружие', entry, 'О', 'weapons')).join('')}</div>` : ''}
         <div class="loadout-cosmetics"><span class="loadout-section-label">Косметика</span><div class="loadout-cosmetics-grid">${cosmetics.map(([label, key, code]) => slot(label, equipment[key]?.templateId ? equipment[key] : null, 'cosmetic', code)).join('')}</div></div>
-        ${statusLines.length ? `<div class="loadout-resources">${statusLines.map(line => `<span>${escapeHtml(line)}</span>`).join('')}</div>` : ''}
         <div class="equipment-hands">
             <h4>В руках</h4>
             <div id="equipment-hands-items">${equipmentHandsContents(data)}</div>
@@ -5572,6 +6577,7 @@ function renderEquipmentLoadout(container, data, weaponTemplates, helmetTemplate
         previousLoadout?.remove();
         workspace.insertAdjacentHTML('afterbegin', loadoutHtml);
         workspace.firstElementChild.equipmentMarkup = loadoutHtml;
+        refreshEquipmentHands(data);
     }
 
     const replaceGroup = (parent, group) => {
@@ -5607,6 +6613,13 @@ function renderEquipmentLoadout(container, data, weaponTemplates, helmetTemplate
         }
         if (group) replaceGroup(details, group);
         else {
+            let radiation = details.querySelector(':scope > [data-protection-radiation]');
+            if (!radiation) {
+                radiation = document.createElement('div');
+                radiation.dataset.protectionRadiation = '';
+                details.firstElementChild.after(radiation);
+            }
+            radiation.innerHTML = protectionRadiationSummary(data);
             for (const [slot, slotLabel] of Object.entries(protectionLabels)) {
                 let section = details.querySelector(`[data-equipment-panel="${slot}"]`);
                 if (!section) {
@@ -5618,7 +6631,22 @@ function renderEquipmentLoadout(container, data, weaponTemplates, helmetTemplate
                     details.append(section);
                 }
                 const item = equipment[slot];
-                section.firstElementChild.textContent = `${slotLabel} · ${item?.name || 'Пусто'}`;
+                const name = item?.name || item?.model;
+                const showSlotLabel = name && !name.toLowerCase().startsWith(slotLabel.toLowerCase());
+                const condition = protectionCondition(item, slot);
+                const needsRepair = item?.protectionDisabled || Number(item?.stage) >= 3 || condition === 'Сломан';
+                const filter = equipmentModule(item, 'filter');
+                const filterCharge = filter?.durability ?? filter?.attributes?.durability ?? filter?.maxDurability;
+                const filterIssue = !item?.protectionDisabled && condition !== 'Сломан' && hasFilterSlot(item) && (!filter ? 'Без фильтра'
+                    : Number(filterCharge) === 0 ? 'Фильтр разряжен' : '');
+                section.firstElementChild.innerHTML = `<span class="equipment-protection-caption">
+                    <span class="equipment-protection-title">${showSlotLabel ? `<small>${slotLabel}</small>` : ''}
+                        <strong>${escapeHtml(name || slotLabel)}</strong></span>
+                    <span class="equipment-protection-status">${protectionStageProgress(item, slot)}
+                        ${filterIssue ? `<span class="equipment-protection-state needs-repair">${filterIssue}</span>` : ''}
+                        <span class="equipment-protection-state${needsRepair ? ' needs-repair' : ''}">${escapeHtml(condition)}</span>
+                    </span>
+                </span>`;
                 replaceGroup(section, groups.get(slot));
             }
         }
@@ -5640,6 +6668,7 @@ function renderEquipmentLoadout(container, data, weaponTemplates, helmetTemplate
             if (control.value !== value) setRemoteControlValue(control, value);
         });
         syncCharacterAppearanceControls(appearancePanel, equipment);
+        bindEmblemControls(appearancePanel, currentCharacterId, currentLobbyId);
         appearancePanel.addEventListener('change', syncEquipmentAppearancePanel);
     }
     const selectPanel = (key, opening = true) => {
@@ -5676,8 +6705,9 @@ function renderEquipmentLoadout(container, data, weaponTemplates, helmetTemplate
         details.dataset.equipmentPanel = key;
         const index = Number(card.dataset.weaponIndex);
         const weapon = index >= 0 ? weapons[index] : null;
+        details.dataset.equipmentStateKey = `weapon-${weapon?.id ?? index}`;
         details.open = focusWeaponIndex !== null ? index === focusWeaponIndex
-            : restoreWeaponPanels ? equipmentOpenPanels.has(key) : index === selectedWeaponIndex;
+            : restoreWeaponPanels ? equipmentOpenPanels.has(details.dataset.equipmentStateKey) : index === selectedWeaponIndex;
         const summary = document.createElement('summary');
         summary.textContent = weapon
             ? `${weapon.name || 'Оружие'}${melee.some(entry => entry.index === index) ? '' : ` · ${getWeaponAmmoCount(weapon)} патр.`}`
@@ -5693,9 +6723,13 @@ function renderEquipmentLoadout(container, data, weaponTemplates, helmetTemplate
     container.querySelectorAll('[data-equipment-open]').forEach(button => {
         button.onclick = () => {
             const key = button.dataset.equipmentOpen;
-            if (key === 'inventory') {
+            if (key.startsWith('inventory-')) {
                 selectPanel('inventory');
-                container.scrollTo({ top: 0, behavior: 'smooth' });
+                const section = inventory?.querySelector(`[data-widget-block="${key.slice('inventory-'.length)}"]`);
+                const scroller = section?.closest('[data-equipment-panel="inventory"]');
+                if (section && scroller) {
+                    scroller.scrollTop += section.getBoundingClientRect().top - scroller.getBoundingClientRect().top - 8;
+                }
                 return;
             }
             if (Object.hasOwn(protectionLabels, key)) {
@@ -5734,6 +6768,9 @@ function renderCharacterAppearancePanel(appearance) {
         tacticalColor: [['charcoal', 'Графитовый'], ['khaki', 'Хаки']],
         huntingColor: [['olive', 'Оливковый'], ['brown', 'Коричневый']],
         expression: [['calm', 'Спокойное'], ['wounded', 'Раненое']],
+        nvgPosition: [['down', 'Опущен'], ['up', 'Поднят']],
+        visorPosition: [['down', 'Опущено'], ['up', 'Поднято']],
+        armorColor: Object.entries(ARMOR_COLORS).map(([key, [, label]]) => [key, label]),
         ...Object.fromEntries(Object.entries(GEAR_COLOR_FIELDS).map(([gear, [key]]) => [
             key, Object.entries(gearColorPalette(gear)).map(([value, [, label]]) => [value, label]),
         ])),
@@ -5744,9 +6781,12 @@ function renderCharacterAppearancePanel(appearance) {
         leatherCoatColor: 'Цвет плаща', trenchCoatColor: 'Цвет тренча',
         jeansColor: 'Цвет джинсов', tacticalColor: 'Цвет тактических штанов',
         huntingColor: 'Цвет охотничьих штанов', expression: 'Выражение лица',
+        nvgPosition: 'Положение ПНВ', visorPosition: 'Положение забрала',
+        armorColor: 'Цвет брони',
         ...Object.fromEntries(gearFields.map(([key, label]) => [key, label])),
     };
     const dependent = ['hairColor', 'sweaterColor', 'leatherCoatColor', 'trenchCoatColor', 'jeansColor', 'tacticalColor', 'huntingColor',
+        'nvgPosition', 'visorPosition', 'armorColor',
         ...gearFields.map(([key]) => key)];
     const field = key => `
         <label class="character-appearance__field${dependent.includes(key) ? ' character-appearance__field--dependent' : ''}"
@@ -5758,8 +6798,9 @@ function renderCharacterAppearancePanel(appearance) {
         </label>`;
     const fields = `<div class="character-appearance__group">${field('top')}${field('sweaterColor')}${field('leatherCoatColor')}${field('trenchCoatColor')}</div>
         <div class="character-appearance__group">${field('bottom')}${field('jeansColor')}${field('tacticalColor')}${field('huntingColor')}</div>
-        <div class="character-appearance__group">${field('hair')}${field('hairColor')}${gearFields.map(([key]) => field(key)).join('')}</div>
-        <div class="character-appearance__group">${field('expression')}</div>`;
+        <div class="character-appearance__group">${field('hair')}${field('hairColor')}${gearFields.map(([key]) => field(key)).join('')}${field('nvgPosition')}${field('visorPosition')}</div>
+        <div class="character-appearance__group">${field('armorColor')}${field('expression')}</div>
+        ${renderEmblemControls()}`;
     return `<section class="character-appearance" data-character-appearance aria-label="Внешность">
         <div class="character-appearance__body">
             <div class="character-appearance__preview" data-character-appearance-preview aria-label="Предпросмотр внешности"></div>
@@ -5780,6 +6821,11 @@ function hasFilterSlot(item) {
         || (item?.installedModules || []).some(module => module?.slotType === 'filter');
 }
 
+function helmetFaceProtectionLost(helmet) {
+    return Boolean(helmet?.faceProtectionLost
+        || helmet?.installedModules?.some(module => module?.slotType === 'visor' && module.stopLayerBroken));
+}
+
 function renderSlotsUniversal(item, itemPath, depth = 0) {
     if (!item) return '';
     const slots = getItemSlots(item);
@@ -5793,6 +6839,14 @@ function renderSlotsUniversal(item, itemPath, depth = 0) {
         const installed = artifactSlot ? artifactInContainer(item) : (item.installedModules || []).find(m =>
             m?.slotType === slot.type || slot.type === 'exoskeleton_battery' && m?.attributes?.slot_type === slot.type);
 
+        if (slot.type === 'visor') {
+            if (installed) {
+                const subPath = itemPath.concat(['installedModules', item.installedModules.indexOf(installed)]);
+                html += renderSlotsUniversal(installed, subPath, depth);
+            }
+            continue;
+        }
+
         if (installed) {
             let info = escapeHtml(installed.name);
             if (slot.type === 'filter') {
@@ -5805,15 +6859,6 @@ function renderSlotsUniversal(item, itemPath, depth = 0) {
                 info = `${info} (точность ${acc}, вним. ${aware}`;
                 info += `, заряд ${installed.lightPower?.uses_left ?? 10}/10`;
                 info += `)`;
-            } else if (slot.type === 'visor') {
-                const acc = installed.attributes?.accuracy_penalty ?? installed.accuracy_penalty ?? 0;
-                const erg = installed.attributes?.ergonomics_penalty ?? installed.ergonomics_penalty ?? 0;
-                const cha = installed.attributes?.charisma_penalty ?? installed.charisma_penalty ?? 0;
-                const prot = installed.protection?.physical ?? 0;
-                const dur = installed.durability ?? 0;
-                const maxDur = installed.maxDurability ?? 0;
-                info = `${info} (точность ${acc}, эргон. ${erg}, харизма ${cha}, прочность ${dur}/${maxDur}, физ. защита ${formatProtectionPercent(prot)})`;
-                if(installed.stopLayerBroken)info=`${escapeHtml(installed.name)} · разрушено Стоп-слоем`;
             } else if (slot.type === 'battery') {
                 const power = installed.attributes?.power;
                 info = `${info} (заряд ${power !== undefined ? power : '?'}%)`;
@@ -5832,11 +6877,12 @@ function renderSlotsUniversal(item, itemPath, depth = 0) {
                 info = `${info} (Физ. защита ${formatProtectionPercent(prot)}. Стадия ${stageText}. Прочность стадии ${currentStageDur}/${maxStageDur})`;
             }
 
-            const uninstallBtn = `<button type="button" class="btn btn-sm btn-danger" onclick="window.uninstallModuleFromSlot('${JSON.stringify(itemPath).replace(/"/g, '&quot;')}', '${slot.type}')">${artifactSlot ? 'Извлечь · 8 ОД в бою' : 'Снять'}</button>`;
+            const removeLabel = artifactSlot ? 'Извлечь · 8 ОД в бою' : slot.type === 'filter' ? 'Снять фильтр' : 'Снять';
+            const uninstallBtn = `<button type="button" class="btn btn-sm btn-danger" onclick="window.uninstallModuleFromSlot('${JSON.stringify(itemPath).replace(/"/g, '&quot;')}', '${slot.type}')">${removeLabel}</button>`;
             const replaceBatteryBtn = slot.type === 'exoskeleton_battery'
                 ? `<button type="button" class="btn btn-sm btn-primary" onclick="window.installModuleFromSlot('${JSON.stringify(itemPath).replace(/"/g, '&quot;')}', '${slot.type}')">Заменить аккумулятор</button>`
                 : '';
-            const configBtn = (slot.type === 'visor') ? `<button type="button" class="btn btn-sm btn-secondary" onclick="openVisorModificationsModal('${JSON.stringify(itemPath).replace(/"/g, '&quot;')}', '${slot.type}')">⚙️</button>` : '';
+            const subPath = itemPath.concat(['installedModules', (item.installedModules || []).indexOf(installed)]);
 
             if (artifactSlot) {
                 html += `
@@ -5849,16 +6895,13 @@ function renderSlotsUniversal(item, itemPath, depth = 0) {
             }
             html += `
                 <div style="margin-left:${indent}px; display:flex; align-items:center; gap:10px; margin-top:5px;">
-                    <span style="width:100px;">${slot.label}:</span>
+                    <span style="width:${slot.type === 'filter' ? 'auto' : '100px'};">${slot.label}:</span>
                     <span style="flex:1;">${info}</span>
-                    ${configBtn}
                     ${replaceBatteryBtn}
                     ${uninstallBtn}
                 </div>
             `;
 
-            const installedIndex = (item.installedModules || []).findIndex(m => m.slotType === slot.type);
-            const subPath = itemPath.concat(['installedModules', installedIndex]);
             html += renderSlotsUniversal(installed, subPath, depth + 1);
         } else {
             if (artifactSlot === 'storage' && itemPath[0] === 'equipment' && itemPath[1] === 'armor') continue;
@@ -5875,7 +6918,7 @@ function renderSlotsUniversal(item, itemPath, depth = 0) {
             `;
         }
     }
-    return `<div class="item-slots-container" data-widget-slots="${escapeHtml(itemPath.join('.'))}">${html}</div>`;
+    return html ? `<div class="item-slots-container" data-widget-slots="${escapeHtml(itemPath.join('.'))}">${html}</div>` : '';
 }
 
 function renderBeltPouches(pouches, pouchTemplates) {
@@ -6194,7 +7237,12 @@ window.operatePortableLight = async function(payload) {
         const result=operation==='sterilize'
             ? await Server.sterilizeGloves(characterId,{...selection,character_revision:currentCharacterData._revision})
             : await Server.operatePortableLight(characterId,{...payload,character_revision:currentCharacterData._revision});
-        currentCharacterData=result.data;showNotification(operation==='sterilize'?'Перчатки стерильны ещё час':'Состояние прибора обновлено','success');
+        currentCharacterData = result.data;
+        const cost = result.light_operation?.action_points;
+        const label = operation === 'sterilize' ? 'Перчатки стерильны ещё час'
+            : operation === 'pda_hold' ? 'КПК в руке' : operation === 'pda_stow' ? 'КПК убран'
+            : operation === 'prepare' && payload.mount === 'hand' ? 'Фонарь в руке' : 'Состояние прибора обновлено';
+        showNotification(cost ? `${label} · ${cost} ОД` : label, 'success');
         window.dispatchEvent(new CustomEvent('character-item-operation-finished'));
     } catch (error) { showNotification(error.message || (sterilizing ? 'Не удалось обработать перчатки' : 'Не удалось изменить состояние фонаря'),'system'); }
     finally {
@@ -6204,6 +7252,80 @@ window.operatePortableLight = async function(payload) {
         }
     }
 };
+
+window.stowPdaFromHands = function() {
+    const id = currentCharacterData?.health?.combatMeta?.heldPda?.id;
+    const source = findInventoryItemById(currentCharacterData, id);
+    if (source) return window.operatePortableLight({operation: 'pda_stow', path: source.path, source_id: id});
+};
+
+window.operateHands = async function(payload, item = null) {
+    if (medicalOperationInProgress || !currentCharacterCanEdit) return;
+    const characterId = currentCharacterId;
+    let locked = false;
+    try {
+        if (autoSaveTimer) await forceSyncCharacter();
+        await Server.waitForCharacterSave(characterId);
+        if (currentCharacterId !== characterId || medicalOperationInProgress) return;
+        if (sheetSaveBlocked) throw new Error('Переоткройте лист перед сменой предмета');
+        medicalOperationInProgress = locked = true;
+        medicalRemoteUpdate = null;
+        const request = {...payload, character_revision: currentCharacterData._revision};
+        if (payload.operation === 'take') {
+            const choices = [['right','В правую руку'], ['left','В левую руку']];
+            if (['weapon', 'melee_weapon'].includes(getInventoryItemCategory(item))) choices.push(['both','Двумя руками']);
+            const offers = await Promise.allSettled(choices.map(async ([hand, label]) => {
+                const {hand_operation: quote} = await Server.operateHands(characterId, {...request, hand, quote: true});
+                return {hand, label: quote.in_combat ? `${label} · ${quote.action_points} ОД` : label};
+            }));
+            const available = offers.filter(offer => offer.status === 'fulfilled').map(offer => offer.value);
+            if (!available.length) throw offers[0].reason;
+            const choice = await chooseConsumableApplication(item?.name || 'Взять предмет', available, {alwaysShow: true});
+            if (!choice || currentCharacterId !== characterId) return;
+            request.hand = choice.hand;
+        }
+        const result = await Server.operateHands(characterId, request);
+        if (currentCharacterId !== characterId) return;
+        currentCharacterData = result.data;
+        const {name, action_points: points} = result.hand_operation;
+        showNotification(`${payload.operation === 'stow' ? 'Убрать' : payload.operation === 'release' ? 'Освободить' : 'Взять'}: ${name}${points ? ` · ${points} ОД` : ''}`, 'success');
+    } catch (error) {
+        showNotification(error.message, 'system');
+    } finally {
+        if (locked) {
+            if (medicalRemoteUpdate?.character_id === Number(characterId)
+                && Number(medicalRemoteUpdate.data?._revision) > Number(currentCharacterData?._revision)) currentCharacterData = medicalRemoteUpdate.data;
+            medicalRemoteUpdate = null;
+            medicalOperationInProgress = false;
+            await refreshSavedSheet(characterId);
+        }
+    }
+};
+
+async function takeInventoryItemInHand(item, path) {
+    const characterId = currentCharacterId;
+    const type = item.attributes?.portable_light;
+    const pda = isInventoryPda(item);
+    if (!pda && !['hand', 'improved'].includes(type) && !/^(?:улучшенный )?фонарик$/i.test(item.name || '')) {
+        return window.operateHands({operation: 'take', path, item_id: item.id ?? null}, item);
+    }
+    try {
+        const {combat, lights} = await Server.getPortableLights(characterId);
+        if (currentCharacterId !== characterId) return;
+        const device = lights.find(light => JSON.stringify(light.path) === JSON.stringify(path));
+        if (!device) throw new Error('Прибор переместился. Выберите его снова');
+        const options = pda ? [['both', 'Обе руки', device.hand_action_points]]
+            : [['right', 'В правую руку', device.hand_costs.right], ['left', 'В левую руку', device.hand_costs.left]];
+        const choices = options.map(([hand, label, cost]) => ({hand, label: combat && Number.isFinite(cost) ? `${label} · ${cost} ОД` : label}));
+        const choice = await chooseConsumableApplication(item.name, choices, {alwaysShow: true});
+        if (choice && currentCharacterId === characterId) {
+            await window.operatePortableLight({operation: pda ? 'pda_hold' : 'prepare', path, source_id: device.id ?? null,
+                ...(pda ? {} : {mount: 'hand', hand: choice.hand})});
+        }
+    } catch (error) {
+        showNotification(error.message, 'system');
+    }
+}
 
 window.sterilizeGloves = async function() {
     const choices=collectInventoryEntries(currentCharacterData, item => /(?:^|[^\p{L}\p{N}_])(?:спирт|водка)(?=$|[^\p{L}\p{N}_])/iu
@@ -6700,21 +7822,22 @@ function renderWeaponGripControl(weapon, index) {
     const side=currentCharacterData?.health?.combatMeta?.weaponPrimaryHand==='left'?'left':'right';
     if (secondary===index) return `<span>В ${side==='left'?'правой':'левой'} руке</span><button type="button" class="btn btn-sm btn-secondary" ${disabled?'disabled':''} onclick="changeWeaponPair('stow',${index})">Убрать второе оружие</button>`;
     if (!isSelectedWeaponIndex(selected, index)) {
-        const cost=active?` · ${getCombatWeaponErgonomics(index)?.draw_action_points??4} ОД`:'';
+        const cost = hand => active ? ` · ${(getCombatWeaponErgonomics(index)?.draw_action_points ?? 4)
+            + (hand === 'both' ? actor?.hands_stow_action_points ?? 0 : actor?.hands_stow_by_side?.[hand] ?? 0)} ОД` : '';
         const belt = currentCharacterData?.equipment?.belt;
         const holster = weapon.id && belt?.holsterWeaponId===weapon.id && !belt.protectionDisabled && modificationRule(belt,'belt_holster')
             ? '<span class="badge">В кобуре</span>' : '';
         const choices=[['right','Взять в правую руку'],['left','Взять в левую руку'],['both','Взять двумя руками']].map(([hand,label])=>
-            `<button type="button" data-weapon-draw-hand="${hand}" data-weapon-draw-index="${index}" class="btn btn-sm btn-secondary" ${disabled?'disabled':''} onclick="drawWeaponFromEquipment(${index},'${hand}')">${label}${cost}</button>`).join('');
+            `<button type="button" data-weapon-draw-hand="${hand}" data-weapon-draw-index="${index}" class="btn btn-sm btn-secondary" ${disabled?'disabled':''} onclick="drawWeaponFromEquipment(${index},'${hand}')">${label}${cost(hand)}</button>`).join('');
         return holster+(selected!=null && hands===1 && secondary==null
             ? `<button type="button" data-weapon-pair-take="${index}" class="btn btn-sm btn-secondary" ${disabled?'disabled':''} onclick="changeWeaponPair('take',${index})">Взять во вторую руку</button>` : '')+choices;
     }
-    if (secondary!=null) return '<span>По оружию в каждой руке</span>';
-    return `<span data-weapon-grip-label="${index}">Хват: ${hands === 1 ? `${side==='left'?'левая':'правая'} рука` : 'двумя руками'}</span>`
+    const gripCost = hand => active ? ` · ${1 + (hand === 'both' ? actor?.hands_stow_action_points ?? 0 : actor?.hands_stow_by_side?.[hand] ?? 0)} ОД` : '';
+    return `<span data-weapon-grip-label="${index}">${secondary != null ? 'По оружию в каждой руке' : `Хват: ${hands === 1 ? `${side==='left'?'левая':'правая'} рука` : 'двумя руками'}`}</span>`
         + [['right','Взять в правую руку'],['left','Взять в левую руку'],['both','Взять двумя руками']]
             .filter(([hand]) => hand === 'both' ? hands !== 2 : hands !== 1 || side !== hand)
             .map(([hand,label])=>
-                `<button type="button" data-weapon-grip-hand="${hand}" ${hand===(hands===2?'right':'both')?`data-weapon-grip-change="${index}"`:''} class="btn btn-sm btn-secondary" ${disabled?'disabled':''} onclick="changeWeaponGrip(${index},${hand==='both'?2:1},'${hand==='both'?side:hand}')">${label}${active?' · 1 ОД':''}</button>`).join('');
+                `<button type="button" data-weapon-grip-hand="${hand}" ${hand===(hands===2?'right':'both')?`data-weapon-grip-change="${index}"`:''} class="btn btn-sm btn-secondary" ${disabled?'disabled':''} onclick="changeWeaponGrip(${index},${hand==='both'?2:1},'${hand==='both'?side:hand}')">${label}${gripCost(hand)}</button>`).join('');
 }
 
 window.drawWeaponFromEquipment = async function(weaponIndex,hand) {
@@ -6745,7 +7868,8 @@ window.drawWeaponFromEquipment = async function(weaponIndex,hand) {
             showNotification('Доставание оружия начато. Оно окажется в руках после полной оплаты ОД.', 'system');
             return;
         }
-        showNotification('Оружие подготовлено', 'success');
+        const cost = result?.draw_weapon?.action_points;
+        showNotification(cost ? `Оружие в руках · ${cost} ОД` : 'Оружие в руках', 'success');
     } catch (error) {
         showNotification(error.message || 'Не удалось достать оружие', 'system');
     }
@@ -6954,75 +8078,111 @@ window.aimWeaponFromEquipment = function(weaponIndex) {
     });
 };
 
+function canShowFirearmActions(weapon, template, index) {
+    const combat = window.locationCombatState;
+    if (combat?.status === 'active') {
+        return combat.current_character?.character_id !== currentCharacterId
+            || isHeldWeaponIndex(combat.current_character?.drawn_weapon_index, index);
+    }
+    return !weapon.requiresManualCycle || getWeaponClass(weapon, template) === 'grenade_launcher'
+        || isHeldWeaponIndex(currentCharacterData?.activeWeaponIndex, index);
+}
+
+function renderKnifeMeleeButtons(profile, index, disabled) {
+    const swingPrepared = window.locationCombatState?.current_character?.melee_swing_round === window.locationCombatState?.round_number;
+    return profile.allowed_attacks.map(attack => {
+        const cost = getMeleeActionPointCost(profile.weight_class, attack);
+        return `<button type="button" class="btn btn-sm btn-secondary" ${disabled ? 'disabled' : ''} onclick="useMeleeAttack(${index}, '${attack}')">${meleeAttackIcon(attack)}${attack} · ${cost} ОД</button>
+            <button type="button" class="btn btn-sm btn-warning" ${disabled || !swingPrepared ? 'disabled' : ''} title="${swingPrepared ? 'Выбрать часть тела' : 'Сначала выполните Замах'}" onclick="useMeleeAttack(${index}, '${attack}', true)">${meleeAttackIcon(attack, true)}Прицельный: ${attack.toLowerCase()} · ${cost} ОД</button>`;
+    }).join('');
+}
+
+function renderFirearmMeleeButtons(weapon, template, index, disabled) {
+    if (!canShowFirearmActions(weapon, template, index)) return '';
+    const handle = (Number(weapon?.weight ?? template?.weight) || 0) <= 1;
+    const part = handle ? 'рукояткой' : 'прикладом';
+    const cost = handle ? 2 : 3;
+    const combat = window.locationCombatState;
+    const swingPrepared = combat?.current_character?.melee_swing_round === combat?.round_number;
+    const bayonet = weapon.installedModules?.some(module => module.attributes?.bayonet);
+    return `<button type="button" class="btn btn-sm btn-secondary" ${disabled ? 'disabled' : ''} onclick="useMeleeAttack(${index}, 'firearm_butt')">${meleeAttackIcon('firearm_butt')}Удар ${part} · ${cost} ОД</button>
+        <button type="button" class="btn btn-sm btn-warning" ${disabled || !swingPrepared ? 'disabled' : ''} title="${swingPrepared ? 'Выбрать часть тела' : 'Сначала выполните Замах'}" onclick="useMeleeAttack(${index}, 'firearm_butt', true)">${meleeAttackIcon('firearm_butt', true)}Прицельный ${part} · ${cost} ОД</button>
+        ${bayonet ? `<button type="button" class="btn btn-sm btn-secondary" ${disabled ? 'disabled' : ''} onclick="useMeleeAttack(${index}, 'bayonet')">${meleeAttackIcon('bayonet')}Колющий штыком · 2 ОД</button>` : ''}`;
+}
+
+function renderGunpointShotButton(weapon,index) {
+    const state=window.locationCombatState;
+    const actor=state?.characters?.find(c=>Number(c.character_id)===Number(currentCharacterId));
+    const gunpoint=actor?.gunpoint;
+    if(state?.status!=='active'||!gunpoint||Number(gunpoint.weapon_index)!==index)return '';
+    const reason=!currentCharacterCanEdit?'Нет права управлять персонажем.'
+        :weapon?.jam?.blocks_fire?'Сначала устраните клин.'
+        :weapon?.requiresManualCycle?'Сначала дошлите патрон.'
+        :!gunpoint.can_shoot?'Доступно после действия цели. По цели без сознания — в свой ход.'
+        :Number(actor.action_points_current)<1?'Нужен 1 ОД.':'';
+    const hint=`Цель: ${gunpoint.target_name||'персонаж'}. Попадание автоматическое, к20 проверяет клин. После выстрела ствол больше не приставлен.${reason?' '+reason:''}`;
+    return `<button type="button" class="btn btn-sm btn-success" data-gunpoint-shot="${index}" ${reason?'disabled':''} title="${escapeHtml(hint)}" onclick="fireGunpointFromEquipment(${index})">${combatActionIcon('unaimed')}Выстрел приставленным стволом · 1 ОД</button>`;
+}
+
+window.fireGunpointFromEquipment = async function(weaponIndex) {
+    if(gunpointShotPending||medicalOperationInProgress||!currentCharacterCanEdit)return;
+    const id=currentCharacterId;gunpointShotPending=true;
+    try{
+        if(autoSaveTimer)await forceSyncCharacter();
+        await Server.waitForCharacterSave(id);
+        if(id!==currentCharacterId)return;
+        const scene=await import('./locationScene.js');
+        const result=await scene.performGunpointShot(id,weaponIndex);
+        if(result)await reloadOpenCharacterSnapshot(id);
+    }catch(error){showNotification(error.message||'Не удалось выстрелить приставленным стволом','system');}
+    finally{gunpointShotPending=false;}
+};
+
 function renderRangedAttackButtons(weapon, template, index, disabled) {
+    if (!canShowFirearmActions(weapon, template, index)) return '';
     const profile = getWeaponFireProfile(weapon, template);
     const weaponClass = getWeaponClass(weapon, template);
     const disabledAttr = disabled ? 'disabled' : '';
     const jamBlocksFire = Boolean(weapon?.jam?.blocks_fire);
     const firingDisabledAttr = disabled || jamBlocksFire ? 'disabled' : '';
-    const buttons = [];
+    const gunpointButton=renderGunpointShotButton(weapon,index);
+    const buttons = [gunpointButton];
     const ergonomics = getCombatWeaponErgonomics(index);
     const aimedActionPoints = ergonomics?.aimed_shot_action_points ?? 4;
     const combatState = window.locationCombatState;
-    const drawnWeaponIndex = combatState?.current_character?.drawn_weapon_index;
-    const persistentWeaponIndex = currentCharacterData?.activeWeaponIndex;
     const isCombatActive = combatState?.status === 'active';
     const currentActor = combatState?.current_character;
     const canReuseAim = currentActor && currentActor.character_id === currentCharacterId
         && currentActor.aimed_weapon_index === index && currentActor.aimed_target_character_id != null;
     const aimedCostLabel = !isCombatActive ? `${aimedActionPoints} ОД`
         : canReuseAim ? `${aimedActionPoints}–${aimedActionPoints + 1} ОД` : `${aimedActionPoints + 1} ОД`;
-    const weaponWeight = Number(weapon?.weight ?? template?.weight) || 0;
-    const buttLabel = weaponWeight <= 1 ? 'Удар рукояткой' : 'Удар прикладом';
-    const buttCost = weaponWeight <= 1 ? 2 : 3;
-    const swingPrepared = combatState?.current_character?.melee_swing_round === combatState?.round_number;
-    const buttButton = `
-        <button type="button" class="btn btn-sm btn-primary" ${disabledAttr} onclick="useMeleeAttack(${index}, 'firearm_butt')">${buttLabel} · ${buttCost} ОД</button>
-        <button type="button" class="btn btn-sm btn-warning" ${disabled || !swingPrepared ? 'disabled' : ''} title="${swingPrepared ? 'Выбрать часть тела' : 'Сначала выполните Замах'}" onclick="useMeleeAttack(${index}, 'firearm_butt', true)">Прицельный прикладом · ${buttCost} ОД</button>`;
-    const requiresDraw = combatState?.status === 'active'
-        && combatState.current_character?.character_id === currentCharacterId
-        && !isHeldWeaponIndex(drawnWeaponIndex,index);
-    if (requiresDraw) {
-        return '';
-    }
     const isGrenadeLauncher = weaponClass === 'grenade_launcher';
     if (isGrenadeLauncher) {
-        const inHands = isCombatActive && isHeldWeaponIndex(drawnWeaponIndex, index)
-            ? '<button type="button" class="btn btn-sm btn-secondary" disabled>В руках</button>'
-            : '';
-        return `${inHands}${buttButton}
-            <button type="button" class="btn btn-sm btn-success" ${firingDisabledAttr} onclick="useWeaponFromEquipment(${index}, 'unaimed', 1, 2)">Навскидку · 2 ОД · точность −4</button>
-            <button type="button" class="btn btn-sm btn-warning" ${firingDisabledAttr} onclick="useWeaponFromEquipment(${index}, 'aimed', 1, 4)">Прицельный · 4 ОД</button>`;
-    }
-    if (!isCombatActive && weapon.requiresManualCycle && !isHeldWeaponIndex(persistentWeaponIndex, index)) {
-        return '';
+        return gunpointButton+`<button type="button" class="btn btn-sm btn-success" ${firingDisabledAttr} onclick="useWeaponFromEquipment(${index}, 'unaimed', 1, 2)">${combatActionIcon('launcher')}Навскидку · 2 ОД · точность −4</button>
+            <button type="button" class="btn btn-sm btn-warning" ${firingDisabledAttr} onclick="useWeaponFromEquipment(${index}, 'aimed', 1, 4)">${combatActionIcon('launcher', true)}Прицельный · 4 ОД</button>`;
     }
     if (weapon.requiresManualCycle) {
         const cycleType = getManualCycleType(weapon, template);
         const cycleCost = getManualCycleCost(weapon, template, cycleType);
-        return `${buttButton}<button type="button" class="btn btn-sm btn-warning" ${disabledAttr} onclick="cycleWeaponFromEquipment(${index})">${cycleType === 'pump' ? 'Дослать патрон' : 'Передёрнуть затвор'} · ${cycleCost} ОД</button>`;
+        return gunpointButton+`<button type="button" class="btn btn-sm btn-warning" ${disabledAttr} onclick="cycleWeaponFromEquipment(${index})">${combatActionIcon('cycle')}${cycleType === 'pump' ? 'Дослать патрон' : 'Передёрнуть затвор'} · ${cycleCost} ОД</button>`;
     }
-    if (isCombatActive &&
-        combatState.current_character?.character_id === currentCharacterId
-        && isHeldWeaponIndex(drawnWeaponIndex, index)
-    ) {
-        buttons.push('<button type="button" class="btn btn-sm btn-secondary" disabled>В руках</button>');
-    }
-    buttons.push(buttButton);
     const singleOptions = Array.isArray(profile.single_shot_options) && profile.single_shot_options.length
         ? profile.single_shot_options
         : [1];
     const unaimedActionPoints = weaponClass === 'pistol' ? 1 : 2;
 
-    buttons.push(`<button type="button" class="btn btn-sm btn-aim-action" ${firingDisabledAttr} onclick="aimWeaponFromEquipment(${index})">Прицеливание · 1 ОД</button>`);
+    buttons.push(`<button type="button" class="btn btn-sm btn-aim-action" ${firingDisabledAttr} onclick="aimWeaponFromEquipment(${index})">${combatActionIcon('aim')}Прицеливание · 1 ОД</button>`);
     singleOptions.forEach((shots) => {
         const modeName = shots === 1
             ? ''
             : (shots === 2 ? 'Дуплет: ' : (shots === 4 ? 'Двойной дуплет: ' : `${shots} выстрела: `));
-        buttons.push(`<button type="button" class="btn btn-sm btn-success" ${firingDisabledAttr} onclick="useWeaponFromEquipment(${index}, 'unaimed', ${shots}, ${unaimedActionPoints})">${modeName}Неприцельный · ${unaimedActionPoints} ОД</button>`);
-        buttons.push(`<button type="button" class="btn btn-sm btn-success" ${firingDisabledAttr} onclick="useWeaponFromEquipment(${index}, 'rapid', ${shots}, 1)">${modeName}Беглый · 1 ОД</button>`);
-        buttons.push(`<button type="button" class="btn btn-sm btn-success" ${firingDisabledAttr} onclick="useWeaponFromEquipment(${index}, 'aimed', ${shots}, ${aimedActionPoints})">${modeName}Прицельный · ${aimedCostLabel}</button>`);
+        buttons.push(`<button type="button" class="btn btn-sm btn-success" ${firingDisabledAttr} onclick="useWeaponFromEquipment(${index}, 'unaimed', ${shots}, ${unaimedActionPoints})">${firearmShotIcon('unaimed', shots)}${modeName}Неприцельный · ${unaimedActionPoints} ОД</button>`);
+        buttons.push(`<button type="button" class="btn btn-sm btn-success" ${firingDisabledAttr} onclick="useWeaponFromEquipment(${index}, 'rapid', ${shots}, 1)">${firearmShotIcon('rapid', shots)}${modeName}Беглый · 1 ОД</button>`);
+        buttons.push(`<button type="button" class="btn btn-sm btn-success" ${firingDisabledAttr} onclick="useWeaponFromEquipment(${index}, 'aimed', ${shots}, ${aimedActionPoints})">${firearmShotIcon('aimed', shots)}${modeName}Прицельный · ${aimedCostLabel}</button>`);
     });
+    if (isCombatActive) {
+        buttons.push(`<button type="button" class="btn btn-sm btn-secondary" ${firingDisabledAttr} onclick="useWeaponFromEquipment(${index}, 'unaimed', ${singleOptions[0]}, ${unaimedActionPoints}, 1, false, true)">Выстрел по месту · ${unaimedActionPoints} ОД · с помехой</button>`);
+    }
 
     if (profile.supports_burst) {
         const machineGun = Boolean(profile.machine_gun_burst);
@@ -7042,7 +8202,7 @@ function renderRangedAttackButtons(weapon, template, index, disabled) {
         const automaticButton = (label, mode, cost, volleys, minimumShots) => {
             const reason = machineGunFireLimitReason(remaining, minimumShots);
             const hint = reason ? ` title="${escapeHtml(reason)}"` : '';
-            return `<button type="button" class="btn btn-sm btn-warning" ${reason ? 'disabled' : firingDisabledAttr}${hint} onclick="${action(mode, cost, volleys)}">${label}</button>`;
+            return `<button type="button" class="btn btn-sm btn-warning" ${reason ? 'disabled' : firingDisabledAttr}${hint} onclick="${action(mode, cost, volleys)}">${combatActionIcon(mode)}${label}</button>`;
         };
         const burstLabel = machineGun ? 'Пулемётная очередь' : `Очередь x${burstShots}`;
         buttons.push(automaticButton(`${burstLabel} · ${burstActionPoints} ОД`, 'burst', burstActionPoints, 1, minimumBurst));
@@ -7055,7 +8215,7 @@ function renderRangedAttackButtons(weapon, template, index, disabled) {
         }
     }
     const secondary=secondaryWeaponIndex();
-    if(isCombatActive&&index===Number(drawnWeaponIndex)&&secondary!=null){
+    if(isCombatActive&&index===currentActor?.drawn_weapon_index&&secondary!=null){
         const indices=[index,secondary],weapons=indices.map(value=>currentCharacterData.weapons[value]);
         const templates=weapons.map(item=>(allTemplatesCache||[]).find(candidate=>candidate.id==item.templateId));
         const profiles=weapons.map((item,i)=>getWeaponFireProfile(item,templates[i]));
@@ -7069,7 +8229,7 @@ function renderRangedAttackButtons(weapon, template, index, disabled) {
                 const reason = ['burst', 'suppression', 'area'].includes(option.mode) && profiles.map((profile, i) => profile.machine_gun_burst
                     ? machineGunFireLimitReason(machineGunShotsRemaining(weapons[i], templates[i], indices[i]), required) : '').find(Boolean);
                 const hint = reason ? ` title="${escapeHtml(reason)}"` : '';
-                return `<button type="button" class="btn btn-sm btn-warning" data-paired-fire="${option.mode}" ${reason ? 'disabled' : firingDisabledAttr}${hint} onclick="useWeaponFromEquipment(${index},'${option.mode}',${option.shots},${option.cost},${option.volleys},true)">${option.label} из двух · ${option.cost} ОД</button>`;
+                return `<button type="button" class="btn btn-sm btn-warning" data-paired-fire="${option.mode}" ${reason ? 'disabled' : firingDisabledAttr}${hint} onclick="useWeaponFromEquipment(${index},'${option.mode}',${option.shots},${option.cost},${option.volleys},true)">${combatActionIcon(option.mode)}${option.label} из двух · ${option.cost} ОД</button>`;
             }));
     }
     return buttons.join('');
@@ -7118,6 +8278,49 @@ function createGroundStashButton(item, path) {
         }
     };
     return button;
+}
+
+const AMMO_ICONS_BY_CALIBER = new Map([
+    ['9x18', 'pistol'], ['9x19', 'pistol'], ['9x21', 'pistol'], ['45acp', 'pistol'],
+    ['18x45', 'pistol'], ['57x28', 'pistol'], ['762x25', 'pistol'], ['сп-4', 'pistol'], ['sp-4', 'pistol'],
+    ['545x39', 'intermediate'], ['556x45', 'intermediate'], ['762x39', 'intermediate'], ['9x39', 'intermediate'],
+    ['762x51', 'rifle'], ['762x54', 'rifle'], ['127x55', 'rifle'],
+    ['12x70', 'shell'],
+]);
+
+function magazineAmmoIcon(weapon, template, stacks) {
+    const weaponClass = getWeaponClass(weapon, template);
+    if (weaponClass === 'grenade_launcher') return 'grenade';
+    for (const item of [stacks.at(-1), weapon, template]) {
+        const icon = AMMO_ICONS_BY_CALIBER.get(getItemCaliber(item));
+        if (icon) return icon;
+    }
+    return {
+        pistol: 'pistol', submachine_gun: 'pistol', shotgun: 'shell', sniper_rifle: 'rifle', machine_gun: 'rifle',
+    }[weaponClass] || 'generic';
+}
+
+function renderMagazineAmmo(count, capacity, stacks, index, icon) {
+    const maximum = Math.max(0, Math.trunc(Number(capacity) || 0));
+    const total = Math.max(0, Math.trunc(Number(count) || 0));
+    const iconCount = Math.min(maximum, 30);
+    const occupied = maximum ? Math.min(total, maximum) * iconCount / maximum : 0;
+    const icons = Array.from({length: iconCount}, (_, slot) => {
+        const fill = Math.max(0, Math.min(1, occupied - slot));
+        return `<i class="loadout-ammo-round${fill ? ' is-loaded' : ''}" style="--round-fill:${fill * 100}%"></i>`;
+    }).join('');
+    const next = stacks.at(-1);
+    return `<div class="loadout-magazine-ammo">
+        <div class="loadout-ammo-level">
+            ${icons ? `<span class="loadout-ammo-track" data-ammo-icon="${icon}" aria-hidden="true">${icons}</span>` : ''}
+            <strong class="loadout-ammo-count">(${total}${maximum ? `/${maximum}` : ''})</strong>
+        </div>
+        ${next ? `<small>Следующий ${icon === 'grenade' ? 'заряд' : 'патрон'} · ${escapeHtml(formatAmmoStackLabel(next))}</small>` : ''}
+        ${stacks.length > 1 ? `<details class="loadout-ammo-breakdown" data-sheet-panel="weapon-ammo-${index}">
+            <summary>Состав магазина</summary>
+            <ul>${stacks.map(stack => `<li>${escapeHtml(formatAmmoStackLabel(stack))} × ${Number(stack.quantity)}</li>`).join('')}</ul>
+        </details>` : ''}
+    </div>`;
 }
 
 async function renderWeapons(weapons, weaponTemplates, moduleTemplates, weaponModTemplates, container) {
@@ -7175,11 +8378,11 @@ async function renderWeapons(weapons, weaponTemplates, moduleTemplates, weaponMo
             </div>
             <button type="button" class="btn btn-sm btn-primary"
                 ${isCombatActive && !isCurrentTurn ? 'disabled' : ''}
-                onclick="useMeleeAttack(-1, 'unarmed')">Удар кулаком · 2 ОД</button>
+                onclick="useMeleeAttack(-1, 'unarmed')">${meleeAttackIcon('unarmed')}Удар кулаком · 2 ОД</button>
             <button type="button" class="btn btn-sm btn-warning"
                 ${isCombatActive && (!isCurrentTurn || combatState?.current_character?.melee_swing_round !== combatState?.round_number) ? 'disabled' : ''}
                 title="Для прицельного удара сначала выполните Замах"
-                onclick="useMeleeAttack(-1, 'unarmed', true)">Прицельный кулаком · 2 ОД</button>
+                onclick="useMeleeAttack(-1, 'unarmed', true)">${meleeAttackIcon('unarmed', true)}Прицельный кулаком · 2 ОД</button>
         </div>
     `);
     for (let index = 0; index < weapons.length; index++) {
@@ -7193,7 +8396,8 @@ async function renderWeapons(weapons, weaponTemplates, moduleTemplates, weaponMo
         const modifications = Array.isArray(weapon.modifications) ? weapon.modifications : [];
 
         const template = weapon.templateId ? (weaponTemplates.find(t => t.id == weapon.templateId) || (allTemplatesCache || []).find(t => t.id == weapon.templateId)) : null;
-        const isMelee = template?.category === 'melee_weapon' || weapon.category === 'melee_weapon';
+        const knifeMelee = weapon.attributes?.knife_melee || template?.attributes?.knife_melee;
+        const isMelee = !knifeMelee && (template?.category === 'melee_weapon' || weapon.category === 'melee_weapon');
         const combatErgonomics = isMelee ? null : getCombatWeaponErgonomics(index);
 
         let fieldsHtml = '';
@@ -7219,7 +8423,8 @@ async function renderWeapons(weapons, weaponTemplates, moduleTemplates, weaponMo
                 : null;
 
             columns.forEach(col => {
-                const templateValue = template?.attributes?.[col.templateKey || col.key];
+                const templateValue = weapon.attributes?.[col.templateKey || col.key]
+                    ?? template?.attributes?.[col.templateKey || col.key];
                 const baseValue = col.key === 'caliber'
                     ? (templateValue || weapon.caliber || '')
                     : (
@@ -7267,7 +8472,8 @@ async function renderWeapons(weapons, weaponTemplates, moduleTemplates, weaponMo
 
         let slotsHtml = '';
         if (!isMelee && weapon.templateId) {
-            const weaponTemplate = weaponTemplates.find(t => t.id == weapon.templateId);
+            const weaponTemplate = weapon.attributes
+                ? weapon : weaponTemplates.find(t => t.id == weapon.templateId);
             if (weaponTemplate) {
                 const slots = weaponAttachmentSlots(weaponTemplate);
                 const installed = Array.isArray(weapon.installedModules) ? weapon.installedModules : [];
@@ -7293,50 +8499,29 @@ async function renderWeapons(weapons, weaponTemplates, moduleTemplates, weaponMo
 
         let magazineHtml = '';
         if (!isMelee && weapon.templateId) {
-            const weaponTemplate = weaponTemplates.find(t => t.id == weapon.templateId);
-            const hasFixedMagazine = weaponTemplate?.attributes?.fixedMagazine || false;
-
-            if (hasFixedMagazine) {
-                const maxAmmo = weaponTemplate.attributes?.magazine_size || 0;
-                const fixedAmmo = Array.isArray(weapon.fixedAmmo)
-                    ? weapon.fixedAmmo.filter(stack => Number(stack?.quantity) > 0)
-                    : [];
-                const stackedAmmo = fixedAmmo.reduce((sum, stack) => sum + Number(stack.quantity || 0), 0);
-                const totalAmmo = fixedAmmo.length ? stackedAmmo : Math.max(0, Number(weapon.ammo || 0));
-                const nextAmmo = fixedAmmo.length ? fixedAmmo[fixedAmmo.length - 1] : null;
-                const ammoBreakdown = fixedAmmo.length
-                    ? `<br><small>Состав: ${fixedAmmo.map(stack => `${formatAmmoStackLabel(stack)} (${stack.quantity})`).join(', ')}
-                        <br>▶ Следующий: ${formatAmmoStackLabel(nextAmmo)}</small>`
-                    : (totalAmmo > 0 ? '<br><small>Состав старых данных не указан</small>' : '');
-                magazineHtml = `<div style="margin-top: 10px; padding: 8px; background: rgba(0,0,0,0.1); border-radius: 4px;">
-                    <strong>Магазин:</strong>
-                    <div style="margin-left: 15px; display: flex; align-items: center; gap: 10px; margin-top: 5px;">
-                        <span>Несъёмный (${totalAmmo}/${maxAmmo})${ammoBreakdown}</span>
+            const fixed = Boolean(template?.attributes?.fixedMagazine ?? weapon.attributes?.fixedMagazine);
+            const installed = weapon.installedMagazine;
+            const rawStacks = fixed ? weapon.fixedAmmo : installed?.ammo;
+            const stacks = Array.isArray(rawStacks) ? rawStacks.filter(stack => Number(stack?.quantity) > 0) : [];
+            const totalAmmo = getWeaponAmmoCount(weapon);
+            const icon = magazineAmmoIcon(weapon, template, stacks);
+            let contents;
+            if (fixed) {
+                contents = `${renderMagazineAmmo(totalAmmo, template?.attributes?.magazine_size ?? weapon.attributes?.magazine_size, stacks, index, icon)}
+                    <div class="loadout-weapon-actions">
                         <button type="button" class="btn btn-sm btn-primary" onclick="reloadFixedMagazine(${index})">Зарядить</button>
                         <button type="button" class="btn btn-sm btn-danger" onclick="unloadFixedMagazine(${index})" ${totalAmmo <= 0 ? 'disabled' : ''}>Разрядить</button>
-                    </div>
-                </div>`;
+                    </div>`;
+            } else if (installed) {
+                contents = `${renderMagazineAmmo(totalAmmo, installed.capacity || 30, stacks, index, icon)}
+                    <button type="button" class="btn btn-sm btn-danger" onclick="unequipMagazineFromWeapon(${index})">Снять</button>`;
             } else {
-                const installedMag = weapon.installedMagazine;
-                magazineHtml = `<div style="margin-top: 10px; padding: 8px; background: rgba(0,0,0,0.1); border-radius: 4px;">
-                    <strong>Магазин:</strong>
-                    <div style="margin-left: 15px; display: flex; align-items: center; gap: 10px; margin-top: 5px;">`;
-                if (installedMag) {
-                    const totalAmmo = installedMag.ammo ? installedMag.ammo.reduce((sum, a) => sum + a.quantity, 0) : 0;
-                    let ammoBreakdown = '';
-                    if (installedMag.ammo && installedMag.ammo.length > 0) {
-                        const nextAmmo = installedMag.ammo[installedMag.ammo.length - 1];
-                        ammoBreakdown = `<br><small>Состав: ${installedMag.ammo.map(a => `${formatAmmoStackLabel(a)} (${a.quantity})`).join(', ')}`;
-                        if (nextAmmo) ammoBreakdown += `<br>▶ Следующий: ${formatAmmoStackLabel(nextAmmo)}`;
-                        ammoBreakdown += '</small>';
-                    }
-                    magazineHtml += `<span>${escapeHtml(installedMag.name)} (${totalAmmo}/${installedMag.capacity || 30})${ammoBreakdown}</span>`;
-                    magazineHtml += `<button type="button" class="btn btn-sm btn-danger" onclick="unequipMagazineFromWeapon(${index})">Снять</button>`;
-                } else {
-                    magazineHtml += `<button type="button" class="btn btn-sm btn-primary" onclick="equipMagazineToWeapon(${index})">Установить магазин</button>`;
-                }
-                magazineHtml += `</div></div>`;
+                contents = `<button type="button" class="btn btn-sm btn-primary" onclick="equipMagazineToWeapon(${index})">Установить магазин</button>`;
             }
+            magazineHtml = `<fieldset class="loadout-weapon-section loadout-magazine"><legend>Магазин</legend>
+                ${!fixed && installed?.name ? `<strong class="loadout-magazine-name">${escapeHtml(installed.name)}</strong>` : ''}
+                <div class="loadout-magazine-content">${contents}</div>
+            </fieldset>`;
         }
 
         const combatState = window.locationCombatState;
@@ -7379,25 +8564,19 @@ async function renderWeapons(weapons, weaponTemplates, moduleTemplates, weaponMo
             const drawnWeaponIndex = combatState?.current_character?.drawn_weapon_index;
             const activeWeaponIndex = isCombatActive ? drawnWeaponIndex : currentCharacterData?.activeWeaponIndex;
             const naturalWeapon = Boolean(weapon.naturalWeapon || meleeAttributes.natural_weapon);
-            const handsButton = naturalWeapon
-                ? '<button type="button" class="btn btn-sm btn-secondary" disabled>Врожденная атака</button>'
-                : isHeldWeaponIndex(activeWeaponIndex, index)
-                ? '<button type="button" class="btn btn-sm btn-secondary" disabled>В руках</button>'
-                : `<button type="button" class="btn btn-sm btn-primary" ${combatActionDisabled ? 'disabled' : ''} onclick="drawWeaponFromEquipment(${index})">${isCombatActive ? 'Достать оружие' : 'Взять в руки'}</button>`;
             const swingPrepared = combatState?.current_character?.melee_swing_round === combatState?.round_number;
-            attackButtonsHtml = handsButton + allowedAttacks.map((attackType) => {
+            attackButtonsHtml = allowedAttacks.map((attackType) => {
                 let meleeCost = Number(meleeAttributes.action_points) || getMeleeActionPointCost(weightClass, attackType);
                 if(backgroundIs(currentCharacterData,'Пожарный')&&weapon.name?.trim().toLowerCase()==='топор')meleeCost=Math.max(1,meleeCost-1);
                 const circular = String(attackType).toLowerCase().includes('круг');
                 const aimedButton = circular
                     ? ''
-                    : `<button type="button" class="btn btn-sm btn-warning" ${combatActionDisabled || !swingPrepared ? 'disabled' : ''} title="${swingPrepared ? 'Выбрать часть тела' : 'Сначала выполните Замах'}" onclick="useMeleeAttack(${index}, '${attackType}', true)">Прицельный: ${attackType.toLowerCase()} · ${meleeCost} ОД</button>`;
-                return `<button type="button" class="btn btn-sm btn-primary" ${combatActionDisabled ? 'disabled' : ''} onclick="useMeleeAttack(${index}, '${attackType}')">${attackType} · ${meleeCost} ОД</button>${aimedButton}`;
+                    : `<button type="button" class="btn btn-sm btn-warning" ${combatActionDisabled || !swingPrepared ? 'disabled' : ''} title="${swingPrepared ? 'Выбрать часть тела' : 'Сначала выполните Замах'}" onclick="useMeleeAttack(${index}, '${attackType}', true)">${meleeAttackIcon(attackType, true)}Прицельный: ${attackType.toLowerCase()} · ${meleeCost} ОД</button>`;
+                return `<button type="button" class="btn btn-sm btn-primary" ${combatActionDisabled ? 'disabled' : ''} onclick="useMeleeAttack(${index}, '${attackType}')">${meleeAttackIcon(attackType)}${attackType} · ${meleeCost} ОД</button>${aimedButton}`;
             }).join('');
             if (isCombatActive && isHeldWeaponIndex(activeWeaponIndex, index) && !naturalWeapon) {
-                attackButtonsHtml += allowedAttacks.filter(type=>!/(дроб|круг)/i.test(type)).map(type=>
-                    `<button type="button" class="btn btn-sm btn-secondary" ${combatActionDisabled?'disabled':''}
-                        onclick="throwMeleeWeapon(${index}, ${JSON.stringify(type).replaceAll('"','&quot;')})">Метнуть: ${escapeHtml(type)} · 2 ОД</button>`).join('');
+                attackButtonsHtml += `<button type="button" class="btn btn-sm btn-secondary" ${combatActionDisabled?'disabled':''}
+                    onclick="throwMeleeWeapon(${index})">${combatActionIcon('throw')}Метнуть · 2 ОД</button>`;
             }
         } else {
             attackButtonsHtml = renderRangedAttackButtons(weapon, template, index, combatActionDisabled);
@@ -7405,17 +8584,21 @@ async function renderWeapons(weapons, weaponTemplates, moduleTemplates, weaponMo
 
         let grenadeLauncherHtml = '';
         if (!isMelee) {
-            if (weapon.installedModules?.some(m=>m.attributes?.bayonet)) {
-                attackButtonsHtml += `<button type="button" class="btn btn-sm btn-primary" ${combatActionDisabled?'disabled':''} onclick="useMeleeAttack(${index}, 'bayonet')">Колющий штыком · 2 ОД</button>`;
-            }
             const launcher = weapon.installedModules?.find(m => m.slotType === 'handguard' && m.attributes?.type === 'grenade_launcher');
             if (launcher) {
-                const isLoaded = launcher.loaded || false;
-                if (isLoaded) {
-                    grenadeLauncherHtml = `<button type="button" class="btn btn-sm btn-warning" ${combatActionDisabled ? 'disabled' : ''} onclick="fireGrenadeLauncher(${index})" style="margin-left: 5px;" title="${combatActionDisabled ? 'Сейчас не ход этого персонажа' : 'Выстрел из подствольника'}">💣 Выстрел ГП</button>`;
-                } else {
-                    grenadeLauncherHtml = `<button type="button" class="btn btn-sm btn-secondary" ${combatActionDisabled ? 'disabled' : ''} onclick="reloadGrenadeLauncher(${index})" style="margin-left: 5px;" title="${combatActionDisabled ? 'Сейчас не ход этого персонажа' : 'Зарядить подствольник'}">➕ Зарядить ГП</button>`;
-                }
+                const grenade = launcher.loaded && launcher.loadedGrenade;
+                grenadeLauncherHtml = `<fieldset class="loadout-weapon-section loadout-magazine loadout-underbarrel">
+                    <legend>Подствольник</legend>
+                    <div class="loadout-magazine-content">
+                        <span class="loadout-ammo-level" data-ammo-icon="grenade">
+                            <i class="loadout-ammo-round${grenade ? ' is-loaded' : ''}" style="--round-fill:${grenade ? 100 : 0}%" aria-hidden="true"></i>
+                            <span>${grenade ? escapeHtml(grenade.name || 'Заряжен') : 'Не заряжен'}</span>
+                        </span>
+                        ${grenade
+                            ? `<button type="button" class="btn btn-sm btn-warning" ${combatActionDisabled ? 'disabled' : ''} onclick="fireGrenadeLauncher(${index})">${combatActionIcon('launcher')}Выстрел из подствольника</button>`
+                            : `<button type="button" class="btn btn-sm btn-secondary" ${combatActionDisabled ? 'disabled' : ''} onclick="reloadGrenadeLauncher(${index})">Зарядить подствольник</button>`}
+                    </div>
+                </fieldset>`;
             }
         }
 
@@ -7425,18 +8608,22 @@ async function renderWeapons(weapons, weaponTemplates, moduleTemplates, weaponMo
             modificationsHtml += renderLegacyModification(mod);
         });
 
+        const gripControls = renderWeaponGripControl(weapon, index);
+        const contactButtons = knifeMelee ? renderKnifeMeleeButtons(knifeMelee, index, combatActionDisabled)
+            : isMelee ? '' : renderFirearmMeleeButtons(weapon, template, index, combatActionDisabled);
         weaponsHtml.push(`
             <div data-weapon-index="${index}" ${weapon.templateId ? `data-item-template-id="${weapon.templateId}"` : ''} style="border:1px solid var(--panel-border); padding:10px; margin-bottom:10px;">
                 ${renderCreatedByPlayerBadge(weapon)}
-                <strong>${escapeHtml(weapon.name || weapon.model || 'Оружие')}</strong>
                 ${jamHtml}
-                <div class="loadout-weapon-actions">
-                    ${renderWeaponGripControl(weapon, index)}
-                    ${attackButtonsHtml}
-                    ${grenadeLauncherHtml}
-                </div>
                 ${magazineHtml}
-                <details class="loadout-weapon-stats" data-equipment-panel="weapon-stats-${index}" ${equipmentOpenPanels.has(`weapon-stats-${index}`) ? 'open' : ''}>
+                ${attackButtonsHtml ? `<fieldset class="loadout-weapon-section loadout-attack-actions"><legend>Атаки</legend>
+                    <div class="loadout-weapon-actions">${attackButtonsHtml}</div>${isMelee ? '' : shootingWarningOptions()}</fieldset>` : ''}
+                ${gripControls || contactButtons ? `<fieldset class="loadout-weapon-section"><legend>Хват</legend>
+                    ${gripControls ? `<div class="loadout-weapon-actions">${gripControls}</div>` : ''}
+                    ${contactButtons ? `<div class="loadout-weapon-actions loadout-contact-actions"><span>Ближний бой</span>${contactButtons}</div>` : ''}
+                </fieldset>` : ''}
+                ${grenadeLauncherHtml}
+                <details class="loadout-weapon-stats" data-equipment-panel="weapon-stats-${index}" data-equipment-state-key="weapon-${escapeHtml(weapon.id ?? index)}-specs" ${equipmentOpenPanels.has(`weapon-${weapon.id ?? index}-specs`) ? 'open' : ''}>
                     <summary>Характеристики и модули</summary>
                     ${fieldsHtml}
                     ${slotsHtml}
@@ -7452,9 +8639,21 @@ async function renderWeapons(weapons, weaponTemplates, moduleTemplates, weaponMo
         `);
     }
     container.innerHTML = weaponsHtml.join('');
+    bindShootingWarningOptions(container);
     weapons.forEach((weapon, index) => {
-        const button = createGroundStashButton(weapon, ['weapons', index]);
-        if (button) container.querySelector(`[data-weapon-index="${index}"] .loadout-weapon-actions`)?.append(button);
+        const path = ['weapons', index];
+        const card = container.querySelector(`[data-weapon-index="${index}"]`);
+        const magazine = card?.querySelector('.loadout-magazine:not(.loadout-underbarrel) .loadout-magazine-content');
+        const management = card?.querySelector('.loadout-weapon-management');
+        const suppliesTarget = magazine || management;
+        if (suppliesTarget) {
+            const template = weapon.attributes ? weapon
+                : weaponTemplates.find(entry => Number(entry.id) === Number(weapon.templateId));
+            const supplies = createWeaponSuppliesButton(weapon, path, template);
+            if (supplies) suppliesTarget.append(supplies);
+        }
+        const button = createGroundStashButton(weapon, path);
+        if (button) management?.append(button);
     });
 }
 
@@ -7467,7 +8666,8 @@ window.equipModuleToWeapon = async function(weaponIndex, slotType) {
     }
 
     const weaponTemplates = await loadTemplatesForLobby('weapon');
-    const weaponTemplate = weaponTemplates.find(t => t.id == weapon.templateId);
+    const weaponTemplate = await templateForIssuedItem(weapon, weaponTemplates)
+        || (weapon.attributes?.knife_melee ? weapon : null);
     if (!weaponTemplate || !weaponAttachmentSlots(weaponTemplate).some(slot => slot.type === slotType)) {
         showNotification('У этого оружия нет выбранного слота');
         return;
@@ -7598,7 +8798,7 @@ window.shortenWeaponBarrel = async function(weaponIndex) {
     const weapon = currentCharacterData.weapons?.[weaponIndex];
     if (!weapon?.templateId) return showNotification('Выберите оружие из каталога');
     const templates = await loadTemplatesForLobby('weapon');
-    const template = templates.find(item => item.id == weapon.templateId);
+    const template = await templateForIssuedItem(weapon, templates);
     if (!template || !weaponAttachmentSlots(template).some(slot => slot.type === 'barrel'))
         return showNotification('У этого оружия нет слота ствола');
     const modules = weapon.installedModules || [];
@@ -7631,19 +8831,19 @@ window.confirmEquipModule = function(weaponIndex, slotType) {
     if (!selected) return;
 
     const weapon = currentCharacterData.weapons[weaponIndex];
+    if (!weapon || getItemByPath(selected.path) !== selected.item
+        || (weapon.installedModules || []).some(module => module.slotType === slotType)) return;
     if (!weapon.installedModules) weapon.installedModules = [];
 
-    // Удаляем модуль из инвентаря по пути
-    if (!removeItemByPath(selected.path)) {
+    const installedModule = takeOneForEquipment(selected.path, selected.item);
+    if (!installedModule) {
         showNotification('Не удалось найти модуль в инвентаре');
         return;
     }
 
     // Добавляем в установленные
     weapon.installedModules.push({
-        id: selected.item.id,
-        templateId: selected.item.templateId,
-        name: selected.item.name,
+        ...installedModule,
         slotType: slotType,
         modifiers: selected.item.attributes?.modifiers || {}
     });
@@ -7673,7 +8873,7 @@ window.unequipModuleFromWeapon = async function(weaponIndex, slotType) {
     let restoredItem;
     if (installedMod.templateId) {
         const templates = await loadTemplatesForLobby('weapon_module');
-        const template = templates.find(t => t.id === installedMod.templateId);
+        const template = await templateForIssuedItem(installedMod, templates);
         if (template) {
             restoredItem = createItemFromTemplate(template);
         } else {
@@ -7735,7 +8935,7 @@ window.equipMagazineToWeapon = async function(weaponIndex) {
     if (!weapon.templateId) { showNotification('Оружие должно быть основано на шаблоне'); return; }
 
     const weaponTemplates = await loadTemplatesForLobby('weapon');
-    const weaponTemplate = weaponTemplates.find(t => t.id == weapon.templateId);
+    const weaponTemplate = await templateForIssuedItem(weapon, weaponTemplates);
     const weaponCaliber = getItemCaliber(weaponTemplate);
 
     const inventoryMagazines = [];
@@ -7743,20 +8943,7 @@ window.equipMagazineToWeapon = async function(weaponIndex) {
     const collectMagazines = (items, path) => {
         if (!Array.isArray(items)) return;
         items.forEach((item, idx) => {
-            if (
-                item.category === 'magazine'
-                && !isAmmoFeederTool(item)
-                && !isAmmoLoadingDevice(item)
-            ) {
-                // Проверка калибра
-                const itemCaliber = getItemCaliber(item);
-                if (weaponCaliber && itemCaliber && itemCaliber !== weaponCaliber) return;
-                // Проверка совместимости по списку оружий (если список не пуст)
-                const compatible = getMagazineCompatibleWeaponIds(item);
-                if (
-                    compatible.length > 0
-                    && !compatible.includes(Number(weapon.templateId))
-                ) return;
+            if (isDetachableMagazineCompatible(item, weapon.templateId, weaponCaliber)) {
                 inventoryMagazines.push({ item, path: path.concat(idx) });
             }
             if (item.contents) collectMagazines(item.contents, path.concat(idx, 'contents'));
@@ -7969,7 +9156,7 @@ window.reloadFixedMagazine = async function(weaponIndex) {
     if (!weapon) return;
 
     const weaponTemplates = await loadTemplatesForLobby('weapon');
-    const weaponTemplate = weaponTemplates.find(t => t.id == weapon.templateId);
+    const weaponTemplate = await templateForIssuedItem(weapon, weaponTemplates);
     if (!weaponTemplate || !weaponTemplate.attributes?.fixedMagazine) {
         showNotification('Это оружие использует сменные магазины');
         return;
@@ -8153,7 +9340,7 @@ window.reloadFixedMagazine = async function(weaponIndex) {
                 ? loaderItems[selectedLoaderIdx]
                 : (selectedAmmoIdx !== '' && ammoItems.length > 0 ? ammoItems[selectedAmmoIdx] : null);
             if (!selected) {
-                showNotification('Выберите подавач, ленту или патроны');
+                showNotification('Выберите снаряжатель магазина, ленту или патроны');
                 return;
             }
             const amount = Math.min(needed, ammoSourceCount(selected.item));
@@ -8187,7 +9374,7 @@ window.reloadFixedMagazine = async function(weaponIndex) {
             ? loaderItems[selectedLoaderIdx]
             : (selectedAmmoIdx !== '' && ammoItems.length > 0 ? ammoItems[selectedAmmoIdx] : null);
         if (!selected) {
-            showNotification('Выберите подавач, ленту или патроны');
+            showNotification('Выберите снаряжатель магазина, ленту или патроны');
             return;
         }
 
@@ -8340,7 +9527,7 @@ window.removeArmorContainerItem = async function(containerIndex) {
 function isArtifactContainer(item) {
     if (item.category !== 'container') return false;
     const allTemplates = allTemplatesCache || [];
-    const template = allTemplates.find(t => t.id === item.templateId);
+    const template = item.attributes ? item : allTemplates.find(t => t.id === item.templateId);
     if (!template) return false;
     const slots = template.attributes?.slots || [];
     return slots.some(s => s.type === 'artifact');
@@ -8389,7 +9576,7 @@ window.changeMagazineAmmo = async function(pathStr, delta) {
     const mag = getItemByPath(path);
     if (!mag || mag.category !== 'magazine') return;
     if (isAmmoFeederTool(mag)) {
-        showNotification('Подавач не хранит патроны');
+        showNotification('Снаряжатель магазина не хранит патроны');
         return;
     }
 
@@ -8416,15 +9603,14 @@ window.changeMagazineAmmo = async function(pathStr, delta) {
         const last = mag.ammo[mag.ammo.length - 1];
         const templateId = last.templateId;
         const allTemplates = await getAllItemTemplates();
-        const ammoTemplate = allTemplates.find(t => t.id === templateId);
+        const ammoTemplate = await templateForIssuedItem(last, allTemplates);
         if (!ammoTemplate) { showNotification('Шаблон патронов не найден'); return; }
 
         // Уменьшаем количество в магазине
         last.quantity -= 1;
         if (last.quantity <= 0) mag.ammo.pop();
 
-        const returnedAmmo = createItemFromTemplate(ammoTemplate);
-        applyAmmoVariantToItem(returnedAmmo, ammoTemplate, last.ammo_variant || null);
+        const returnedAmmo = { ...createItemFromTemplate(ammoTemplate), ...structuredClone(last), quantity: 1 };
         addAmmoToInventorySlots(targetArray, returnedAmmo, 1);
 
         updateMagazineWeight(mag);
@@ -8442,7 +9628,7 @@ window.reloadMagazineFromInventory = async function(pathStr) {
     const mag = getItemByPath(path);
     if (!mag || mag.category !== 'magazine') return;
     if (isAmmoFeederTool(mag)) {
-        showNotification('Подавач используется при зарядке другого магазина');
+        showNotification('Снаряжатель магазина используется при зарядке другого магазина');
         return;
     }
 
@@ -8651,7 +9837,7 @@ window.confirmReloadMagazine = async function(pathStr) {
         feederTool = feederTools.length === 1
             ? feederTools[0]
             : await chooseConsumableApplication(
-                'Выберите подавач',
+                'Выберите снаряжатель магазина',
                 feederTools.map(entry => ({
                     ...entry,
                     label: entry.item.name,
@@ -8685,18 +9871,10 @@ async function returnAmmoStacksToInventory(ammoStacks, targetArray) {
     for (const ammoEntry of ammoStacks) {
         const quantity = Math.max(0, Number(ammoEntry?.quantity || 0));
         if (quantity <= 0) continue;
-        const template = allTemplates.find(t => t.id == ammoEntry.templateId);
+        const template = await templateForIssuedItem(ammoEntry, allTemplates);
         const category = template?.category || ammoEntry.category || 'ammo';
-        const newAmmo = template
-            ? createItemFromTemplate(template)
-            : {
-                ...ammoEntry,
-                attributes: { ...(ammoEntry.attributes || {}) },
-                category,
-            };
-        if (template) {
-            applyAmmoVariantToItem(newAmmo, template, ammoEntry.ammo_variant || null);
-        }
+        const newAmmo = { ...(template ? createItemFromTemplate(template) : {}),
+            ...structuredClone(ammoEntry), category };
         addAmmoToInventorySlots(targetArray, newAmmo, quantity);
     }
 }
@@ -8705,7 +9883,7 @@ window.unloadFixedMagazine = async function(weaponIndex) {
     const weapon = currentCharacterData.weapons?.[weaponIndex];
     if (!weapon) return;
     const weaponTemplates = await loadTemplatesForLobby('weapon');
-    const weaponTemplate = weaponTemplates.find(template => template.id == weapon.templateId);
+    const weaponTemplate = await templateForIssuedItem(weapon, weaponTemplates);
     if (!weaponTemplate?.attributes?.fixedMagazine) {
         showNotification('Это оружие использует сменный магазин');
         return;
@@ -8794,47 +9972,6 @@ function formatAmmoStackLabel(ammoItem) {
     return variant ? `${ammoItem.name} (${getAmmoVariantLabel(variant)})` : ammoItem.name;
 }
 
-
-window.openVisorModificationsModal = function(itemPathStr, slotType) {
-    const targetPath = JSON.parse(itemPathStr);
-    const helmet = getItemByPath(targetPath);
-    if (!helmet || !helmet.installedModules) {
-        showNotification('Шлем или забрало не найдены');
-        return;
-    }
-    const visor = helmet.installedModules.find(m => m.slotType === slotType);
-    if (!visor) {
-        showNotification('Забрало не установлено');
-        return;
-    }
-
-    const oldModal = document.getElementById('visor-modifications-modal');
-    if (oldModal) oldModal.remove();
-
-    const modal = document.createElement('div');
-    modal.id = 'visor-modifications-modal';
-    modal.className = 'modal';
-    modal.innerHTML = `
-        <div class="modal-content">
-            <span class="close" onclick="this.closest('.modal').remove()">&times;</span>
-            <h3>Модификации забрала</h3>
-            <div id="installed-mods-list">
-                ${(visor.modifications || []).length
-                    ? visor.modifications.map(mod => mod.ruleId ? renderRuleModification(mod) : renderLegacyModification(mod)).join('')
-                    : '<p>Нет установленных модификаций</p>'}
-            </div>
-            <div class="form-actions" style="margin-top:15px;">
-                <button class="btn btn-secondary" id="close-modal-btn">Закрыть</button>
-            </div>
-        </div>
-    `;
-    document.body.appendChild(modal);
-
-    modal.querySelector('#close-modal-btn').onclick = () => modal.remove();
-    modal.querySelector('.close').onclick = () => modal.remove();
-
-    modal.style.display = 'flex';
-};
 
 function resetEquipmentPreset(type) {
     if (!currentCharacterData.equipment) currentCharacterData.equipment = {};
@@ -9034,6 +10171,18 @@ async function runEquipmentModuleAction(operation, targetPath, slotType, itemPat
     return result;
 }
 
+async function templateForIssuedItem(item, templates) {
+    if (Number.isSafeInteger(item.templateId) && item.templateId >= 1_000_000) {
+        try {
+            return await Server.getLobbyItemRules(currentLobbyId, item.templateId - 1_000_000, item.templateVersion);
+        } catch (error) {
+            showNotification(error.message || 'Не удалось загрузить сохранённые правила предмета');
+            return null;
+        }
+    }
+    return templates.find(template => template.id === item.templateId);
+}
+
 window.equipArmorFromInventory = async function(itemPath) {
     const characterId = currentCharacterId;
     const sheet = document.getElementById('character-sheet-form');
@@ -9065,7 +10214,7 @@ async function legacyEquipArmorFromInventory(itemPath) {
         return;
     }
     const templates = await loadTemplatesForLobby('armor');
-    const template = templates.find(t => t.id === item.templateId);
+    const template = await templateForIssuedItem(item, templates);
     if (!template) {
         showNotification('Шаблон брони не найден');
         return;
@@ -9173,7 +10322,7 @@ async function legacyEquipHelmetFromInventory(itemPath) {
         return;
     }
     const templates = await loadTemplatesForLobby('helmet');
-    const template = templates.find(t => t.id === item.templateId);
+    const template = await templateForIssuedItem(item, templates);
     if (!template) {
         showNotification('Шаблон шлема не найден');
         return;
@@ -9250,7 +10399,7 @@ async function legacyEquipGasMaskFromInventory(itemPath) {
         return;
     }
     const templates = await loadTemplatesForLobby('gas_mask');
-    const template = templates.find(t => t.id === item.templateId);
+    const template = await templateForIssuedItem(item, templates);
     if (!template) {
         showNotification('Шаблон противогаза не найден');
         return;
@@ -9313,7 +10462,7 @@ window.equipWeaponFromInventory = async function(itemPath) {
     }
 
     const templates = await loadTemplatesForLobby('weapon');
-    const template = templates.find(t => t.id === item.templateId);
+    const template = await templateForIssuedItem(item, templates);
     if (!template) {
         showNotification('Шаблон оружия не найден');
         return;
@@ -9363,14 +10512,15 @@ window.equipWeaponFromInventory = async function(itemPath) {
         requiresManualCycle: Boolean(item.requiresManualCycle)
     };
 
-    if (!removeItemByPath(itemPath)) {
+    const equippedWeapon = takeOneForEquipment(itemPath, item, weaponToEquip);
+    if (!equippedWeapon) {
         showNotification('Не удалось найти оружие в инвентаре');
         return;
     }
 
     // Добавляем в массив оружия
     if (!currentCharacterData.weapons) currentCharacterData.weapons = [];
-    currentCharacterData.weapons.push(weaponToEquip);
+    currentCharacterData.weapons.push(equippedWeapon);
 
     renderEquipmentTab(currentCharacterData);
     renderInventoryTab(currentCharacterData);
@@ -9386,7 +10536,7 @@ window.equipMeleeWeaponFromInventory = async function(itemPath) {
         return;
     }
     const templates = await loadTemplatesForLobby('melee_weapon');
-    const template = templates.find(t => t.id === item.templateId);
+    const template = await templateForIssuedItem(item, templates);
     if (!template) {
         showNotification('Шаблон оружия не найден');
         return;
@@ -9423,13 +10573,14 @@ window.equipMeleeWeaponFromInventory = async function(itemPath) {
         installedModules: item.installedModules ? [...item.installedModules] : []
     };
 
-    if (!removeItemByPath(itemPath)) {
+    const equippedWeapon = takeOneForEquipment(itemPath, item, weaponToEquip);
+    if (!equippedWeapon) {
         showNotification('Не удалось найти оружие в инвентаре');
         return;
     }
 
     if (!currentCharacterData.weapons) currentCharacterData.weapons = [];
-    currentCharacterData.weapons.push(weaponToEquip);
+    currentCharacterData.weapons.push(equippedWeapon);
 
     renderEquipmentTab(currentCharacterData);
     renderInventoryTab(currentCharacterData);
@@ -9446,7 +10597,7 @@ window.equipBeltFromInventory = async function(itemPath) {
     }
 
     const templates = await loadTemplatesForLobby('belt');
-    const template = templates.find(t => t.id === item.templateId);
+    const template = await templateForIssuedItem(item, templates);
     if (!template) {
         showNotification('Шаблон пояса не найден');
         return;
@@ -9516,7 +10667,7 @@ window.equipVestFromInventory = async function(itemPath) {
     }
 
     const templates = await loadTemplatesForLobby('vest');
-    const template = templates.find(t => t.id === item.templateId);
+    const template = await templateForIssuedItem(item, templates);
     if (!template && !item.model) {
         showNotification('Шаблон разгрузки не найден');
         return;
@@ -9598,6 +10749,7 @@ window.equipBackpackFromInventory = async function(itemPath) {
     delete currentCharacterData.inventory.backpackModel;
     currentCharacterData.equipment.backpack = backpackToEquip;
 
+    await renderEquipmentTab(currentCharacterData);
     await renderInventoryTab(currentCharacterData);
     scheduleAutoSave();
     forceSyncCharacter();
@@ -9629,6 +10781,7 @@ window.unequipBackpack = async function() {
     delete currentCharacterData.inventory.backpackModel;
     delete currentCharacterData.equipment.backpack;
 
+    await renderEquipmentTab(currentCharacterData);
     await renderInventoryTab(currentCharacterData);
     scheduleAutoSave();
     forceSyncCharacter();
@@ -9649,7 +10802,8 @@ window.equipDetectorFromInventory = async function(itemPath) {
         return;
     }
 
-    if (!removeItemByPath(itemPath)) {
+    const detector = takeOneForEquipment(itemPath, item);
+    if (!detector) {
         showNotification('Не удалось найти предмет в инвентаре');
         return;
     }
@@ -9662,9 +10816,9 @@ window.equipDetectorFromInventory = async function(itemPath) {
     }
 
     if (!currentCharacterData.equipment) currentCharacterData.equipment = {};
-    item.bonus = item.bonus ?? item.attributes?.bonus ?? 0;
-    item.installedModules = Array.isArray(item.installedModules) ? item.installedModules : [];
-    currentCharacterData.equipment.detector = item;
+    detector.bonus = detector.bonus ?? detector.attributes?.bonus ?? 0;
+    detector.installedModules = Array.isArray(detector.installedModules) ? detector.installedModules : [];
+    currentCharacterData.equipment.detector = detector;
 
     await renderEquipmentTab(currentCharacterData);
     await renderInventoryTab(currentCharacterData);
@@ -9752,7 +10906,7 @@ window.equipHeadphonesFromInventory = async function(itemPath) {
         return;
     }
     const templates = await loadTemplatesForLobby('headphones');
-    const template = templates.find(t => t.id === item.templateId);
+    const template = await templateForIssuedItem(item, templates);
     if (!template) {
         showNotification('Шаблон наушников не найден');
         return;
@@ -9765,15 +10919,15 @@ window.equipHeadphonesFromInventory = async function(itemPath) {
         noiseAbsorption: item.noiseAbsorption ?? template.attributes?.noise_absorption ?? 0,
         awarenessBonus: item.awarenessBonus ?? template.attributes?.awareness_bonus ?? 0,
     };
-    if (!removeItemByPath(itemPath)) {
+    const headphones = takeOneForEquipment(itemPath, item, headphonesToEquip);
+    if (!headphones) {
         showNotification('Не удалось найти предмет в инвентаре');
         return;
     }
     // Снимаем старые наушники, если были
     const oldHeadphones = currentCharacterData.equipment?.headphones;
     if (oldHeadphones && oldHeadphones.templateId) {
-        const oldTemplates = await loadTemplatesForLobby('headphones');
-        const oldTemplate = oldTemplates.find(t => t.id === oldHeadphones.templateId);
+        const oldTemplate = await templateForIssuedItem(oldHeadphones, templates);
         if (oldTemplate) {
             const oldItem = createItemFromTemplate(oldTemplate);
             oldItem.deafeningCoef = oldHeadphones.deafeningCoef;
@@ -9783,7 +10937,7 @@ window.equipHeadphonesFromInventory = async function(itemPath) {
         }
     }
     if (!currentCharacterData.equipment) currentCharacterData.equipment = {};
-    currentCharacterData.equipment.headphones = headphonesToEquip;
+    currentCharacterData.equipment.headphones = headphones;
     await renderEquipmentTab(currentCharacterData);
     await renderInventoryTab(currentCharacterData);
     scheduleAutoSave();
@@ -9798,12 +10952,12 @@ window.unequipHeadphones = async function() {
         return;
     }
     const templates = await loadTemplatesForLobby('headphones');
-    const template = templates.find(t => t.id === headphones.templateId);
+    const template = await templateForIssuedItem(headphones, templates);
     if (!template) {
         showNotification('Шаблон наушников не найден');
         return;
     }
-    const restoredItem = createItemFromTemplate(template);
+    const restoredItem = {...createItemFromTemplate(template), ...structuredClone(headphones), quantity:1};
     restoredItem.deafeningCoef = headphones.deafeningCoef;
     restoredItem.noiseAbsorption = headphones.noiseAbsorption;
     restoredItem.awarenessBonus = headphones.awarenessBonus;
@@ -9822,23 +10976,30 @@ window.equipGlassesFromInventory = async function(itemPath) {
         showNotification('Этот предмет нельзя надеть как очки');
         return;
     }
-    // Проверка совместимости с противогазом
-    if (item.attributes?.incompatible_with_gasmask && currentCharacterData.equipment?.gasMask) {
-        showNotification('Нельзя надеть эти очки вместе с противогазом');
-        return;
-    }
-    // Проверка совместимости с забралом шлема
-    if (item.attributes?.incompatible_with_visor) {
-        const helmet = currentCharacterData.equipment?.helmet;
-        if (helmet && helmet.installedModules?.some(m => m.slotType === 'visor'&&!m.protectionDisabled&&!m.stopLayerBroken)) {
-            showNotification('Нельзя надеть эти очки вместе со шлемом, имеющим забрало');
-            return;
-        }
-    }
     const templates = await loadTemplatesForLobby('glasses');
-    const template = templates.find(t => t.id === item.templateId);
+    const template = await templateForIssuedItem(item, templates);
     if (!template) {
         showNotification('Шаблон очков не найден');
+        return;
+    }
+    const equipment = currentCharacterData.equipment;
+    const helmet = equipment?.helmet;
+    const helmetTemplate = helmet?.templateId
+        ? (await loadTemplatesForLobby('helmet')).find(entry => Number(entry.id) === Number(helmet.templateId))
+        : null;
+    const mask = equipment?.gasMask;
+    const maskTemplate = mask?.templateId
+        ? (await loadTemplatesForLobby('gas_mask')).find(entry => Number(entry.id) === Number(mask.templateId))
+        : null;
+    if (((mask?.templateId || mask?.name) && !isRespirator(mask, maskTemplate)) || isGasMaskHelmet(helmetTemplate, helmet)) {
+        showNotification('С этим противогазом или шлемом-противогазом очки несовместимы');
+        return;
+    }
+    const attrs = {...template.attributes, ...item.attributes};
+    const protective = attrs.incompatible_with_visor || Number(item.eyePhysicalProtection ?? attrs.eye_physical_protection) > 0
+        || /^противоосколочные очки/iu.test(template.name);
+    if (protective && (helmetHasVisor(helmet, helmetTemplate) || armorHasIntegratedHelmet(equipment?.armor))) {
+        showNotification('Противоосколочные очки нельзя носить со шлемом с забралом');
         return;
     }
     const glassesToEquip = {
@@ -9850,14 +11011,14 @@ window.equipGlassesFromInventory = async function(itemPath) {
         flashProtection: item.flashProtection ?? template.attributes?.flash_protection ?? 1,
         eyePhysicalProtection: item.eyePhysicalProtection ?? template.attributes?.eye_physical_protection ?? 0,
     };
-    if (!removeItemByPath(itemPath)) {
+    const glasses = takeOneForEquipment(itemPath, item, glassesToEquip);
+    if (!glasses) {
         showNotification('Не удалось найти предмет в инвентаре');
         return;
     }
     const oldGlasses = currentCharacterData.equipment?.glasses;
     if (oldGlasses && oldGlasses.templateId) {
-        const oldTemplates = await loadTemplatesForLobby('glasses');
-        const oldTemplate = oldTemplates.find(t => t.id === oldGlasses.templateId);
+        const oldTemplate = await templateForIssuedItem(oldGlasses, templates);
         if (oldTemplate) {
             const oldItem = createItemFromTemplate(oldTemplate);
             oldItem.charismaBonus = oldGlasses.charismaBonus;
@@ -9867,7 +11028,7 @@ window.equipGlassesFromInventory = async function(itemPath) {
         }
     }
     if (!currentCharacterData.equipment) currentCharacterData.equipment = {};
-    currentCharacterData.equipment.glasses = glassesToEquip;
+    currentCharacterData.equipment.glasses = glasses;
     await renderEquipmentTab(currentCharacterData);
     await renderInventoryTab(currentCharacterData);
     scheduleAutoSave();
@@ -9882,12 +11043,12 @@ window.unequipGlasses = async function() {
         return;
     }
     const templates = await loadTemplatesForLobby('glasses');
-    const template = templates.find(t => t.id === glasses.templateId);
+    const template = await templateForIssuedItem(glasses, templates);
     if (!template) {
         showNotification('Шаблон очков не найден');
         return;
     }
-    const restoredItem = createItemFromTemplate(template);
+    const restoredItem = {...createItemFromTemplate(template), ...structuredClone(glasses), quantity:1};
     restoredItem.charismaBonus = glasses.charismaBonus;
     restoredItem.flashProtection = glasses.flashProtection;
     restoredItem.eyePhysicalProtection = glasses.eyePhysicalProtection;
@@ -9915,7 +11076,7 @@ window.equipGlovesFromInventory = async function(itemPath, itemId = null) {
         }
         ({item, path: itemPath} = entry);
     }
-    const template = templates.find(t => t.id === item.templateId);
+    const template = await templateForIssuedItem(item, templates);
     if (!template) {
         showNotification('Шаблон перчаток не найден');
         return;
@@ -9941,7 +11102,7 @@ window.equipGlovesFromInventory = async function(itemPath, itemId = null) {
     }
     const oldGloves = currentCharacterData.equipment?.gloves;
     if (oldGloves && oldGloves.templateId) {
-        const oldTemplate = templates.find(t => t.id === oldGloves.templateId);
+        const oldTemplate = await templateForIssuedItem(oldGloves, templates);
         if (oldTemplate) {
             const oldItem = {...createItemFromTemplate(oldTemplate),...structuredClone(oldGloves)};
             oldItem.charismaBonus = oldGloves.charismaBonus;
@@ -9965,7 +11126,7 @@ window.unequipGloves = async function() {
         return;
     }
     const templates = await loadTemplatesForLobby('gloves');
-    const template = templates.find(t => t.id === gloves.templateId);
+    const template = await templateForIssuedItem(gloves, templates);
     if (!template) {
         showNotification('Шаблон перчаток не найден');
         return;
@@ -9985,23 +11146,24 @@ window.unequipGloves = async function() {
 // Кольцо
 window.equipRingFromInventory = async function(itemPath) {
     const item = getItemByPath(itemPath);
-    if (!item || item.category !== 'jewelry' || item.subcategory !== 'ring') {
+    if (!item || item.category !== 'jewelry' || (item.attributes?.slot_type || item.subcategory) !== 'ring') {
         showNotification('Этот предмет нельзя надеть как кольцо');
         return;
     }
     const templates = await loadTemplatesForLobby('jewelry');
-    const template = templates.find(t => t.id === item.templateId);
+    const template = await templateForIssuedItem(item, templates);
     if (!template) { showNotification('Шаблон не найден'); return; }
     const toEquip = {
         templateId: template.id,
         name: template.name,
         charismaBonus: item.charismaBonus ?? template.attributes?.charisma_bonus ?? 0,
     };
-    if (!removeItemByPath(itemPath)) return;
+    const equipped = takeOneForEquipment(itemPath, item, toEquip);
+    if (!equipped) return;
     const old = currentCharacterData.equipment?.ring;
     if (old && old.templateId) restoreItemToPath(old, itemPath);
     if (!currentCharacterData.equipment) currentCharacterData.equipment = {};
-    currentCharacterData.equipment.ring = toEquip;
+    currentCharacterData.equipment.ring = equipped;
     await renderEquipmentTab(currentCharacterData);
     await renderInventoryTab(currentCharacterData);
     scheduleAutoSave(); forceSyncCharacter();
@@ -10012,9 +11174,9 @@ window.unequipRing = async function() {
     const item = currentCharacterData.equipment?.ring;
     if (!item || !item.templateId) { showNotification('Кольцо не надето'); return; }
     const templates = await loadTemplatesForLobby('jewelry');
-    const template = templates.find(t => t.id === item.templateId);
+    const template = await templateForIssuedItem(item, templates);
     if (!template) { showNotification('Шаблон не найден'); return; }
-    const restored = createItemFromTemplate(template);
+    const restored = {...createItemFromTemplate(template), ...structuredClone(item), quantity:1};
     restored.charismaBonus = item.charismaBonus;
     delete currentCharacterData.equipment.ring;
     storeRemovedEquipment(restored);
@@ -10027,12 +11189,12 @@ window.unequipRing = async function() {
 // Амулет / цепочка
 window.equipNecklaceFromInventory = async function(itemPath) {
     const item = getItemByPath(itemPath);
-    if (!item || item.category !== 'jewelry' || (item.subcategory !== 'necklace' && item.subcategory !== 'amulet')) {
+    if (!item || item.category !== 'jewelry' || !['necklace','amulet'].includes(item.attributes?.slot_type || item.subcategory)) {
         showNotification('Этот предмет нельзя надеть как амулет или цепочку');
         return;
     }
     const templates = await loadTemplatesForLobby('jewelry');
-    const template = templates.find(t => t.id === item.templateId);
+    const template = await templateForIssuedItem(item, templates);
     if (!template) {
         showNotification('Шаблон не найден');
         return;
@@ -10045,14 +11207,14 @@ window.equipNecklaceFromInventory = async function(itemPath) {
     };
     toEquip.charismaBonus = parseFloat(toEquip.charismaBonus) || 0;
 
-    if (!removeItemByPath(itemPath)) {
+    const equipped = takeOneForEquipment(itemPath, item, toEquip);
+    if (!equipped) {
         showNotification('Не удалось найти предмет в инвентаре');
         return;
     }
     const old = currentCharacterData.equipment?.necklace;
     if (old && old.templateId) {
-        const oldTemplates = await loadTemplatesForLobby('jewelry');
-        const oldTemplate = oldTemplates.find(t => t.id === old.templateId);
+        const oldTemplate = await templateForIssuedItem(old, templates);
         if (oldTemplate) {
             const oldItem = createItemFromTemplate(oldTemplate);
             oldItem.charismaBonus = old.charismaBonus || 0;
@@ -10060,7 +11222,7 @@ window.equipNecklaceFromInventory = async function(itemPath) {
         }
     }
     if (!currentCharacterData.equipment) currentCharacterData.equipment = {};
-    currentCharacterData.equipment.necklace = toEquip;
+    currentCharacterData.equipment.necklace = equipped;
     await renderEquipmentTab(currentCharacterData);
     await renderInventoryTab(currentCharacterData);
     scheduleAutoSave();
@@ -10075,12 +11237,12 @@ window.unequipNecklace = async function() {
         return;
     }
     const templates = await loadTemplatesForLobby('jewelry');
-    const template = templates.find(t => t.id === item.templateId);
+    const template = await templateForIssuedItem(item, templates);
     if (!template) {
         showNotification('Шаблон не найден');
         return;
     }
-    const restored = createItemFromTemplate(template);
+    const restored = {...createItemFromTemplate(template), ...structuredClone(item), quantity:1};
     restored.charismaBonus = item.charismaBonus || 0;
     delete currentCharacterData.equipment.necklace;
     storeRemovedEquipment(restored);
@@ -10094,12 +11256,12 @@ window.unequipNecklace = async function() {
 // Серьги
 window.equipEarringsFromInventory = async function(itemPath) {
     const item = getItemByPath(itemPath);
-    if (!item || item.category !== 'jewelry' || item.subcategory !== 'earrings') {
+    if (!item || item.category !== 'jewelry' || (item.attributes?.slot_type || item.subcategory) !== 'earrings') {
         showNotification('Этот предмет нельзя надеть как серьги');
         return;
     }
     const templates = await loadTemplatesForLobby('jewelry');
-    const template = templates.find(t => t.id === item.templateId);
+    const template = await templateForIssuedItem(item, templates);
     if (!template) {
         showNotification('Шаблон не найден');
         return;
@@ -10112,14 +11274,14 @@ window.equipEarringsFromInventory = async function(itemPath) {
     };
     toEquip.charismaBonus = parseFloat(toEquip.charismaBonus) || 0;
 
-    if (!removeItemByPath(itemPath)) {
+    const equipped = takeOneForEquipment(itemPath, item, toEquip);
+    if (!equipped) {
         showNotification('Не удалось найти предмет в инвентаре');
         return;
     }
     const old = currentCharacterData.equipment?.earrings;
     if (old && old.templateId) {
-        const oldTemplates = await loadTemplatesForLobby('jewelry');
-        const oldTemplate = oldTemplates.find(t => t.id === old.templateId);
+        const oldTemplate = await templateForIssuedItem(old, templates);
         if (oldTemplate) {
             const oldItem = createItemFromTemplate(oldTemplate);
             oldItem.charismaBonus = old.charismaBonus || 0;
@@ -10127,7 +11289,7 @@ window.equipEarringsFromInventory = async function(itemPath) {
         }
     }
     if (!currentCharacterData.equipment) currentCharacterData.equipment = {};
-    currentCharacterData.equipment.earrings = toEquip;
+    currentCharacterData.equipment.earrings = equipped;
     await renderEquipmentTab(currentCharacterData);
     await renderInventoryTab(currentCharacterData);
     scheduleAutoSave();
@@ -10142,12 +11304,12 @@ window.unequipEarrings = async function() {
         return;
     }
     const templates = await loadTemplatesForLobby('jewelry');
-    const template = templates.find(t => t.id === item.templateId);
+    const template = await templateForIssuedItem(item, templates);
     if (!template) {
         showNotification('Шаблон не найден');
         return;
     }
-    const restored = createItemFromTemplate(template);
+    const restored = {...createItemFromTemplate(template), ...structuredClone(item), quantity:1};
     restored.charismaBonus = item.charismaBonus || 0;
     delete currentCharacterData.equipment.earrings;
     storeRemovedEquipment(restored);
@@ -10161,23 +11323,24 @@ window.unequipEarrings = async function() {
 // Браслет (с номером слота)
 window.equipBraceletFromInventory = async function(itemPath, slotNumber) {
     const item = getItemByPath(itemPath);
-    if (!item || item.category !== 'jewelry' || item.subcategory !== 'bracelet') {
+    if (!item || item.category !== 'jewelry' || (item.attributes?.slot_type || item.subcategory) !== 'bracelet') {
         showNotification('Этот предмет нельзя надеть как браслет');
         return;
     }
     const templates = await loadTemplatesForLobby('jewelry');
-    const template = templates.find(t => t.id === item.templateId);
+    const template = await templateForIssuedItem(item, templates);
     if (!template) { showNotification('Шаблон не найден'); return; }
     const toEquip = {
         templateId: template.id,
         name: template.name,
         charismaBonus: item.charismaBonus ?? template.attributes?.charisma_bonus ?? 0,
     };
-    if (!removeItemByPath(itemPath)) return;
+    const equipped = takeOneForEquipment(itemPath, item, toEquip);
+    if (!equipped) return;
     const old = currentCharacterData.equipment?.[`bracelet${slotNumber}`];
     if (old && old.templateId) restoreItemToPath(old, itemPath);
     if (!currentCharacterData.equipment) currentCharacterData.equipment = {};
-    currentCharacterData.equipment[`bracelet${slotNumber}`] = toEquip;
+    currentCharacterData.equipment[`bracelet${slotNumber}`] = equipped;
     await renderEquipmentTab(currentCharacterData);
     await renderInventoryTab(currentCharacterData);
     scheduleAutoSave(); forceSyncCharacter();
@@ -10188,9 +11351,9 @@ window.unequipBracelet = async function(slotNumber) {
     const item = currentCharacterData.equipment?.[`bracelet${slotNumber}`];
     if (!item || !item.templateId) { showNotification(`Браслет ${slotNumber} не надет`); return; }
     const templates = await loadTemplatesForLobby('jewelry');
-    const template = templates.find(t => t.id === item.templateId);
+    const template = await templateForIssuedItem(item, templates);
     if (!template) { showNotification('Шаблон не найден'); return; }
-    const restored = createItemFromTemplate(template);
+    const restored = {...createItemFromTemplate(template), ...structuredClone(item), quantity:1};
     restored.charismaBonus = item.charismaBonus;
     delete currentCharacterData.equipment[`bracelet${slotNumber}`];
     storeRemovedEquipment(restored);
@@ -10221,7 +11384,7 @@ window.unequipFromBelt = async function(slot = 'primary') {
 
     const stored = belt.storedItem;
     const templates = await loadTemplatesForLobby(stored.type);
-    const template = templates.find(t => t.id === stored.templateId);
+    const template = await templateForIssuedItem(stored, templates);
     if (!template) {
         showNotification('Шаблон предмета не найден');
         return;
@@ -10400,7 +11563,7 @@ window.unequipWeapon = async function(weaponIndex) {
 
     const category = weapon.category === 'melee_weapon' ? 'melee_weapon' : 'weapon';
     const templates = await loadTemplatesForLobby(category);
-    const template = templates.find(t => t.id == weapon.templateId);
+    const template = await templateForIssuedItem(weapon, templates);
     if (!template) {
         showNotification('Шаблон оружия не найден');
         return;
@@ -10459,7 +11622,7 @@ window.unequipBelt = async function() {
         return;
     }
     const templates = await loadTemplatesForLobby('belt');
-    const template = templates.find(t => t.id === belt.templateId);
+    const template = await templateForIssuedItem(belt, templates);
     if (!template) {
         showNotification('Шаблон пояса не найден');
         return;
@@ -10554,7 +11717,8 @@ window.useWeaponFromEquipment = async function(
     shotCount = 1,
     actionPoints = 2,
     volleyCount = 1,
-    pairedFire = false
+    pairedFire = false,
+    blindPosition = false
 ) {
     const sheetData = currentCharacterData;
     const actorCharacterId = currentCharacterId;
@@ -10706,11 +11870,11 @@ window.useWeaponFromEquipment = async function(
             actionKey: 'attack',
             weaponIndex,
             fireMode,
-            attributeChoice: pairedFire ? 'paired_fire' : sniperMode ? {sniperMode} : undefined,
+            attributeChoice: blindPosition ? 'blind_position' : pairedFire ? 'paired_fire' : sniperMode ? {sniperMode} : undefined,
             shotCount: shots,
             actionPoints,
             volleyCount,
-            targetType: fireMode === 'suppression'
+            targetType: blindPosition ? 'point' : fireMode === 'suppression'
                 ? 'structure'
                 : (fireMode === 'area' ? 'multi_character' : 'character'),
             source: 'sheet',
@@ -10728,7 +11892,8 @@ window.useMeleeAttack = function(weaponIndex, attackType, aimed = false) {
     if (!weapon && !isUnarmed) return;
     const template = (allTemplatesCache || []).find(t => t.id == weapon?.templateId);
     const bayonetTemplate = isBayonet ? (allTemplatesCache || []).find(t=>t.category==='melee_weapon'&&t.name?.toLowerCase()==='штык-нож') : null;
-    const attrs = (isBayonet ? bayonetTemplate : template)?.attributes || {};
+    const templateAttributes = (isBayonet ? bayonetTemplate : template)?.attributes || weapon?.attributes || {};
+    const attrs = !isBayonet && !isFirearmButt ? templateAttributes.knife_melee || templateAttributes : templateAttributes;
     const strengthBonus = Math.floor(
         (getSkillEffectiveValue(sheetData, 'physical.strength') - 10) / 2
     );
@@ -10786,20 +11951,32 @@ window.useMeleeAttack = function(weaponIndex, attackType, aimed = false) {
 let combatSheetRefreshBound = false;
 let sheetCombatWasActive = false;
 
+function refreshNightVisionBlindness(root = document) {
+    const illumination = window.locationCombatState?.characters?.find(actor =>
+        Number(actor.character_id) === Number(currentCharacterId))?.portable_illumination;
+    root.querySelectorAll('[data-nvg-blindness]').forEach(row => {
+        row.hidden = illumination?.nvg_blindness !== 100;
+    });
+}
+
 function refreshCombatSensitiveSheetTabs() {
+    refreshNightVisionBlindness();
     const combatActive = window.locationCombatState?.status === 'active';
     const combatEnded = sheetCombatWasActive && !combatActive;
     sheetCombatWasActive = combatActive;
-    if (!combatActive && !combatEnded) return;
     if (!currentCharacterData) return;
     const modal = document.getElementById('character-sheet-modal');
     if (!modal || modal.style.display === 'none') return;
+    refreshEquipmentHands(currentCharacterData);
+    const held = document.getElementById('sheet-tab-inventory');
+    if (held && held.dataset.handSignature !== handsDisplaySignature(currentCharacterData)) {
+        void renderInventoryTab(currentCharacterData);
+    }
+    if (!combatActive && !combatEnded) return;
     const activeTab = document.querySelector('#sheet-tabs .tab-btn.active')?.dataset.tab;
     if (activeTab === 'equipment') {
         if (equipmentActivePanel === 'appearance') return;
         if (equipmentActivePanel === 'inventory') {
-            const hands = document.getElementById('equipment-hands-items');
-            if (hands) hands.innerHTML = equipmentHandsContents(currentCharacterData);
             return;
         }
         renderEquipmentTab(currentCharacterData);
@@ -10874,6 +12051,16 @@ window.fireGrenadeLauncher = async function(weaponIndex) {
     });
 };
 
+function matchesUnderbarrelCaliber(item, caliber) {
+    if (!caliber || item.category !== 'grenade') return false;
+    const declared = normalizeCaliberText(item.attributes?.caliber ?? item.caliber);
+    if (declared) return declared === caliber;
+    if (/^подствольный\s+(газовый|дымовой|светошумовой)/iu.test(String(item.name || '').trim())) {
+        return ['вог-25', 'n-101-2'].includes(caliber);
+    }
+    return getItemCaliber(item) === caliber;
+}
+
 window.reloadGrenadeLauncher = async function(weaponIndex) {
     if (secondaryWeaponIndex()!=null) {showNotification('Для перезарядки сначала освободите руку','system');return;}
     const weapon = currentCharacterData.weapons[weaponIndex];
@@ -10891,21 +12078,11 @@ window.reloadGrenadeLauncher = async function(weaponIndex) {
 
     // Ищем гранату подходящего калибра
     const grenadeItems = [];
-    const matchesCaliber = item => {
-        const declared = normalizeCaliberText(item.attributes?.caliber ?? item.caliber);
-        if (declared) return declared === caliber;
-        const name = String(item.name || '').trim();
-        if (/^подствольный\s+(газовый|дымовой|светошумовой)/iu.test(name)) {
-            return ['вог-25', 'n-101-2'].includes(caliber);
-        }
-        return normalizeCaliberText(name.replace(/^подствольная\s+/iu, '')) === caliber;
-    };
     const collectGrenades = (items, path) => {
         if (!Array.isArray(items)) return;
         items.forEach((item, idx) => {
             if (
-                item.category === 'grenade'
-                && matchesCaliber(item)
+                matchesUnderbarrelCaliber(item, caliber)
                 && item.quantity > 0
             ) {
                 grenadeItems.push({ item, path: path.concat(idx) });
@@ -11015,7 +12192,8 @@ window.reloadGrenadeLauncher = async function(weaponIndex) {
 };
 
 function isInventoryPda(item) {
-    return item?.category === 'misc' && item.name === 'КПК';
+    return item?.category === 'misc' && (item.attributes?.device_kind === 'pda'
+        || (item.attributes?.catalog_name || item.name) === 'КПК');
 }
 
 // Использование предмета из инвентаря (для расходников, гранат и т.д.)
@@ -11073,7 +12251,10 @@ function getRepairTargetCategory(item) {
 }
 
 function getRepairTargetLabel(item, profile) {
-    const name = item?.name || getInventoryItemTemplate(item)?.name || 'Снаряжение';
+    const template = getInventoryItemTemplate(item);
+    const name = `${item?.name || template?.name || 'Снаряжение'} · ${itemCategoryLabel(template || {}, item)}`;
+    const gasMask = gasMaskRepairState(item, template || {});
+    if (gasMask) return `${item?.name || template?.name || 'Противогаз'} · прочность ${gasMask.durability ?? '—'}${gasMask.maximum != null ? `/${gasMask.maximum}` : ''} · не ремонтируется`;
     if (profile.kind === 'restore_tool') {
         const maximum = Number(item?.maxUses ?? item?.attributes?.uses ?? 0);
         return `${name} · прочность ${Number(item?.uses ?? maximum)}/${maximum}`;
@@ -11137,10 +12318,17 @@ async function useRepairTool(tool, toolPath) {
     );
     if (!selected) return false;
     try {
+        const preview = await Server.repairCharacterEquipment(currentCharacterId, toolPath, selected.path, true);
+        const confirmed = await chooseConsumableApplication(`Ремонт: ${selected.item.name}`, [
+            {label: 'Выполнить ремонт', disabled: Boolean(preview.error)},
+        ], {alwaysShow: true, renderDetails: container => renderRepairPreview(container, preview)});
+        if (!confirmed) return false;
         const response = await Server.repairCharacterEquipment(
             currentCharacterId,
             toolPath,
-            selected.path
+            selected.path,
+            false,
+            preview.character_revision
         );
         currentCharacterData = response.character_data || currentCharacterData;
         await renderEquipmentTab(currentCharacterData);
@@ -11322,6 +12510,11 @@ function collectInventoryEntries(data, predicate) {
     (data.equipment?.belt?.installedModules||[]).forEach((item,index)=>{
         if(item?.slotType==='belt_tool'&&predicate(item))found.push({item,path:['equipment','belt','installedModules',index]});
     });
+    (data.equipment?.vest?.installedModules || []).forEach((item, index) => {
+        if (item?.slotType === 'vest_loader' && predicate(item)) {
+            found.push({item, path:['equipment', 'vest', 'installedModules', index]});
+        }
+    });
     return found;
 }
 
@@ -11350,6 +12543,65 @@ function getMagazineCompatibleWeaponIds(item) {
     return Array.isArray(compatible)
         ? compatible.map(value => Number(value)).filter(Number.isFinite)
         : [];
+}
+
+function isDetachableMagazineCompatible(item, weaponTemplateId, weaponCaliber, requireMatch = false) {
+    if (item.category !== 'magazine' || isAmmoLoadingDevice(item) || isAmmoFeederTool(item)) return false;
+    const caliber = getItemCaliber(item);
+    if (weaponCaliber && caliber && caliber !== weaponCaliber) return false;
+    const compatible = getMagazineCompatibleWeaponIds(item);
+    if (compatible.length) return compatible.includes(Number(weaponTemplateId));
+    const attributes = getInventoryItemTemplate(item)?.attributes ?? item.attributes ?? {};
+    if (attributes.compatible_weapons_restricted || attributes.compatible_weapon_names?.length) return false;
+    return !requireMatch || Boolean(weaponCaliber && caliber === weaponCaliber);
+}
+
+function weaponSupplyFilter(weapon, template) {
+    const attributes = {...template?.attributes, ...weapon.attributes};
+    const caliber = normalizeBaseCaliberText(attributes.caliber || weapon.caliber);
+    const launcher = weapon.installedModules?.find(module => module.attributes?.type === 'grenade_launcher');
+    const launcherCaliber = normalizeCaliberText(launcher?.attributes?.caliber);
+    const fixed = Boolean(attributes.fixedMagazine ?? weapon.fixedMagazine);
+    return candidate => {
+        if (matchesUnderbarrelCaliber(candidate, launcherCaliber)) return true;
+        if (candidate.category === 'ammo' || candidate.category === 'grenade') {
+            return Boolean(caliber && getItemCaliber(candidate) === caliber);
+        }
+        return !fixed && isDetachableMagazineCompatible(candidate, weapon.templateId, caliber, true);
+    };
+}
+
+function createWeaponSuppliesButton(weapon, path, suppliedTemplate) {
+    const template = suppliedTemplate || getInventoryItemTemplate(weapon);
+    if (!currentCharacterCanEdit || weapon.naturalWeapon || weapon.attributes?.natural_weapon
+        || (weapon.category || template?.category) !== 'weapon') return null;
+    const original = getItemByPath(path);
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'btn btn-sm btn-secondary';
+    button.dataset.widgetKey = 'weapon-supplies';
+    button.textContent = 'Боеприпасы';
+    button.title = 'Добавить подходящие магазины и боеприпасы';
+    button.onclick = event => {
+        event.stopPropagation();
+        const characterId = currentCharacterId;
+        const canSelect = () => {
+            if (!currentCharacterCanEdit || characterId !== currentCharacterId) return false;
+            const current = getItemByPath(path);
+            return sameInventoryItem(current, original) || Boolean(current && original && original.id == null
+                && current.name === original.name && current.templateId === original.templateId);
+        };
+        if (!canSelect()) return;
+        const currentWeapon = getItemByPath(path);
+        const target = path[0] === 'weapons' || (path[0] === 'inventory' && path[1] === 'held')
+            ? 'pockets' : path.slice(0, -1);
+        void openInventoryTemplatePicker(target, {
+            title: `Боеприпасы · ${currentWeapon.name || template?.name || 'Оружие'}`,
+            filter: weaponSupplyFilter(currentWeapon, template),
+            canSelect,
+        });
+    };
+    return button;
 }
 
 function getInventoryItemAccessActionPoints(item) {
@@ -11425,6 +12677,10 @@ async function calculateInventoryAccess(item, itemPath) {
         && ['belt_restraint','belt_cartridge'].includes(item?.slotType)) {
         baseActionPoints = 1;
         source = 'belt_fixed_access';
+    } else if (path.length === 4 && path[0] === 'equipment' && path[1] === 'vest'
+        && path[2] === 'installedModules' && item?.slotType === 'vest_loader') {
+        baseActionPoints = 1;
+        source = 'vest_loader';
     } else if (path[0] === 'equipment' && ['belt', 'vest'].includes(path[1]) && path[2] === 'pouches') {
         const pouch = getInventoryValueByPath(currentCharacterData, path.slice(0, 4));
         if (isItemCompatibleWithPouch(item, pouch)) {
@@ -11531,6 +12787,7 @@ async function chooseAndSpendCombatPayment(title, groups) {
         location_character_id: actor.location_character_id,
         action_points: selected.actionPoints,
         free_actions: selected.freeActions,
+        pending_action_label: title,
     });
     return true;
 }
@@ -11647,6 +12904,7 @@ function ammoLoadingKind(item) {
 
 function isAmmoLoadingDevice(item) {
     return item?.category === 'magazine'
+        && !isAmmoFeederTool(item)
         && (
             item.attributes?.isLoader === true
             || item.attributes?.loadingDevice === true
@@ -11690,14 +12948,6 @@ function canLoadMagazineFromDevice(magazine, device, caliber) {
     if (!isLoaderCompatible(device, caliber)) return false;
     if (isSpeedloader(device)) return false;
     return isBeltLoader(device) && magazine?.category === 'magazine';
-}
-
-function isAmmoFeederTool(item) {
-    return item?.category === 'magazine'
-        && (
-            item.attributes?.loadingTool === 'feeder'
-            || /подавач/i.test(String(item.name || ''))
-        );
 }
 
 function isAmmoClip(item) {
@@ -11799,7 +13049,7 @@ function magazineLoadingPlans(source, needed, targetMagazine = null, hasFeeder =
             const quantity = Math.min(limit, available);
             plans.push({
                 quantity,
-                label: `Подавач: ${quantity} патронов${quantity < limit ? ` (тариф до ${limit})` : ''}`,
+                label: `Снаряжатель магазина · ${quantity} патронов${quantity < limit ? ` (тариф до ${limit})` : ''}`,
                 usesFeeder: true,
                 payments: paymentIndex === 0
                     ? [{ actionPoints: 0, freeActions: 1 }, { actionPoints: 1, freeActions: 0 }]
@@ -11962,7 +13212,7 @@ function findSmokingFireSource(data) {
     return matches ? { entry: matches, consume: true } : null;
 }
 
-export function chooseConsumableApplication(title, choices, { alwaysShow = false, details = [] } = {}) {
+export function chooseConsumableApplication(title, choices, { alwaysShow = false, details = [], renderDetails } = {}) {
     if (!Array.isArray(choices) || choices.length === 0) return Promise.resolve(null);
     if (choices.length === 1 && !alwaysShow) return Promise.resolve(choices[0]);
     return new Promise(resolve => {
@@ -11988,11 +13238,20 @@ export function chooseConsumableApplication(title, choices, { alwaysShow = false
         };
         modal.querySelector('.close').onclick = () => finish(null);
         modal.querySelector('.cancel-btn').onclick = () => finish(null);
+        if (renderDetails) {
+            const preview = document.createElement('div');
+            modal.querySelector('.consumable-application-list').before(preview);
+            renderDetails(preview);
+            const footer = document.createElement('div');
+            footer.className = 'repair-dialog-actions';
+            footer.append(modal.querySelector('.form-actions'), modal.querySelector('.consumable-application-list'));
+            modal.querySelector('.modal-content').append(footer);
+        }
         modal.addEventListener('click', event => { if (event.target === modal) finish(null); });
         choices.forEach(choice => {
             const button = document.createElement('button');
             button.type = 'button';
-            button.className = 'btn btn-secondary';
+            button.className = renderDetails ? 'btn btn-primary' : 'btn btn-secondary';
             button.style.textAlign = 'left';
             button.textContent = choice.label;
             button.disabled = choice.disabled === true;
@@ -12031,7 +13290,7 @@ function isBloodPacketItem(item, template = null) {
     return String(item?.name || '').trim().toLowerCase() === 'пакет крови';
 }
 
-async function resolveMedicalApplication(direct, health, itemName, costContext = null) {
+async function resolveMedicalApplication(direct, health, itemName, costContext = null, chooseApplication = chooseConsumableApplication) {
     const effects = Array.isArray(health.effects) ? health.effects : [];
     const applications = Array.isArray(direct.applications) ? direct.applications : [];
     if (direct.blood_type_test) {
@@ -12041,7 +13300,7 @@ async function resolveMedicalApplication(direct, health, itemName, costContext =
                 label: `Определить группу пакета крови${entry.item.attributes?.bloodTypeKnown ? ' (уже известна)' : ''}`,
                 target: 'packet', entry, actionPoints: 0
             }));
-        const selected = await chooseConsumableApplication(`Применить: ${itemName}`, choices);
+        const selected = await chooseApplication(`Применить: ${itemName}`, choices);
         return selected ? { kind: 'blood_type_test', ...selected } : null;
     }
     if (applications.length) {
@@ -12082,7 +13341,7 @@ async function resolveMedicalApplication(direct, health, itemName, costContext =
             });
         });
         if (!choices.length) throw new Error('Нет подходящего активного кровотечения');
-        const selected = await chooseConsumableApplication(`Выберите кровотечение: ${itemName}`, choices, { alwaysShow: true });
+        const selected = await chooseApplication(`Выберите кровотечение: ${itemName}`, choices, { alwaysShow: true });
         if (!selected) return null;
         return { kind: 'bleeding', ...selected };
     }
@@ -12094,14 +13353,23 @@ async function resolveMedicalApplication(direct, health, itemName, costContext =
             actionPoints,
         }));
         if (!choices.length) throw new Error('Нет необработанной раны');
-        const selected = await chooseConsumableApplication(`Выберите рану: ${itemName}`, choices, { alwaysShow: true });
+        const selected = await chooseApplication(`Выберите рану: ${itemName}`, choices, { alwaysShow: true });
         return selected ? { kind: 'wound', ...selected } : null;
     }
+    const necrosisOperations = actionPoints => effects
+        .filter(effect => effect.type === 'necrosis' && ['leftArm', 'rightArm', 'leftLeg', 'rightLeg'].includes(effect.area))
+        .map(effect => ({
+            label: `Ампутация при некрозе: ${getEffectAreaLabel(effect.area)} · 1 зар. · ${getMedicalApplicationCostLabel(actionPoints, costContext)}`,
+            effect,
+            treatmentMode: 'amputate_necrotic_limb',
+            application: { item_uses: 1 },
+            actionPoints,
+        }));
     if (direct.catastrophic_limb_surgery) {
         const actionPoints = Number(direct.action_points_cost || 1);
         const fullRestoration = direct.catastrophic_limb_surgery === 'full_restoration';
         const minorParts = new Set(['nose', 'jaw', 'leftEar', 'rightEar', 'ear']);
-        const choices = [];
+        const choices = necrosisOperations(actionPoints);
         effects.forEach((effect) => {
             if (effect.type === 'fracture_unfixed') {
                 choices.push({
@@ -12151,7 +13419,7 @@ async function resolveMedicalApplication(direct, health, itemName, costContext =
             });
         });
         if (!choices.length) throw new Error('Нет травмы, которую можно восстановить этим набором');
-        const selected = await chooseConsumableApplication(
+        const selected = await chooseApplication(
             `Выберите операцию: ${itemName}`,
             choices,
             { alwaysShow: true }
@@ -12171,7 +13439,7 @@ async function resolveMedicalApplication(direct, health, itemName, costContext =
                 actionPoints,
             }));
         if (!choices.length) throw new Error('Нет подходящих частей тела');
-        const selected = await chooseConsumableApplication(
+        const selected = await chooseApplication(
             `Выберите часть тела: ${itemName}`,
             choices,
             { alwaysShow: true }
@@ -12214,6 +13482,7 @@ async function resolveMedicalApplication(direct, health, itemName, costContext =
                 : 'treat_injury',
             actionPoints,
         }));
+        if (direct.surgical_kit) choices.unshift(...necrosisOperations(actionPoints));
         const selectableLimbAreas = new Set(['leftArm', 'rightArm', 'leftLeg', 'rightLeg']);
         if (direct.restore_limb_health || direct.restore_full_body_part || direct.fracture_restore_health
             || direct.temporary_limb_health_minutes || direct.temporary_limb_health_turns) {
@@ -12251,11 +13520,47 @@ async function resolveMedicalApplication(direct, health, itemName, costContext =
             });
         }
         if (!choices.length) throw new Error('Нет подходящей травмы');
-        const selected = await chooseConsumableApplication(`Выберите травму: ${itemName}`, choices, { alwaysShow: true });
+        const selected = await chooseApplication(`Выберите травму: ${itemName}`, choices, { alwaysShow: true });
         return selected ? { kind: 'injury', ...selected } : null;
     }
     const defaultMedicalCost = direct.medical_difficulty !== undefined || direct.application_form === 'injectable' ? 1 : 0;
     return { kind: 'self', actionPoints: getMedicalTreatmentActionPoints(direct, direct.action_points_cost ?? defaultMedicalCost) };
+}
+
+export async function getMedicalConsumableMenuGroups(entries, patientData, inCombat = false) {
+    const templates = await loadTemplatesForLobby('consumable').catch(() => []);
+    const byId = new Map(templates.map(template => [String(template.id), template]));
+    const health = patientData?.health;
+    const prepared = await Promise.all(entries.map(async entry => {
+        const item = entry.item;
+        const template = byId.get(String(item.templateId));
+        const medicalProfile = medicalConsumableProfile(item, template);
+        const availableUses = getInventoryItemAvailableUses({ ...item,
+            attributes: { ...(template?.attributes || {}), ...(item.attributes || {}) } });
+        const result = { ...entry, medicalProfile, availableUses, medicalApplicationMatches: false };
+        if (health && medicalConsumableNeedsApplication(medicalProfile.direct)) {
+            try {
+                // Тот же подбор, что при применении, но без окна, броска и расходования.
+                await resolveMedicalApplication(medicalProfile.direct, {
+                    ...health, effects: (health.effects || []).filter(effect => effect?.active !== false),
+                }, item.name || '', null, async (_title, choices) => {
+                    const affordable = choices.filter(choice => Number(choice.application?.item_uses || 1) <= availableUses);
+                    result.medicalApplicationMatches = affordable.length > 0;
+                    return affordable[0] || null;
+                });
+                // Препараты для всех конечностей не требуют выбора конкретной травмы.
+                if (medicalProfile.direct.affects_all_limbs && !medicalProfile.direct.target_body_part) {
+                    result.medicalApplicationMatches = (health.effects || []).some(effect =>
+                        effect?.active !== false && effect.type === 'fracture')
+                        || Object.values(health.zones || {}).some(zone => Number(zone?.current) === 0);
+                }
+            } catch (_) {
+                // Отсутствие подходящей травмы оставляет предмет в обычной категории.
+            }
+        }
+        return result;
+    }));
+    return buildMedicalConsumableGroups(prepared, patientData, inCombat);
 }
 
 async function confirmMedicalRoll(characterId, payload, previous) {
@@ -12333,7 +13638,8 @@ function notifyConsumableUse(itemName, addiction, outcome) {
 }
 
 async function useConsumable(item, itemPath, options = {}) {
-    const template = (await getAllItemTemplates()).find(entry => entry.id == item.templateId);
+    const template = Number(item.templateId) >= 1_000_000 ? item
+        : (await getAllItemTemplates()).find(entry => entry.id == item.templateId);
     const templateAttributes = template?.attributes || {};
     const itemConsumable = item.attributes?.consumable || {};
     const templateConsumable = templateAttributes.consumable || {};
@@ -13014,7 +14320,7 @@ async function useConsumable(item, itemPath, options = {}) {
         if (direct.tourniquet) {
             applyEffectToHealth(health, {
                 type: 'tourniquet', name: 'Наложен жгут',
-                area: application.effect.area, source: item.id || item.name, tick: 'manual'
+                area: application.effect.area, source: item.id || item.name, tick: 'manual', applied_seconds: 0,
             });
         }
         hasChanges = true;
@@ -13533,7 +14839,7 @@ async function useConsumable(item, itemPath, options = {}) {
 }
 
 async function useGrenade(item, itemPath, options = {}) {
-    if (item.attributes?.caliber) {
+    if (isLauncherGrenade(item)) {
         showNotification('Эту гранату нельзя метнуть вручную — она для гранатомёта');
         return;
     }
@@ -13603,7 +14909,7 @@ async function useGrenade(item, itemPath, options = {}) {
     return false;
 }
 
-async function queueItemThrow(item, itemPath, attackType=null) {
+async function queueItemThrow(item, itemPath) {
     if (autoSaveTimer) await forceSyncCharacter();
     if (!window.isLocationActive) {
         showNotification('Метание доступно на подлокации', 'system');
@@ -13618,13 +14924,13 @@ async function queueItemThrow(item, itemPath, attackType=null) {
     closeCharacterSheet();
     const scene = await import('./locationScene.js');
     scene.queueCombatActionFromSheet({actorCharacterId, actionKey:'throw_item',
-        itemPath, itemId:item.id??null, attackType, targetType:'point', source:'sheet'});
+        itemPath, itemId:item.id??null, targetType:'point', source:'sheet'});
 }
 
-window.throwMeleeWeapon = async function(index, attackType) {
+window.throwMeleeWeapon = async function(index) {
     const weapon = currentCharacterData?.weapons?.[index];
     if (!weapon) return;
-    try { await queueItemThrow(weapon, ['weapons', index], attackType); }
+    try { await queueItemThrow(weapon, ['weapons', index]); }
     catch (error) { showNotification(error.message || 'Не удалось подготовить метание', 'system'); }
 };
 
@@ -13702,6 +15008,28 @@ export async function resumeDeferredConsumable(lobbyId, locationId, actionId) {
     return null;
 }
 
+async function prepareConsumableHand(characterId, sourcePath, options = {}) {
+    const item = getItemByPath(sourcePath);
+    if (item?.category !== 'consumable' || sourcePath[1] === 'held'
+        || options.deferredActionId || options.skipItemConsumption || options.autoInjectorPayment) return null;
+    const request = {operation: 'release', character_revision: currentCharacterData._revision};
+    const checked = await Promise.allSettled(['left', 'right'].map(async hand => {
+        const {hand_operation: quote} = await Server.operateHands(characterId, {...request, hand, quote: true});
+        return {hand, quote};
+    }));
+    const offered = checked.filter(result => result.status === 'fulfilled').map(result => result.value);
+    if (!offered.length) throw checked[0].reason;
+    const hands = offered.filter(({quote}) => quote.usable !== false);
+    if (!hands.length) throw new Error('Для применения предмета нужна действующая рука, не занятая другим действием');
+    if (hands.some(({quote}) => quote.already_free)) return null;
+    const choice = await chooseConsumableApplication('Освободить руку для расходника', hands.map(({hand, quote}) => ({
+        hand, label: `${hand === 'left' ? 'Левая рука' : 'Правая рука'} · убрать «${quote.name}»${quote.in_combat ? ` · ${quote.action_points} ОД` : ''}`,
+    })), {alwaysShow: true});
+    if (!choice) return false;
+    const {data} = await Server.operateHands(characterId, {...request, hand: choice.hand});
+    return data;
+}
+
 export async function useCharacterInventoryItem(characterId, itemPath, options = {}) {
     if (medicalOperationInProgress) throw new Error('Дождитесь завершения применения предмета');
     if (autoSaveTimer) await forceSyncCharacter();
@@ -13747,6 +15075,14 @@ export async function useCharacterInventoryItem(characterId, itemPath, options =
         // Work on a draft. A rejected compound save must not leave a spent item locally.
         currentCharacterData = JSON.parse(JSON.stringify(currentCharacterData));
         normalizeCharacterEffects(currentCharacterData);
+
+        const sourcePath = (options.itemId && findInventoryItemById(currentCharacterData, options.itemId)?.path) || normalizedPath;
+        const handUpdate = await prepareConsumableHand(characterId, sourcePath, options);
+        if (handUpdate === false) return false;
+        if (handUpdate) {
+            appliedData = handUpdate;
+            currentCharacterData = structuredClone(handUpdate);
+        }
 
         let targetData = currentCharacterData;
         const targetCharacterId = Number(options.targetCharacterId || characterId);
@@ -14193,6 +15529,11 @@ function canMountPouch(slot, pouch, notify = true) {
         if (holder.model !== 'custom' && template?.attributes?.modular !== true && holder.attributes?.modular !== true) return false;
         const templates = (allTemplatesCache || []).filter(item => item.category === 'pouch');
         const vest = {...holder, attributes: {...template?.attributes, ...holder.attributes}};
+        if (vestPouchModel(pouch) === 'plate'
+                && (vest.pouches || []).filter(item => vestPouchModel(item) === 'plate').length >= 2) {
+            if (notify) showNotification('На разгрузку помещается не больше двух подсумков для бронеплит');
+            return false;
+        }
         const used = vestMountVolume(vest, templates);
         const next = vestMountVolume({...vest, pouches: [...(vest.pouches || []), pouch]}, templates);
         const limit = Number(vest.totalCapacity ?? vest.attributes.total_capacity ?? 0);
@@ -14325,11 +15666,14 @@ window.openCreateHelmetTemplateModal = function(template = null) {
         modal.id = 'create-helmet-template-modal';
         modal.className = 'modal';
         modal.innerHTML = `
-            <div class="modal-content" style="max-height: 80vh; overflow-y: auto;">
+            <div class="modal-content equipment-template-dialog">
                 <span class="close" onclick="document.getElementById('create-helmet-template-modal').style.display='none'">&times;</span>
                 <h3>${template ? 'Редактировать' : 'Создать'} шаблон шлема</h3>
                 <input type="hidden" id="helmet-template-id">
                 <div class="form-group"><label>Название</label><input type="text" id="helmet-name" class="form-control"></div>
+                <div class="form-group"><label for="helmet-kind">Тип головного убора</label>
+                    <select id="helmet-kind" class="form-control">${helmetTemplateKinds.map(([key,label])=>`<option value="${key}">${label}</option>`).join('')}</select>
+                </div>
                 <div class="form-group"><label>Материал</label><select id="helmet-material" class="form-control">${MATERIAL_OPTIONS.map(opt => `<option value="${opt}">${opt}</option>`).join('')}</select></div>
                 <div class="form-group"><label>Прочность</label><input type="number" id="helmet-maxDurability" class="form-control number-input" value="1"></div>
                 <div class="form-group"><label>Штраф Точности</label><input type="number" id="helmet-accuracyPenalty" class="form-control number-input" value="0"></div>
@@ -14339,12 +15683,12 @@ window.openCreateHelmetTemplateModal = function(template = null) {
                 <div class="form-group"><label>Вес</label><input type="number" id="helmet-weight" class="form-control number-input" value="0" step="0.1"></div>
                 <div class="form-group"><label>Объём</label><input type="number" id="helmet-volume" class="form-control number-input" value="0" step="0.1"></div>
                 <div class="form-group"><label>Защита</label>
-                    <div style="display: grid; grid-template-columns: repeat(5,1fr); gap:5px;">
-                        <div><label>Физ</label><input type="number" id="helmet-physical" class="form-control number-input" value="0"></div>
-                        <div><label>Хим</label><input type="number" id="helmet-chemical" class="form-control number-input" value="0"></div>
-                        <div><label>Терм</label><input type="number" id="helmet-thermal" class="form-control number-input" value="0"></div>
-                        <div><label>Элек</label><input type="number" id="helmet-electric" class="form-control number-input" value="0"></div>
-                        <div><label>Рад</label><input type="number" id="helmet-radiation" class="form-control number-input" value="0"></div>
+                    <div class="equipment-template-protection">
+                        <div><label>Физическая защита, %</label><input type="number" id="helmet-physical" class="form-control number-input" value="0"></div>
+                        <div><label>Химическая защита, %</label><input type="number" id="helmet-chemical" class="form-control number-input" value="0"></div>
+                        <div><label>Термическая защита, %</label><input type="number" id="helmet-thermal" class="form-control number-input" value="0"></div>
+                        <div><label>Электрическая защита, %</label><input type="number" id="helmet-electric" class="form-control number-input" value="0"></div>
+                        <div><label>Радиационная защита, %</label><input type="number" id="helmet-radiation" class="form-control number-input" value="0"></div>
                     </div>
                 </div>
                 <hr>
@@ -14353,20 +15697,14 @@ window.openCreateHelmetTemplateModal = function(template = null) {
                     <label><input type="checkbox" id="helmet-zone-crown"> Теменная часть</label><br>
                     <label><input type="checkbox" id="helmet-zone-back"> Затылок</label><br>
                     <label><input type="checkbox" id="helmet-zone-ears"> Уши</label><br>
-                    <label><input type="checkbox" id="helmet-zone-face"> Забрало / Лицо</label>
-                </div>
-                <hr>
-                <h4>Слоты</h4>
-                <div class="form-group">
-                    <label><input type="checkbox" id="helmet-has-nvg-slot"> Крепление для ПНВ</label>
-                </div>
-                <div class="form-group">
-                    <label><input type="checkbox" id="helmet-has-filter-slot"> Слот для фильтра (противогазо-шлем)</label>
+                    <small>Лицо защищают шлемы с забралом и шлемы-противогазы.</small>
                 </div>
                 <div class="form-actions"><button class="btn btn-primary" onclick="saveHelmetTemplate()">Сохранить</button><button class="btn btn-secondary" onclick="document.getElementById('create-helmet-template-modal').style.display='none'">Отмена</button></div>
             </div>`;
         document.body.appendChild(modal);
     }
+    prepareTemplateEditor(modal, template);
+    document.getElementById('helmet-kind').value = helmetTemplateKind(template);
     if (template) {
         document.getElementById('helmet-template-id').value = template.id;
         document.getElementById('helmet-name').value = template.name || '';
@@ -14388,13 +15726,10 @@ window.openCreateHelmetTemplateModal = function(template = null) {
         document.getElementById('helmet-zone-crown').checked = zones.includes('crown');
         document.getElementById('helmet-zone-back').checked = zones.includes('back');
         document.getElementById('helmet-zone-ears').checked = zones.includes('ears');
-        document.getElementById('helmet-zone-face').checked = zones.includes('face');
-        const slots = template.attributes?.slots || [];
-        document.getElementById('helmet-has-nvg-slot').checked = slots.some(s => s.type === 'nvg');
-        document.getElementById('helmet-has-filter-slot').checked = slots.some(s => s.type === 'filter');
     } else {
         document.getElementById('helmet-template-id').value = '';
     }
+    modal._editingTemplate = template;
     modal.style.display = 'flex';
 };
 
@@ -14403,23 +15738,18 @@ window.saveHelmetTemplate = async function() {
     const name = document.getElementById('helmet-name').value.trim();
     if (!name) { showNotification('Введите название'); return; }
 
-    const slots = [];
-    if (document.getElementById('helmet-has-nvg-slot').checked) slots.push({ type: 'nvg', label: 'ПНВ', maxItems: 1 });
-    if (document.getElementById('helmet-has-filter-slot').checked) slots.push({ type: 'filter', label: 'Фильтр', maxItems: 1 });
-
     const protectionZones = [];
     if (document.getElementById('helmet-zone-crown').checked) protectionZones.push('crown');
     if (document.getElementById('helmet-zone-back').checked) protectionZones.push('back');
     if (document.getElementById('helmet-zone-ears').checked) protectionZones.push('ears');
-    if (document.getElementById('helmet-zone-face').checked) protectionZones.push('face');
 
     const attributes = {
         material: document.getElementById('helmet-material').value,
-        max_durability: parseInt(document.getElementById('helmet-maxDurability').value) || 1,
-        accuracy_penalty: parseInt(document.getElementById('helmet-accuracyPenalty').value) || 0,
-        ergonomics_penalty: parseInt(document.getElementById('helmet-ergonomicsPenalty').value) || 0,
-        charisma_bonus: parseInt(document.getElementById('helmet-charismaBonus').value) || 0,
-        movement_penalty: parseInt(document.getElementById('helmet-movementPenalty').value) || 0,
+        max_durability: Number(document.getElementById('helmet-maxDurability').value),
+        accuracy_penalty: Number(document.getElementById('helmet-accuracyPenalty').value) || 0,
+        ergonomics_penalty: Number(document.getElementById('helmet-ergonomicsPenalty').value) || 0,
+        charisma_bonus: parseFloat(document.getElementById('helmet-charismaBonus').value) || 0,
+        movement_penalty: Number(document.getElementById('helmet-movementPenalty').value) || 0,
         protection: {
             physical: (parseFloat(document.getElementById('helmet-physical').value) || 0) / 100,
             chemical: (parseFloat(document.getElementById('helmet-chemical').value) || 0) / 100,
@@ -14427,8 +15757,7 @@ window.saveHelmetTemplate = async function() {
             electric: (parseFloat(document.getElementById('helmet-electric').value) || 0) / 100,
             radiation: (parseFloat(document.getElementById('helmet-radiation').value) || 0) / 100
         },
-        protection_zones: protectionZones,
-        slots: slots
+        protection_zones: protectionZones
     };
     const data = {
         name, category: 'helmet', subcategory: null, price: 0,
@@ -14436,6 +15765,8 @@ window.saveHelmetTemplate = async function() {
         volume: parseFloat(document.getElementById('helmet-volume').value) || 0,
         attributes
     };
+    preserveTemplateEditorFields('create-helmet-template-modal', data);
+    applyHelmetTemplateKind(data, document.getElementById('helmet-kind').value);
     try {
         if (id) await Server.updateLobbyTemplate(currentLobbyId, id, data);
         else await Server.createLobbyTemplate(currentLobbyId, data);
@@ -14461,6 +15792,7 @@ window.openCreateGasMaskTemplateModal = function(template = null) {
                 <span class="close" onclick="document.getElementById('create-gasMask-template-modal').style.display='none'">&times;</span>
                 <h3>${template ? 'Редактировать' : 'Создать'} шаблон противогаза</h3>
                 <input type="hidden" id="gasMask-template-id">
+                <label><input type="checkbox" id="gasMask-respirator"> Открытый респиратор (можно носить с очками)</label>
                 <div class="form-group">
                     <label>Название</label>
                     <input type="text" id="gasMask-name" class="form-control">
@@ -14491,12 +15823,12 @@ window.openCreateGasMaskTemplateModal = function(template = null) {
                 </div>
                 <div class="form-group">
                     <label>Защита</label>
-                    <div style="display: grid; grid-template-columns: repeat(5, 1fr); gap: 5px;">
-                        <div><label>Физ</label><input type="number" id="gasMask-physical" class="form-control number-input" value="0"></div>
-                        <div><label>Хим</label><input type="number" id="gasMask-chemical" class="form-control number-input" value="0"></div>
-                        <div><label>Терм</label><input type="number" id="gasMask-thermal" class="form-control number-input" value="0"></div>
-                        <div><label>Элек</label><input type="number" id="gasMask-electric" class="form-control number-input" value="0"></div>
-                        <div><label>Рад</label><input type="number" id="gasMask-radiation" class="form-control number-input" value="0"></div>
+                    <div class="equipment-template-protection">
+                        <div><label>Физическая защита, %</label><input type="number" id="gasMask-physical" class="form-control number-input" value="0"></div>
+                        <div><label>Химическая защита, %</label><input type="number" id="gasMask-chemical" class="form-control number-input" value="0"></div>
+                        <div><label>Термическая защита, %</label><input type="number" id="gasMask-thermal" class="form-control number-input" value="0"></div>
+                        <div><label>Электрическая защита, %</label><input type="number" id="gasMask-electric" class="form-control number-input" value="0"></div>
+                        <div><label>Радиационная защита, %</label><input type="number" id="gasMask-radiation" class="form-control number-input" value="0"></div>
                     </div>
                 </div>
                 <div class="form-actions">
@@ -14508,6 +15840,7 @@ window.openCreateGasMaskTemplateModal = function(template = null) {
         document.body.appendChild(modal);
     }
 
+    prepareTemplateEditor(modal, template);
     if (template) {
         document.getElementById('gasMask-template-id').value = template.id;
         document.getElementById('gasMask-name').value = template.name || '';
@@ -14527,6 +15860,8 @@ window.openCreateGasMaskTemplateModal = function(template = null) {
         document.getElementById('gasMask-template-id').value = '';
     }
 
+    document.getElementById('gasMask-respirator').checked = Boolean(template && isRespirator(template, template));
+    modal._editingTemplate = template;
     modal.style.display = 'flex';
 };
 
@@ -14535,11 +15870,16 @@ window.saveGasMaskTemplate = async function() {
     const name = document.getElementById('gasMask-name').value.trim();
     if (!name) { showNotification('Введите название'); return; }
 
+    const original = document.getElementById('create-gasMask-template-modal')._editingTemplate;
+    const isOpen = document.getElementById('gasMask-respirator').checked;
+    const wasOpen = original && isRespirator(original,original);
     const attributes = {
-        max_durability: parseInt(document.getElementById('gasMask-maxDurability').value) || 1,
-        accuracy_penalty: parseInt(document.getElementById('gasMask-accuracyPenalty').value) || 0,
-        ergonomics_penalty: parseInt(document.getElementById('gasMask-ergonomicsPenalty').value) || 0,
-        charisma_bonus: parseInt(document.getElementById('gasMask-charismaBonus').value) || 0,
+        catalog_name: isOpen ? 'Противогаз Респиратор' : wasOpen ? null : original?.attributes?.catalog_name ?? null,
+        requires_filter: isOpen ? false : original?.attributes?.requires_filter ?? true,
+        max_durability: Number(document.getElementById('gasMask-maxDurability').value),
+        accuracy_penalty: Number(document.getElementById('gasMask-accuracyPenalty').value) || 0,
+        ergonomics_penalty: Number(document.getElementById('gasMask-ergonomicsPenalty').value) || 0,
+        charisma_bonus: parseFloat(document.getElementById('gasMask-charismaBonus').value) || 0,
         protection: {
             physical: (parseFloat(document.getElementById('gasMask-physical').value) || 0) / 100,
             chemical: (parseFloat(document.getElementById('gasMask-chemical').value) || 0) / 100,
@@ -14560,6 +15900,7 @@ window.saveGasMaskTemplate = async function() {
         attributes: attributes
     };
 
+    preserveTemplateEditorFields('create-gasMask-template-modal', data);
     try {
         if (id) {
             await Server.updateLobbyTemplate(currentLobbyId, id, data);
@@ -14584,6 +15925,16 @@ window.saveGasMaskTemplate = async function() {
     }
 };
 
+const armorTemplateKinds = [
+    ['Лёгкая','Лёгкая броня'], ['Средняя','Средняя броня'], ['Тяжелая','Тяжёлая броня'],
+    ['Аномальная','Аномальная броня'], ['Экзоскелет','Экзоскелет'],
+];
+
+const exoskeletonTemplateFields = [
+    'is_exoskeleton','powered','requires_exoskeleton_battery','movement_penalty_mode',
+    'ignore_weight_penalty_when_powered','integrated_helmet','integrated_helmet_name','integrated_helmet_profile',
+];
+
 window.openCreateArmorTemplateModal = function(template = null) {
     let modal = document.getElementById('create-armor-template-modal');
     if (!modal) {
@@ -14591,11 +15942,12 @@ window.openCreateArmorTemplateModal = function(template = null) {
         modal.id = 'create-armor-template-modal';
         modal.className = 'modal';
         modal.innerHTML = `
-            <div class="modal-content" style="max-height: 80vh; overflow-y: auto;">
+            <div class="modal-content equipment-template-dialog">
                 <span class="close" onclick="document.getElementById('create-armor-template-modal').style.display='none'">&times;</span>
                 <h3>${template ? 'Редактировать' : 'Создать'} шаблон брони</h3>
                 <input type="hidden" id="armor-template-id">
                 <div class="form-group"><label>Название</label><input type="text" id="armor-name" class="form-control"></div>
+                <div class="form-group"><label>Тип брони</label><select id="armor-template-kind" class="form-control"></select></div>
                 <div class="form-group"><label>Материал</label><select id="armor-material" class="form-control">${MATERIAL_OPTIONS.map(opt => `<option value="${opt}">${opt}</option>`).join('')}</select></div>
                 <div class="form-group"><label>Прочность</label><input type="number" id="armor-maxDurability" class="form-control number-input" value="1"></div>
                 <div class="form-group"><label>Штраф перемещения</label><input type="number" id="armor-movementPenalty" class="form-control number-input" value="0"></div>
@@ -14603,12 +15955,12 @@ window.openCreateArmorTemplateModal = function(template = null) {
                 <div class="form-group"><label>Вес</label><input type="number" id="armor-weight" class="form-control number-input" value="0" step="0.1"></div>
                 <div class="form-group"><label>Объём</label><input type="number" id="armor-volume" class="form-control number-input" value="0" step="0.1"></div>
                 <div class="form-group"><label>Защита</label>
-                    <div style="display: grid; grid-template-columns: repeat(5,1fr); gap:5px;">
-                        <div><label>Физ</label><input type="number" id="armor-physical" class="form-control number-input" value="0"></div>
-                        <div><label>Хим</label><input type="number" id="armor-chemical" class="form-control number-input" value="0"></div>
-                        <div><label>Терм</label><input type="number" id="armor-thermal" class="form-control number-input" value="0"></div>
-                        <div><label>Элек</label><input type="number" id="armor-electric" class="form-control number-input" value="0"></div>
-                        <div><label>Рад</label><input type="number" id="armor-radiation" class="form-control number-input" value="0"></div>
+                    <div class="equipment-template-protection">
+                        <div><label>Физическая защита, %</label><input type="number" id="armor-physical" class="form-control number-input" value="0"></div>
+                        <div><label>Химическая защита, %</label><input type="number" id="armor-chemical" class="form-control number-input" value="0"></div>
+                        <div><label>Термическая защита, %</label><input type="number" id="armor-thermal" class="form-control number-input" value="0"></div>
+                        <div><label>Электрическая защита, %</label><input type="number" id="armor-electric" class="form-control number-input" value="0"></div>
+                        <div><label>Радиационная защита, %</label><input type="number" id="armor-radiation" class="form-control number-input" value="0"></div>
                     </div>
                 </div>
                 <hr>
@@ -14623,6 +15975,20 @@ window.openCreateArmorTemplateModal = function(template = null) {
             </div>`;
         document.body.appendChild(modal);
     }
+    prepareTemplateEditor(modal, template);
+    const kind = document.getElementById('armor-template-kind');
+    fillTemplateChoice(kind,armorTemplateKinds,template?.attributes?.modification_category || template?.subcategory || 'Лёгкая',
+        'Выберите тип брони', value => String(value).replaceAll('ё','е'));
+    const itemClass = modal.querySelector('[data-template-class]');
+    const headZone = document.getElementById('armor-zone-head');
+    const syncArmorPurchaseClass = () => {
+        const isExo = kind.value === 'Экзоскелет';
+        const choices = templatePurchaseCategories('armor').filter(([key])=>(key==='Экзоскелет')===isExo);
+        fillTemplatePurchaseClass(itemClass,choices,itemClass.value);
+        if (isExo) headZone.checked = true;
+        headZone.disabled = isExo;
+    };
+    kind.onchange = syncArmorPurchaseClass;
     if (template) {
         document.getElementById('armor-template-id').value = template.id;
         document.getElementById('armor-name').value = template.name || '';
@@ -14642,10 +16008,12 @@ window.openCreateArmorTemplateModal = function(template = null) {
         document.getElementById('armor-zone-torso').checked = zones.includes('torso');
         document.getElementById('armor-zone-arms').checked = zones.includes('arms');
         document.getElementById('armor-zone-legs').checked = zones.includes('legs');
-        document.getElementById('armor-zone-head').checked = zones.includes('head');
+        headZone.checked = zones.includes('head');
     } else {
         document.getElementById('armor-template-id').value = '';
     }
+    syncArmorPurchaseClass();
+    modal._editingTemplate = template;
     modal.style.display = 'flex';
 };
 
@@ -14653,6 +16021,8 @@ window.saveArmorTemplate = async function() {
     const id = document.getElementById('armor-template-id').value;
     const name = document.getElementById('armor-name').value.trim();
     if (!name) { showNotification('Введите название'); return; }
+    const kind = document.getElementById('armor-template-kind').value;
+    if (!kind) { showNotification('Выберите тип брони'); return; }
     const protectionZones = [];
     if (document.getElementById('armor-zone-torso').checked) protectionZones.push('torso');
     if (document.getElementById('armor-zone-arms').checked) protectionZones.push('arms');
@@ -14660,9 +16030,10 @@ window.saveArmorTemplate = async function() {
     if (document.getElementById('armor-zone-head').checked) protectionZones.push('head');
     const attributes = {
         material: document.getElementById('armor-material').value,
-        max_durability: parseInt(document.getElementById('armor-maxDurability').value) || 1,
-        movement_penalty: parseInt(document.getElementById('armor-movementPenalty').value) || 0,
-        container_slots: parseInt(document.getElementById('armor-containerSlots').value) || 0,
+        modification_category: kind,
+        max_durability: Number(document.getElementById('armor-maxDurability').value),
+        movement_penalty: Number(document.getElementById('armor-movementPenalty').value) || 0,
+        container_slots: Number(document.getElementById('armor-containerSlots').value) || 0,
         protection: {
             physical: (parseFloat(document.getElementById('armor-physical').value) || 0) / 100,
             chemical: (parseFloat(document.getElementById('armor-chemical').value) || 0) / 100,
@@ -14673,12 +16044,27 @@ window.saveArmorTemplate = async function() {
         protection_zones: protectionZones
     };
     const data = {
-        name, category: 'armor', subcategory: null, price: 0,
+        name, category: 'armor', subcategory: kind, price: 0,
         weight: parseFloat(document.getElementById('armor-weight').value) || 0,
         volume: parseFloat(document.getElementById('armor-volume').value) || 0,
         attributes
     };
+    preserveTemplateEditorFields('create-armor-template-modal', data);
     try {
+        if (kind === 'Экзоскелет' && !data.attributes.is_exoskeleton) {
+            const templates = await loadTemplatesForLobby('armor');
+            const stock = templates.find(item=>item.source==='global' && item.attributes?.is_exoskeleton)?.attributes;
+            if (!stock) throw new Error('В каталоге не найден образец Экзоскелета');
+            for (const field of exoskeletonTemplateFields) data.attributes[field]=structuredClone(stock[field]);
+            data.attributes.slots = [
+                ...(data.attributes.slots || []).filter(slot=>slot.type!=='exoskeleton_battery'),
+                ...structuredClone(stock.slots.filter(slot=>slot.type==='exoskeleton_battery')),
+            ];
+        } else if (kind !== 'Экзоскелет' && data.attributes.is_exoskeleton) {
+            for (const field of exoskeletonTemplateFields) delete data.attributes[field];
+            data.attributes.slots = (data.attributes.slots || []).filter(slot=>slot.type!=='exoskeleton_battery');
+        }
+        if (kind === 'Экзоскелет') data.item_class = 'Экзоскелет';
         if (id) await Server.updateLobbyTemplate(currentLobbyId, id, data);
         else await Server.createLobbyTemplate(currentLobbyId, data);
         clearTemplatesCache('armor'); clearAllTemplatesCache();
@@ -14694,7 +16080,9 @@ window.saveArmorTemplate = async function() {
     } catch (e) { showNotification(e.message); }
 };
 
-window.openCreateWeaponTemplateModal = function(weaponIndex, template = null) {
+window.openCreateWeaponTemplateModal = async function(weaponIndex, template = null) {
+    const options = await loadFirearmEditorOptions('weapon');
+    if (!options) return;
     let modal = document.getElementById('create-weapon-template-modal');
     if (!modal) {
         modal = document.createElement('div');
@@ -14709,12 +16097,12 @@ window.openCreateWeaponTemplateModal = function(weaponIndex, template = null) {
                     <input type="text" id="template-name" class="form-control">
                 </div>
                 <div class="form-group">
-                    <label>Категория (подтип)</label>
-                    <input type="text" id="template-category" class="form-control" placeholder="например, пистолеты">
+                    <label>Вид оружия</label>
+                    <select id="template-category" class="form-control"></select>
                 </div>
                 <div class="form-group">
                     <label>Калибр</label>
-                    <input type="text" id="template-caliber" class="form-control" placeholder="например, 5.45x39">
+                    <select id="template-caliber" class="form-control"></select>
                 </div>
                 <div class="form-group">
                     <label>Точность</label>
@@ -14733,16 +16121,36 @@ window.openCreateWeaponTemplateModal = function(weaponIndex, template = null) {
                     <input type="number" id="template-ergonomics" class="form-control number-input" value="0">
                 </div>
                 <div class="form-group">
-                    <label>Очередь</label>
-                    <input type="text" id="template-burst" class="form-control" placeholder="например, 3, -/2/3">
+                    <label>Минимальная Сила</label>
+                    <input type="number" id="template-min-strength" class="form-control number-input" value="0" min="0">
+                </div>
+                <div class="form-group">
+                    <label>Стрельба очередями</label>
+                    <select id="template-fire-mode" class="form-control">
+                        <option value="single">Только одиночная</option>
+                        <option value="burst">Фиксированная очередь</option>
+                        <option value="machine">Пулемётная очередь</option>
+                    </select>
+                </div>
+                <div class="form-group" id="template-burst-size-group" hidden>
+                    <label>Выстрелов в очереди</label>
+                    <input type="number" id="template-burst-size" class="form-control number-input" value="3" min="2" step="1">
+                </div>
+                <div class="form-group">
+                    <label>Залп из нескольких стволов</label>
+                    <select id="template-duplex-size" class="form-control">
+                        <option value="">Без залпа</option>
+                        <option value="2">2 выстрела</option>
+                        <option value="4">4 выстрела</option>
+                    </select>
                 </div>
                 <div class="form-group">
                     <label>Урон</label>
                     <input type="number" id="template-damage" class="form-control number-input" value="0">
                 </div>
                 <div class="form-group">
-                    <label>Прочность</label>
-                    <input type="number" id="template-durability" class="form-control number-input" value="100">
+                    <label>Максимальная прочность</label>
+                    <input type="number" id="template-durability" class="form-control number-input" value="100" min="1">
                 </div>
                 <div class="form-group">
                     <label>Скорострельность</label>
@@ -14783,18 +16191,34 @@ window.openCreateWeaponTemplateModal = function(weaponIndex, template = null) {
         `;
         document.body.appendChild(modal);
     }
+    prepareTemplateEditor(modal, template);
+    fillTemplateChoice(document.getElementById('template-category'),templateSubcategoryChoices('weapon',options.compatibleWeapons),template?.subcategory,
+        'Выберите вид оружия');
+    const caliber = document.getElementById('template-caliber');
+    const hasFlameProfile = Boolean(template?.attributes?.flamethrower);
+    const originalCaliber = template?.attributes?.caliber;
+    const caliberChoices = /^одноразовый$/iu.test(originalCaliber || '')
+        ? [...options.caliberChoices,[originalCaliber,'Встроенный заряд']] : options.caliberChoices;
+    fillTemplateChoice(caliber,caliberChoices,originalCaliber,'Выберите калибр',options.normalizeCaliber);
+    caliber.parentElement.hidden = hasFlameProfile;
+    const fireMode = document.getElementById('template-fire-mode');
+    const fireProfile = template?.attributes?.fire_modes || getWeaponFireProfile({}, template);
+    fireMode.value = fireProfile.machine_gun_burst ? 'machine' : fireProfile.burst_size ? 'burst' : 'single';
+    document.getElementById('template-burst-size').value = fireProfile.burst_size || 3;
+    document.getElementById('template-duplex-size').value = fireProfile.duplex_size || '';
+    const updateBurstFields = () => document.getElementById('template-burst-size-group').hidden = fireMode.value !== 'burst';
+    fireMode.onchange = updateBurstFields;
+    updateBurstFields();
     if (template) {
         document.getElementById('weapon-template-id').value = template.id;
         document.getElementById('template-name').value = template.name || '';
-        document.getElementById('template-category').value = template.subcategory || '';
-        document.getElementById('template-caliber').value = template.attributes?.caliber || '';
         document.getElementById('template-accuracy').value = template.attributes?.accuracy || 0;
         document.getElementById('template-noise').value = template.attributes?.noise || 0;
         document.getElementById('template-range').value = template.attributes?.range || 0;
         document.getElementById('template-ergonomics').value = template.attributes?.ergonomics || 0;
-        document.getElementById('template-burst').value = template.attributes?.burst || '';
+        document.getElementById('template-min-strength').value = template.attributes?.min_strength ?? 0;
         document.getElementById('template-damage').value = template.attributes?.damage || 0;
-        document.getElementById('template-durability').value = template.attributes?.durability || 100;
+        document.getElementById('template-durability').value = template.attributes?.max_durability ?? template.attributes?.durability ?? 100;
         document.getElementById('template-fireRate').value = template.attributes?.fire_rate || 0;
         document.getElementById('template-weight').value = template.weight || 0;
         document.getElementById('template-volume').value = template.volume || 0;
@@ -14818,37 +16242,86 @@ window.openCreateWeaponTemplateModal = function(weaponIndex, template = null) {
     };
     fixedMagazineCheckbox.onchange = updateFixedMagazineFields;
     updateFixedMagazineFields();
+    modal._editingTemplate = template;
     modal.style.display = 'flex';
 };
+
+function weaponTemplateFireModes(mode, burstSize, duplexSize, original) {
+    const machineGun = mode === 'machine';
+    const burst = mode === 'burst' ? burstSize : null;
+    const duplex = duplexSize || null;
+    const supportsBurst = Boolean(machineGun || burst);
+    const unchanged = Boolean(original)
+        && Boolean(original.machine_gun_burst) === machineGun
+        && (original.burst_size || null) === burst
+        && (original.duplex_size || null) === duplex;
+    const phrases = [];
+    if (duplex) phrases.push(`Залп (Одиночный - ${duplex} выстрела)`);
+    if (machineGun) phrases.push('Пулемётная очередь');
+    else if (burst) phrases.push(`Очередь ${burst}`);
+    return {
+        raw: unchanged ? original.raw || '-' : phrases.join(', ') || '-',
+        single_shot_options: duplex ? [1, duplex] : [1],
+        duplex_size: duplex,
+        burst_size: burst,
+        burst_penalty: unchanged ? original.burst_penalty ?? null : null,
+        machine_gun_burst: machineGun,
+        supports_burst: supportsBurst,
+        supports_suppression: supportsBurst,
+        supports_area_fire: supportsBurst,
+    };
+}
 
 window.saveWeaponTemplate = async function() {
     const id = document.getElementById('weapon-template-id').value;
     const name = document.getElementById('template-name').value.trim();
     if (!name) { showNotification('Введите название'); return; }
 
+    const original = document.getElementById('create-weapon-template-modal')._editingTemplate?.attributes || {};
     const caliber = document.getElementById('template-caliber').value.trim();
-    const slots = [];
-    if (document.getElementById('template-slot-scope').checked) slots.push({ type: 'scope', label: 'Прицел', maxItems: 1 });
-    if (document.getElementById('template-slot-barrel').checked) slots.push({ type: 'barrel', label: 'Ствол', maxItems: 1 });
-    if (document.getElementById('template-slot-handguard').checked) slots.push({ type: 'handguard', label: 'Цевье', maxItems: 1 });
+    const kind = document.getElementById('template-category').value;
+    if (!kind) { showNotification('Выберите вид оружия'); return; }
+    if (!caliber && !original.flamethrower) { showNotification('Выберите калибр'); return; }
+    const standardSlots = [['scope','Прицел'],['barrel','Ствол'],['handguard','Цевьё']];
+    const slots = (original.slots || []).filter(slot=>!standardSlots.some(([type])=>type===slot.type));
+    for (const [type,label] of standardSlots) {
+        if (document.getElementById(`template-slot-${type}`).checked) {
+            slots.push(original.slots?.find(slot=>slot.type===type) || {type,label,maxItems:1});
+        }
+    }
 
     const hasFixedMagazine = document.getElementById('template-fixed-magazine').checked;
+    const magazineSize = Number(document.getElementById('template-magazineSize').value);
+    if (hasFixedMagazine && (!Number.isSafeInteger(magazineSize) || magazineSize < 1)) {
+        showNotification('Укажите вместимость встроенного магазина целым числом патронов');
+        return;
+    }
+    const mode = document.getElementById('template-fire-mode').value;
+    const burstSize = Number(document.getElementById('template-burst-size').value);
+    if (mode === 'burst' && (!Number.isSafeInteger(burstSize) || burstSize < 2)) {
+        showNotification('В очереди должно быть хотя бы два выстрела. Укажите целое число');
+        return;
+    }
+    const duplexSize = Number(document.getElementById('template-duplex-size').value);
+    const fireModes = weaponTemplateFireModes(mode, burstSize, duplexSize, original.fire_modes);
+    const durability = Number(document.getElementById('template-durability').value);
     const attributes = {
-        accuracy: parseInt(document.getElementById('template-accuracy').value) || 0,
-        noise: parseInt(document.getElementById('template-noise').value) || 0,
-        range: parseInt(document.getElementById('template-range').value) || 0,
-        ergonomics: parseInt(document.getElementById('template-ergonomics').value) || 0,
-        burst: document.getElementById('template-burst').value,
-        damage: parseInt(document.getElementById('template-damage').value) || 0,
-        durability: parseInt(document.getElementById('template-durability').value) || 100,
-        fire_rate: parseInt(document.getElementById('template-fireRate').value) || 0,
-        caliber: caliber,
+        accuracy: Number(document.getElementById('template-accuracy').value) || 0,
+        noise: Number(document.getElementById('template-noise').value) || 0,
+        range: Number(document.getElementById('template-range').value) || 0,
+        ergonomics: Number(document.getElementById('template-ergonomics').value) || 0,
+        min_strength: Number(document.getElementById('template-min-strength').value),
+        burst: fireModes.raw,
+        fire_modes: fireModes,
+        damage: Number(document.getElementById('template-damage').value) || 0,
+        durability,
+        max_durability: durability,
+        fire_rate: Number(document.getElementById('template-fireRate').value) || 0,
+        ...(original.flamethrower ? {} : {caliber}),
         slots: slots,
         fixedMagazine: hasFixedMagazine
     };
-    if (hasFixedMagazine) {
-        attributes.magazine_size = parseInt(document.getElementById('template-magazineSize').value) || 0;
-    }
+    if (hasFixedMagazine) attributes.magazine_size = magazineSize;
 
     const weight = parseFloat(document.getElementById('template-weight').value) || 0;
     const volume = parseFloat(document.getElementById('template-volume').value) || 0;
@@ -14856,13 +16329,14 @@ window.saveWeaponTemplate = async function() {
     const data = {
         name: name,
         category: 'weapon',
-        subcategory: document.getElementById('template-category').value || null,
+        subcategory: kind,
         price: 0,
         weight: weight,
         volume: volume,
         attributes: attributes
     };
 
+    preserveTemplateEditorFields('create-weapon-template-modal', data);
     try {
         if (id) {
             await Server.updateLobbyTemplate(currentLobbyId, id, data);
@@ -14888,37 +16362,48 @@ window.saveWeaponTemplate = async function() {
     }
 };
 
-window.openCreateVestTemplateModal = function(template = null) {
+window.openCreateVestTemplateModal = async function(template = null) {
+    const pouches = template?.attributes?.pouches || [];
+    let pouchTemplates = [];
+    if (pouches.length) {
+        try {
+            pouchTemplates = await loadTemplatesForLobby('pouch');
+        } catch (error) {
+            showNotification(error.message || 'Не удалось загрузить подсумки');
+            return;
+        }
+    }
     let modal = document.getElementById('create-vest-template-modal');
     if (!modal) {
         modal = document.createElement('div');
         modal.id = 'create-vest-template-modal';
         modal.className = 'modal';
         modal.innerHTML = `
-            <div class="modal-content" style="max-height: 85vh; width: 700px; overflow-y: auto;">
+            <div class="modal-content equipment-template-dialog">
                 <span class="close" onclick="document.getElementById('create-vest-template-modal').style.display='none'">&times;</span>
                 <h3>${template ? 'Редактировать' : 'Создать'} шаблон разгрузки</h3>
                 <input type="hidden" id="vest-template-id">
+                <label><input type="checkbox" id="vest-template-modular"> Можно менять подсумки после выдачи</label>
                 <div class="form-group">
                     <label>Название</label>
                     <input type="text" id="vest-template-name" class="form-control" placeholder="Например: Разгрузка сталкера">
                 </div>
                 <div class="form-group">
-                    <label>Общий объём (литры)</label>
+                    <label>Объём креплений для подсумков, л</label>
                     <input type="number" id="vest-template-total-capacity" class="form-control number-input" value="0" min="0" step="1">
                 </div>
                 <div class="form-group">
-                    <label>Вес</label>
+                    <label>Вес, кг</label>
                     <input type="number" id="vest-template-weight" class="form-control number-input" value="0" step="0.1">
                 </div>
-                <hr>
-                <h4>Подсумки</h4>
+                <h4>Подсумки при выдаче</h4>
+                <p>Вместимость показывает, сколько помещается в подсумок. Место на разгрузке зависит от модели подсумка.</p>
                 <div id="vest-pouches-editor" style="margin-bottom: 10px;">
                     <table style="width:100%; border-collapse: collapse;">
                         <thead>
                             <tr style="border-bottom:1px solid #555;">
                                 <th style="padding:5px; text-align:left;">Тип подсумка</th>
-                                <th style="padding:5px; text-align:left;">Объём</th>
+                                <th style="padding:5px; text-align:left;">Вместимость, л</th>
                                 <th style="width:40px;"></th>
                             </tr>
                         </thead>
@@ -14938,39 +16423,37 @@ window.openCreateVestTemplateModal = function(template = null) {
         document.body.appendChild(modal);
     }
 
+    prepareTemplateEditor(modal, template);
     const tbody = document.getElementById('vest-pouches-tbody');
     tbody.innerHTML = '';
 
     if (template) {
         document.getElementById('vest-template-id').value = template.id;
         document.getElementById('vest-template-name').value = template.name || '';
-        document.getElementById('vest-template-total-capacity').value = template.attributes?.total_capacity || 0;
+        document.getElementById('vest-template-total-capacity').value = template.attributes?.total_capacity
+            ?? vestMountVolume({attributes:template.attributes,pouches},pouchTemplates);
         document.getElementById('vest-template-weight').value = template.weight || 0;
 
-        const pouches = template.attributes?.pouches || [];
-        pouches.forEach(p => window.addVestPouchRow(p));
+        for (const pouch of pouches) await window.addVestPouchRow(pouch,pouchTemplates);
     } else {
         document.getElementById('vest-template-id').value = '';
-        window.addVestPouchRow(); // одна пустая строка
     }
 
+    document.getElementById('vest-template-modular').checked = Boolean(template?.attributes?.modular);
+    modal._editingTemplate = template;
     modal.style.display = 'flex';
 };
 
-async function loadPouchTemplatesForSelect() {
-    try {
-        return await loadTemplatesForLobby('pouch');
-    } catch (e) {
-        console.warn('Не удалось загрузить шаблоны подсумков', e);
-        return [];
-    }
-}
-
-window.addVestPouchRow = async function(pouchData = null) {
+window.addVestPouchRow = async function(pouchData = null, pouchTemplates = null) {
     const tbody = document.getElementById('vest-pouches-tbody');
     if (!tbody) return;
 
-    const pouchTemplates = await loadTemplatesForLobby('pouch');
+    try {
+        pouchTemplates ??= await loadTemplatesForLobby('pouch');
+    } catch (error) {
+        showNotification(error.message || 'Не удалось загрузить подсумки');
+        return;
+    }
 
     const tr = document.createElement('tr');
     tr.style.borderBottom = '1px solid #444';
@@ -14981,7 +16464,8 @@ window.addVestPouchRow = async function(pouchData = null) {
     const select = document.createElement('select');
     select.className = 'form-control';
     select.style.width = '100%';
-    select.innerHTML = '<option value="">-- Выберите --</option>';
+    select.setAttribute('aria-label','Модель подсумка');
+    select.append(new Option('Выберите подсумок',''));
     pouchTemplates.forEach(t => {
         const option = document.createElement('option');
         option.value = t.id;
@@ -14998,7 +16482,8 @@ window.addVestPouchRow = async function(pouchData = null) {
     volumeInput.className = 'form-control number-input pouch-volume';
     volumeInput.value = 0;
     volumeInput.min = 0;
-    volumeInput.step = 1;
+    volumeInput.step = 'any';
+    volumeInput.setAttribute('aria-label','Вместимость подсумка, л');
     tdVolume.appendChild(volumeInput);
 
     // Ячейка удаления
@@ -15008,7 +16493,7 @@ window.addVestPouchRow = async function(pouchData = null) {
     const delBtn = document.createElement('button');
     delBtn.type = 'button';
     delBtn.className = 'btn btn-sm btn-danger';
-    delBtn.textContent = '✕';
+    delBtn.textContent = 'Убрать';
     delBtn.onclick = () => tr.remove();
     tdDel.appendChild(delBtn);
 
@@ -15019,16 +16504,23 @@ window.addVestPouchRow = async function(pouchData = null) {
 
     // Если переданы начальные данные, заполняем
     if (pouchData) {
-        select.value = pouchData.type;
-        volumeInput.value = pouchData.capacity;
+        tr._originalPouch = structuredClone(pouchData);
+        if (!pouchTemplates.some(template=>String(template.id)===String(pouchData.type))) {
+            select.append(new Option(pouchData.name || 'Встроенный подсумок', '__existing__'));
+            select.value = '__existing__';
+        } else select.value = pouchData.type;
+        volumeInput.value = pouchData.capacity ?? pouchData.internalVolume ?? 0;
     }
 
     // При выборе шаблона подставляем его объём
-    select.onchange = (e) => {
-        const templateId = e.target.value;
-        const template = pouchTemplates.find(t => t.id == templateId);
+    select.onchange = () => {
+        const template = pouchTemplates.find(t => String(t.id) === select.value);
         if (template) {
-            volumeInput.value = template.volume || 0;
+            volumeInput.value = applyPouchTemplate({},template).capacity;
+        } else if (select.value === '__existing__') {
+            volumeInput.value = tr._originalPouch.capacity ?? tr._originalPouch.internalVolume ?? 0;
+        } else {
+            volumeInput.value = 0;
         }
     };
 };
@@ -15041,32 +16533,51 @@ window.saveVestTemplateFromEditor = async function() {
         return;
     }
 
-    const totalCapacity = parseInt(document.getElementById('vest-template-total-capacity').value) || 0;
+    const totalCapacity = Number(document.getElementById('vest-template-total-capacity').value);
     const weight = parseFloat(document.getElementById('vest-template-weight').value) || 0;
 
-    const pouchTemplates = await loadTemplatesForLobby('pouch');
+    const rows = document.querySelectorAll('#vest-pouches-tbody tr');
+    let pouchTemplates = [];
+    try {
+        if (rows.length) pouchTemplates = await loadTemplatesForLobby('pouch');
+    } catch (error) {
+        showNotification(error.message || 'Не удалось загрузить подсумки');
+        return;
+    }
 
     const pouches = [];
-    const rows = document.querySelectorAll('#vest-pouches-tbody tr');
-    for (let row of rows) {
+    for (const row of rows) {
         const select = row.querySelector('select');
         const volumeInput = row.querySelector('.pouch-volume');
         if (!select || !volumeInput) continue;
 
         const typeId = select.value;
-        const capacity = parseInt(volumeInput.value) || 0;
-        if (!typeId) continue;
+        const capacity = Number(volumeInput.value);
+        if (!typeId) { showNotification('Выберите модель добавленного подсумка или уберите строку'); return; }
+        if (!Number.isFinite(capacity) || capacity < 0 || !volumeInput.value.trim()) {
+            showNotification('Укажите вместимость подсумка в литрах'); return;
+        }
+        if (typeId === '__existing__' && row._originalPouch) {
+            pouches.push({...structuredClone(row._originalPouch),capacity,internalVolume:capacity});
+            continue;
+        }
 
         const template = pouchTemplates.find(t => t.id == typeId);
+        if (!template) { showNotification('Этот подсумок недоступен. Выберите другую модель'); return; }
         pouches.push({
-            type: parseInt(typeId, 10),
+            ...applyPouchTemplate({},template),
             capacity: capacity,
-            internalVolume: capacity
+            internalVolume: capacity,
         });
+    }
+    if (pouches.filter(pouch => vestPouchModel(pouch) === 'plate').length > 2) {
+        showNotification('На разгрузку помещается не больше двух подсумков для бронеплит');
+        return;
     }
 
     const attributes = {
         total_capacity: totalCapacity,
+        modular: document.getElementById('vest-template-modular').checked,
         pouches: pouches
     };
 
@@ -15080,6 +16591,7 @@ window.saveVestTemplateFromEditor = async function() {
         attributes: attributes
     };
 
+    preserveTemplateEditorFields('create-vest-template-modal', data);
     try {
         if (id) {
             await Server.updateLobbyTemplate(currentLobbyId, id, data);
@@ -15192,7 +16704,6 @@ async function renderInventoryTab(data) {
     if (!Array.isArray(inv.pockets)) inv.pockets = [];
     if (!Array.isArray(inv.backpack)) inv.backpack = [];
     const { pockets, backpack } = inv;
-    const held = Array.isArray(inv.held) ? inv.held : [];
     const pocketMaxVolume = pocketCapacity(data);
     const pocketFill = pockets.reduce((sum, item) => sum + (getTotalVolume(item) || 0), 0);
 
@@ -15201,7 +16712,6 @@ async function renderInventoryTab(data) {
 
     if (characterId !== currentCharacterId || currentCharacterData !== data
         || document.getElementById('sheet-tab-inventory') !== container) return;
-
     // Фильтруем нужные категории из allTemplates
     const visibleTemplates = window.isGM ? allTemplates : allTemplates.filter(t => t.source !== 'local');
     const helmetTemplates = visibleTemplates.filter(t => t.category === 'helmet');
@@ -15255,6 +16765,7 @@ async function renderInventoryTab(data) {
                     <span>Опьянение</span><span id="intoxication-penalty-source">${movementPenalty.intoxicationPenalty}</span>
                     <span>Временные модификаторы перемещения</span><span id="temporary-penalty-source">${movementPenalty.temporary}</span>
                     <span>Артефакты</span><span id="artifact-penalty-source">${movementPenalty.artifactPenalty}</span>
+                    <span>Переноска тела</span><span id="body-transport-penalty-source">${movementPenalty.bodyTransportPenalty}</span>
                     <span id="exoskeleton-weight-rule" style="grid-column:span 2; opacity:.7; font-size:12px; display:${movementPenalty.poweredExoskeleton ? 'block' : 'none'};">
                         Запитанный экзоскелет: броня устанавливает штраф 5, перегруз не учитывается. Бег и спринт недоступны.
                     </span>
@@ -15271,7 +16782,6 @@ async function renderInventoryTab(data) {
             <button type="button" class="btn btn-sm btn-secondary" onclick="openCreateMagazineTemplateModal()">➕ Создать магазин</button>
         </div>` : ''}
         <hr>
-        ${held.length ? '<section><h4>В руках</h4><div id="held-items-container"></div></section>' : ''}
         <section data-widget-block="pockets"><h4>Карманы</h4>
         <div style="margin-bottom:10px;">Заполнено: <span id="pocket-fill-display">${pocketFill}</span> / <span id="pocket-capacity-display">${pocketMaxVolume}</span></div>
         <div class="inventory-item-grid inventory-item-heading">
@@ -15360,7 +16870,7 @@ async function renderInventoryTab(data) {
             ${renderBeltHolster(eq.belt, data.weapons || [])}
             ${renderBeltSheath(eq.belt, data.weapons || [])}
         </div>
-        ` : ''}
+        ` : '<section class="inventory-empty-section" data-widget-block="belt"><h4>Пояс</h4><p>Не надет</p></section>'}
 
         <!-- Разгрузка -->
         ${(eq.vest?.templateId || eq.vest?.model) ? `
@@ -15386,6 +16896,7 @@ async function renderInventoryTab(data) {
                 ${vestIsModular ? `<button type="button" class="btn btn-sm btn-secondary" onclick="addVestPouch()" style="padding: 2px 8px;">➕</button>` : ''}
             </div>
             <div id="vest-pouches-container"></div>
+            ${renderSlotsUniversal(vestModel, ['equipment', 'vest'])}
         </div>
         ${(() => {
             const plateInfo = getEffectiveTorsoProtection();
@@ -15396,7 +16907,7 @@ async function renderInventoryTab(data) {
                 <strong>Бронеплиты:</strong> перед ${frontText}, спина ${backText}
             </div>`;
         })()}
-        ` : ''}
+        ` : '<section class="inventory-empty-section" data-widget-block="vest"><h4>Разгрузка</h4><p>Не надета</p></section>'}
 
         <section data-widget-block="backpack"><h4 id="backpack-heading" style="margin-top:20px;">${backpackSectionText(equippedBackpack, backpack.length).title}</h4>
         <div style="display: flex; gap: 10px; align-items: center; margin-bottom: 10px; flex-wrap: wrap;">
@@ -15418,46 +16929,8 @@ async function renderInventoryTab(data) {
 
     const viewState = captureSheetViewState();
     container.innerHTML = html;
-    const heldContainer = container.querySelector('#held-items-container');
-    held.forEach((item, index) => {
-        const path = ['inventory', 'held', index];
-        const row = document.createElement('div');
-        row.className = 'item-name';
-        row.dataset.path = path.join(',');
-        row.dataset.itemTooltip = 'true';
-        if (item.templateId) row.dataset.itemTemplateId = String(item.templateId);
-        row.draggable = currentCharacterCanEdit;
-        row.textContent = item.name || 'Предмет';
-        appendInventoryPowerWarning(row, item);
-        bindInventoryRow(row, path);
-        row.addEventListener('dragstart', event => {
-            draggedItem = item;
-            draggedItemPath = path;
-            event.dataTransfer.setData('application/x-inventory-path', JSON.stringify(path));
-            event.dataTransfer.effectAllowed = 'move';
-        });
-        row.addEventListener('dragend', () => {
-            draggedItem = null;
-            draggedItemPath = null;
-        });
-        if (currentCharacterCanEdit && ['consumable','grenade'].includes(item.category)) {
-            const use = document.createElement('button');
-            use.type = 'button';
-            use.className = 'btn btn-sm btn-secondary';
-            use.textContent = item.category === 'grenade' ? 'Метнуть' : 'Использовать';
-            use.onclick = () => useItem(getItemByPath(path),path).catch(error=>showNotification(error.message,'system'));
-            row.append(' ',use);
-        }
-        if (currentCharacterCanEdit && window.isLocationActive) {
-            const drop = document.createElement('button');
-            drop.type = 'button';
-            drop.className = 'btn btn-sm btn-secondary';
-            drop.textContent = 'Положить на землю';
-            drop.onclick = () => window.dropBackpackItemAtPath(path.join(','));
-            row.append(' ', drop);
-        }
-        heldContainer.append(row);
-    });
+    container.dataset.handSignature = handsDisplaySignature(data);
+    refreshEquipmentHands(data);
     if (eq.belt?.templateId) {
         renderBeltPouchesNew(eq.belt.pouches || [], pouchTemplates, allTemplates);
     }
@@ -15527,6 +17000,21 @@ function removeItemByPath(path) {
         return true;
     }
     return false;
+}
+
+function takeOneForEquipment(path, item, equippedItem = item) {
+    if (getItemByPath(path) !== item) return null;
+    const quantity = Math.trunc(Number(item.quantity)) || 1;
+    const equipped = {...structuredClone(item), ...structuredClone(equippedItem), quantity: 1};
+    if (quantity <= 1) {
+        if (!removeItemByPath(path)) return null;
+        equipped.id = item.id ?? equipped.id ?? generateItemId();
+        return equipped;
+    }
+    equipped.id = generateItemId();
+    equipped.quantity = 1;
+    item.quantity = quantity - 1;
+    return equipped;
 }
 
 // Обновить поле предмета по пути
@@ -15628,10 +17116,6 @@ function setBackpackItemQuantityAtPath(path, quantity) {
     const index = path[path.length - 1];
     if (!Array.isArray(parentData) || typeof index !== 'number' || !parentData[index]) return false;
     const item = parentData[index];
-    if (item.attributes?.rechargeable_battery && quantity > 1) {
-        showNotification('Аккумуляторные батареи хранятся по отдельности');
-        return false;
-    }
     if (isLiquidCanister(item) && quantity !== 1) {
         showNotification('Ёмкости для жидкостей заполняются по одной');
         return false;
@@ -15678,12 +17162,7 @@ window.dropBackpackItemAtPath = async function(pathStr) {
     if (!item) return;
 
     const currentQuantity = Math.max(1, Number(item.quantity) || 1);
-    let amount = currentQuantity;
-    if (currentQuantity > 1) {
-        const response = window.prompt(`Сколько выбросить? 1-${currentQuantity}`, '1');
-        if (response === null) return;
-        amount = Math.max(1, Math.min(parseInt(response, 10) || 1, currentQuantity));
-    }
+    const amount = currentQuantity;
 
     const locationCharacterId = currentCharacterId || window.currentLocationCharacterId || null;
     const locationPosition = window.isLocationActive && typeof window.getLocationCharacterPosition === 'function'
@@ -15743,8 +17222,12 @@ function renderVestPouchesNew(pouches, pouchTemplates, isCustom, totalCapacity, 
     if (!pouches || pouches.length === 0) {
         container.innerHTML = '<p>Нет подсумков</p>';
     }
+    let plates = 0;
     (pouches || []).forEach((pouch, index) => {
-        renderVestPouchItem(pouch, index, ['equipment', 'vest', 'pouches', index], container, pouchTemplates, isCustom, allTemplates);
+        const platePosition = getItemSlots(pouch).some(slot => slot?.type === 'armor_plate')
+            ? ['Спереди', 'Сзади'][plates++] : undefined;
+        renderVestPouchItem(pouch, index, ['equipment', 'vest', 'pouches', index],
+            container, pouchTemplates, isCustom, allTemplates, platePosition);
     });
     if (isCustom) {
         const used = vestMountVolume(vestModel, pouchTemplates), limit = Number(totalCapacity || 0);
@@ -15886,7 +17369,7 @@ function renderPouchItem(pouch, index, path, parentContainer, pouchTemplates, al
     parentContainer.appendChild(itemDiv);
 }
 
-function renderVestPouchItem(pouch, index, path, parentContainer, pouchTemplates, isCustom, allTemplates) {
+function renderVestPouchItem(pouch, index, path, parentContainer, pouchTemplates, isCustom, allTemplates, platePosition) {
     const itemDiv = document.createElement('div');
     itemDiv.className = 'container-item';
     itemDiv.style.marginBottom = '8px';
@@ -15936,6 +17419,12 @@ function renderVestPouchItem(pouch, index, path, parentContainer, pouchTemplates
             const vestTemplate = allTemplates.find(t => Number(t.id) === Number(currentVest.templateId));
             const vest = {...currentVest, attributes: {...vestTemplate?.attributes, ...currentVest.attributes}};
             const changedPouch = applyPouchTemplate(structuredClone(pouch), template);
+            if (vestPouchModel(changedPouch) === 'plate' && vestPouchModel(pouch) !== 'plate'
+                    && vest.pouches.filter(item => vestPouchModel(item) === 'plate').length >= 2) {
+                select.value = pouch.type || '';
+                showNotification('На разгрузку помещается не больше двух подсумков для бронеплит');
+                return;
+            }
             const oldVolume = vestMountVolume(vest, pouchTemplates);
             const newVolume = vestMountVolume({...vest, pouches: vest.pouches.map((item,i) => i === index ? changedPouch : item)}, pouchTemplates);
             const limit = Number(vest.totalCapacity ?? vest.attributes.total_capacity ?? 0);
@@ -15955,6 +17444,13 @@ function renderVestPouchItem(pouch, index, path, parentContainer, pouchTemplates
         caption.className = 'vest-pouch-name';
         caption.textContent = pouch.name || pouchTemplates.find(t => t.id == pouch.type)?.name || 'Подсумок';
         leftWrapper.appendChild(caption);
+    }
+    if (platePosition) {
+        const label = document.createElement('span');
+        label.className = 'text-muted';
+        label.dataset.platePosition = '';
+        label.textContent = platePosition;
+        leftWrapper.appendChild(label);
     }
     row.appendChild(leftWrapper);
 
@@ -16060,17 +17556,8 @@ function updatePouchVolumeFromContentsDiv(contentsDiv) {
 let currentItemCategory = 'consumable'; // по умолчанию
 
 function showItemCategoryFields() {
-    document.getElementById('consumable-fields').style.display = 'none';
-    document.getElementById('material-fields').style.display = 'none';
-    document.getElementById('artifact-fields').style.display = 'none';
-
-    if (currentItemCategory === 'consumable') {
-        document.getElementById('consumable-fields').style.display = 'block';
-    } else if (currentItemCategory === 'material') {
-        document.getElementById('material-fields').style.display = 'block';
-    } else if (currentItemCategory === 'artifact') {
-        document.getElementById('artifact-fields').style.display = 'block';
-    }
+    document.getElementById('consumable-fields').style.display = currentItemCategory==='consumable' ? 'grid' : 'none';
+    document.getElementById('material-fields').style.display = currentItemCategory==='material' ? 'grid' : 'none';
 }
 
 const CONSUMABLE_EDITOR_IMMEDIATE = [
@@ -16092,20 +17579,20 @@ window.addConsumableProfileRow = function(config = {}) {
     const container = document.getElementById('consumable-effects-container');
     const row = document.createElement('div');
     row.className = 'consumable-profile-row';
-    row.style.cssText = 'display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:6px 0';
+    row.style.cssText = 'display:flex;flex-wrap:wrap;gap:10px;align-items:end;margin:12px 0';
     row.innerHTML = `
-        <select class="form-control profile-kind" aria-label="Тип эффекта">
+        <label>Действие<select class="form-control profile-kind">
             <option value="immediate">Сразу</option><option value="temporary">Временный бонус</option>
             <option value="delayed">После задержки</option><option value="trigger">По событию</option>
-        </select>
-        <select class="form-control profile-field" aria-label="Состояние"></select>
-        <input class="form-control number-input profile-value" type="number" step="any" value="0" aria-label="Изменение" style="width:85px">
-        <input class="form-control number-input profile-duration" type="number" min="1" max="10000" step="1" value="1" aria-label="Длительность" style="width:70px">
-        <select class="form-control profile-unit" aria-label="Когда срабатывает">
-            <option value="turn_end">Раундов</option><option value="time_elapsed">Минут</option>
-            <option value="movement_end">Перемещений</option><option value="day_start">Дней</option>
-        </select>
-        <button type="button" class="btn btn-sm btn-danger" aria-label="Удалить эффект">×</button>`;
+        </select></label>
+        <label>Характеристика<select class="form-control profile-field"></select></label>
+        <label>Изменение<input class="form-control number-input profile-value" type="number" step="any" value="0" style="width:85px"></label>
+        <label class="profile-duration-label"><span>Длительность</span><input class="form-control number-input profile-duration" type="number" min="1" max="10000" step="1" value="1" style="width:78px"></label>
+        <label>Единица времени<select class="form-control profile-unit">
+            <option value="turn_end">Раунды</option><option value="time_elapsed">Минуты</option>
+            <option value="movement_end">Перемещения</option><option value="day_start">Дни</option>
+        </select></label>
+        <button type="button" class="btn btn-sm btn-danger" aria-label="Удалить эффект">Убрать</button>`;
     container.appendChild(row);
     const kind = row.querySelector('.profile-kind');
     const field = row.querySelector('.profile-field');
@@ -16117,8 +17604,10 @@ window.addConsumableProfileRow = function(config = {}) {
         field.innerHTML = choices.map(([value, label]) => `<option value="${value}">${label}</option>`).join('');
         if (choices.some(([value]) => value === previous)) field.value = previous;
         const isImmediate = kind.value === 'immediate';
-        row.querySelector('.profile-duration').style.display = isImmediate ? 'none' : '';
-        unit.style.display = isImmediate ? 'none' : '';
+        const durationLabel = row.querySelector('.profile-duration-label');
+        durationLabel.hidden = isImmediate;
+        durationLabel.querySelector('span').textContent = kind.value==='temporary' ? 'Длительность' : 'Ожидание';
+        unit.parentElement.hidden = isImmediate;
         for (const option of unit.options) {
             option.hidden = kind.value === 'trigger'
                 ? !['movement_end', 'day_start'].includes(option.value)
@@ -16164,32 +17653,32 @@ window.openCreateInventoryItemModal = function(template = null) {
                 </div>
 
                 <!-- Поля для расходника -->
-                <div id="consumable-fields" style="display: block;">
+                <div id="consumable-fields" class="equipment-template-fields">
                     <div class="form-group">
-                        <label>Вес</label>
+                        <label>Вес, кг</label>
                         <input type="number" id="consumable-weight" class="form-control number-input" value="0" step="0.1">
                     </div>
                     <div class="form-group">
-                        <label>Объём</label>
+                        <label>Объём, л</label>
                         <input type="number" id="consumable-volume" class="form-control number-input" value="0" step="0.1">
                     </div>
                     <div class="form-group">
-                        <label>Количество использований</label>
-                        <input type="number" id="consumable-uses" class="form-control number-input" value="1">
+                        <label>Количество применений</label>
+                        <input type="number" id="consumable-uses" class="form-control number-input" value="1" min="1" step="1">
                     </div>
                     <div class="form-group" id="consumable-basic-action-cost">
                         <label>Стоимость применения, ОД</label>
                         <input type="number" id="consumable-action-points" class="form-control number-input" min="0" max="1000" value="0">
                     </div>
-                    <div class="form-group" id="consumable-basic-effects">
-                        <label>Эффекты препарата</label>
-                        <p style="opacity:.7;font-size:12px;margin:3px 0 8px">Отрицательное число снижает состояние. Событие: конец перемещения или начало дня.</p>
+                    <section id="consumable-basic-effects">
+                        <h4>Действие препарата</h4>
+                        <p>Например, −2 для боли снимает два уровня боли. Эффект по событию срабатывает после перемещения или в начале дня.</p>
                         <div id="consumable-effects-container"></div>
                         <button type="button" class="btn btn-sm btn-primary" onclick="addConsumableProfileRow()">+ Добавить эффект</button>
-                    </div>
-                    <button type="button" class="btn btn-sm btn-secondary" id="consumable-advanced-enable" onclick="enableAdvancedConsumableEditor()">Точная настройка: все правила каталога</button>
+                    </section>
+                    <button type="button" class="btn btn-sm btn-secondary" id="consumable-advanced-enable" onclick="enableAdvancedConsumableEditor()">Сложные эффекты из каталога</button>
                     <div id="consumable-advanced-panel" style="display:none; margin-top:10px;">
-                        <p style="opacity:.7;font-size:12px;">Выберите готовый препарат и добавьте его отдельное правило или весь профиль. Все вложенные параметры ниже можно изменить. Связанные правила лучше переносить вместе.</p>
+                        <p>Выберите препарат-образец. Можно добавить его действие целиком или выбрать отдельный эффект и изменить его параметры ниже.</p>
                         <div class="form-group">
                             <label>Препарат-образец</label>
                             <select id="consumable-profile-source" class="form-control" onchange="refreshConsumableProfileComponents()"></select>
@@ -16198,13 +17687,14 @@ window.openCreateInventoryItemModal = function(template = null) {
                             <label>Правило для добавления</label>
                             <select id="consumable-profile-component" class="form-control"></select>
                         </div>
-                        <button type="button" class="btn btn-sm btn-primary" onclick="addCatalogConsumableComponent()">Добавить правило</button>
+                        <button type="button" id="consumable-add-catalog-component" class="btn btn-sm btn-primary" onclick="addCatalogConsumableComponent()">Добавить правило</button>
                         <div id="consumable-advanced-fields" style="margin-top:10px"></div>
                     </div>
                 </div>
 
                 <!-- Поля для материала -->
-                <div id="material-fields" style="display: none;">
+                <div id="material-fields" class="equipment-template-fields" style="display: none;">
+                    <label><input type="checkbox" id="material-consumed" checked> Расходуется при изготовлении</label>
                     <div class="form-group">
                         <label>Вес</label>
                         <input type="number" id="material-weight" class="form-control number-input" value="0" step="0.1">
@@ -16212,22 +17702,6 @@ window.openCreateInventoryItemModal = function(template = null) {
                     <div class="form-group">
                         <label>Объём</label>
                         <input type="number" id="material-volume" class="form-control number-input" value="0" step="0.1">
-                    </div>
-                </div>
-
-                <div id="artifact-fields" style="display: none;">
-                    <div class="form-group">
-                        <label>Вес</label>
-                        <input type="number" id="artifact-weight" class="form-control number-input" value="0" step="0.1">
-                    </div>
-                    <div class="form-group">
-                        <label>Объём</label>
-                        <input type="number" id="artifact-volume" class="form-control number-input" value="0" step="0.1">
-                    </div>
-                    <div class="form-group">
-                        <label>Эффекты</label>
-                        <div id="artifact-effects-container"></div>
-                        <button type="button" class="btn btn-sm btn-primary" onclick="addEffectToModal('artifact')">+ Добавить эффект</button>
                     </div>
                 </div>
 
@@ -16240,16 +17714,19 @@ window.openCreateInventoryItemModal = function(template = null) {
         document.body.appendChild(modal);
     }
     modal._editingTemplate = template;
+    prepareTemplateEditor(modal, template);
     modal._advancedProfile = null;
     document.getElementById('consumable-advanced-panel').style.display = 'none';
     document.getElementById('consumable-advanced-enable').style.display = '';
     document.getElementById('consumable-basic-action-cost').style.display = '';
     document.getElementById('consumable-basic-effects').style.display = '';
-    document.getElementById('inventory-item-editor-title').textContent = template ? 'Настроить предмет' : 'Создать кастомный предмет';
     document.getElementById('item-name').value = template?.name || '';
+    document.getElementById('material-weight').value = template?.weight ?? 0;
+    document.getElementById('material-volume').value = template?.volume ?? 0;
     document.getElementById('consumable-weight').value = template?.weight ?? 0;
     document.getElementById('consumable-volume').value = template?.volume ?? 0;
     document.getElementById('consumable-uses').value = template?.attributes?.uses ?? 1;
+    document.getElementById('material-consumed').checked = template?.attributes?.consumed_on_use ?? true;
     document.getElementById('consumable-action-points').value = template?.attributes?.consumable?.direct?.action_points_cost ?? 0;
     document.getElementById('item-category-select').value = template?.category === 'crafting_material'
         ? 'material' : template?.category || 'consumable';
@@ -16272,8 +17749,6 @@ window.openCreateInventoryItemModal = function(template = null) {
             duration: effect.remaining, unit: effect.tick
         }));
     }
-    const artifactContainer = document.getElementById('artifact-effects-container');
-    if (artifactContainer) artifactContainer.innerHTML = '';
     modal.style.display = 'flex';
     if (profile && (profile.editor_version === 2 || !profile.editor_version)) {
         window.enableAdvancedConsumableEditor();
@@ -16299,10 +17774,23 @@ window.enableAdvancedConsumableEditor = async function() {
     document.getElementById('consumable-basic-effects').style.display = 'none';
     document.getElementById('consumable-advanced-enable').style.display = 'none';
     document.getElementById('consumable-advanced-panel').style.display = '';
-    renderConsumableProfileTree(document.getElementById('consumable-advanced-fields'), modal._advancedProfile);
-    const templates = (await getAllItemTemplates()).filter(entry =>
+    const root = document.getElementById('consumable-advanced-fields');
+    const profile = modal._advancedProfile;
+    root.textContent = 'Загружаю каталог предметов…';
+    document.getElementById('consumable-add-catalog-component').disabled = true;
+    let allTemplates;
+    try {
+        allTemplates = await getAllItemTemplates();
+    } catch (error) {
+        if (modal._advancedProfile === profile) root.textContent = error.message || 'Не удалось загрузить каталог предметов';
+        return;
+    }
+    if (modal._advancedProfile !== profile) return;
+    const templates = allTemplates.filter(entry =>
         entry.category === 'consumable' && entry.attributes?.consumable?.direct
     );
+    modal._profileItemNames = allTemplates.map(entry => entry.name).filter(Boolean);
+    renderConsumableProfileTree(root, profile, modal._profileItemNames);
     modal._profileSources = templates;
     const sourceSelect = document.getElementById('consumable-profile-source');
     sourceSelect.innerHTML = templates.map(entry =>
@@ -16315,7 +17803,8 @@ window.refreshConsumableProfileComponents = function() {
     const modal = document.getElementById('create-inventory-item-modal');
     const templateId = Number(document.getElementById('consumable-profile-source').value);
     const source = (modal._profileSources || []).find(entry => entry.id === templateId);
-    modal._profileComponentOptions = profileComponentOptions(source);
+    modal._profileComponentOptions = source ? profileComponentOptions(source) : [];
+    document.getElementById('consumable-add-catalog-component').disabled = modal._profileComponentOptions.length === 0;
     document.getElementById('consumable-profile-component').innerHTML = modal._profileComponentOptions.map((entry, index) =>
         `<option value="${index}">${escapeHtml(entry.label)}</option>`
     ).join('');
@@ -16326,13 +17815,13 @@ window.addCatalogConsumableComponent = function() {
     const templateId = Number(document.getElementById('consumable-profile-source').value);
     const source = (modal._profileSources || []).find(entry => entry.id === templateId);
     const component = modal._profileComponentOptions?.[Number(document.getElementById('consumable-profile-component').value)];
-    if (!source || !component) return;
+    if (!source || !component) { showNotification('Выберите препарат и эффект из каталога'); return; }
     modal._advancedProfile = copyProfileComponent(modal._advancedProfile, source, component);
     if (component.section === 'whole' || (component.section === 'direct' && component.index === 'uses')) {
         const uses = Number(modal._advancedProfile.direct?.uses ?? source.attributes?.uses);
         if (Number.isInteger(uses) && uses > 0) document.getElementById('consumable-uses').value = uses;
     }
-    renderConsumableProfileTree(document.getElementById('consumable-advanced-fields'), modal._advancedProfile);
+    renderConsumableProfileTree(document.getElementById('consumable-advanced-fields'), modal._advancedProfile, modal._profileItemNames);
 };
 
 function inventoryPickerSection(template) {
@@ -16340,14 +17829,7 @@ function inventoryPickerSection(template) {
     if (template.category === 'weapon') return template.subcategory || 'Другой тип оружия';
     if (template.category === 'armor') return attrs.modification_category || template.subcategory || 'Другой класс брони';
     if (template.category === 'helmet') {
-        if (attrs.soft_headwear || attrs.modification_category === 'Ушанка'
-            || [template.name, attrs.catalog_name].some(name => /^ушанка$/iu.test(String(name || '').trim()))) {
-            return 'Головные уборы';
-        }
-        if (attrs.requires_filter) return 'Шлемы-противогазы';
-        if (/^(?:шлем\s+)?(?:витязь\s*4в76|ударник(?:-м)?|первопроходец)$/i.test(String(template.name || '').trim())) return 'Шлемы без забрала';
-        if (attrs.integrated_visor) return 'Шлемы с забралом';
-        return 'Шлемы без забрала';
+        return helmetTemplateKinds.find(([key])=>key===helmetTemplateKind(template))?.[1];
     }
     if (template.category === 'armor_plate') return 'Бронеплиты';
     if (template.category === 'belt') return 'Пояса';
@@ -16435,7 +17917,7 @@ export function renderInventoryTemplatePicker(templates, query = '', options = {
                     <div style="display:flex; gap:6px; align-items:stretch; min-width:0;"><button type="button" data-item-template-id="${t.id}" ${options.purchase ? `data-purchase-select="${t.id}" aria-pressed="${Number(options.selectedId)===t.id}"` : `onclick="selectInventoryTemplate(${t.id})"`} style="text-align:left; flex:1; min-width:0; border:1px solid rgba(255,255,255,0.12); border-radius:8px; padding:10px; background: rgba(255,255,255,0.03); color:inherit; cursor:pointer;">
                         <div style="display:flex; justify-content:space-between; gap:8px;">
                             <div style="font-weight:600;">${escapeHtml(t.name)}</div>
-                            <div style="opacity:0.75; font-size:12px; white-space:nowrap;">${options.purchase ? `${Number(t.price||0).toLocaleString('ru-RU')} ₽` : (Number(t.id) > 0 ? `ID ${t.id}` : '')}</div>
+                            <div style="opacity:0.75; font-size:12px; white-space:nowrap;">${options.purchase ? `${Number(t.price||0).toLocaleString('ru-RU')} ₽` : (t.source === 'local' ? 'Шаблон комнаты' : 'Каталог')}</div>
                         </div>
                         <div style="display:flex; flex-wrap:wrap; gap:5px; margin-top:6px;">
                             ${chips.map(chip => `<span style="font-size:11px; padding:2px 6px; border-radius:999px; background: rgba(255,255,255,0.08);">${chip}</span>`).join('')}
@@ -16567,6 +18049,63 @@ async function chooseCookedMeat(template) {
     return null;
 }
 
+async function choosePdaModifications(characterId) {
+    let rules;
+    try {
+        const snapshot = await Server.getCrafting(characterId);
+        rules = snapshot.catalog.modifications.filter(rule => rule.kind === 'pda' && rule.id !== 'pda-heartbeat');
+    } catch (error) {
+        showNotification(error.message || 'Не удалось загрузить модификации КПК');
+        return null;
+    }
+    return new Promise(resolve => {
+        const modal = document.createElement('div');
+        modal.className = 'modal';
+        modal.style.zIndex = '1310';
+        const panel = document.createElement('div');
+        panel.className = 'modal-content';
+        panel.style.cssText = 'width:min(780px, 90vw);max-height:85vh;overflow:auto';
+        panel.setAttribute('role', 'dialog');
+        panel.setAttribute('aria-modal', 'true');
+        panel.setAttribute('aria-label', 'Заказной КПК');
+        panel.innerHTML = '<h3>Заказной КПК</h3><p>Выберите установленные модификации</p>';
+        for (const group of ['Низкая', 'Средняя', 'Высокая', 'Очень высокая']) {
+            const section = document.createElement('details');
+            section.open = true;
+            const options = rules.filter(rule => rule.difficulty_group === group);
+            section.innerHTML = `<summary>Сложность: ${group}</summary>`;
+            for (const rule of options) {
+                const label = document.createElement('label');
+                label.style.cssText = 'display:flex;align-items:baseline;gap:8px;margin:6px 0';
+                label.innerHTML = `<input type="checkbox" value="${escapeHtml(rule.id)}"><span title="${escapeHtml(rule.description)}">${escapeHtml(rule.name)}</span>`;
+                section.append(label);
+            }
+            panel.append(section);
+        }
+        const footer = document.createElement('div');
+        footer.style.cssText = 'display:flex;gap:8px;margin-top:16px';
+        footer.innerHTML = '<button class="btn btn-primary" type="button">Добавить КПК</button><button class="btn btn-secondary" type="button">Отмена</button>';
+        const onKeyDown = event => {
+            if (event.key !== 'Escape') return;
+            event.stopImmediatePropagation();
+            finish(null);
+        };
+        const finish = value => {
+            window.removeEventListener('keydown', onKeyDown, true);
+            modal.remove();
+            resolve(value);
+        };
+        footer.firstElementChild.onclick = () => finish([...modal.querySelectorAll('input:checked')].map(input => input.value));
+        footer.lastElementChild.onclick = () => finish(null);
+        modal.onclick = event => { if (event.target === modal) finish(null); };
+        panel.append(footer);
+        modal.append(panel);
+        window.addEventListener('keydown', onKeyDown, true);
+        document.body.append(modal);
+        panel.querySelector('input')?.focus();
+    });
+}
+
 async function addTemplateItemToInventory(templateId, target, quantity = 1, ammoVariant = null, itemAttributes = null) {
     if (!templateId) return false;
     const characterId = currentCharacterId;
@@ -16592,9 +18131,16 @@ async function addTemplateItemToInventory(templateId, target, quantity = 1, ammo
         if (!cookedMeat || characterId !== currentCharacterId
             || getInventoryTargetItems(targetPath) !== targetItems) return false;
     }
+    let pdaRules;
+    if (template.attributes?.pda_variant === 'custom') {
+        pdaRules = await choosePdaModifications(characterId);
+        if (pdaRules === null || characterId !== currentCharacterId
+            || getInventoryTargetItems(targetPath) !== targetItems) return false;
+    }
     const newItem = createItemFromTemplateSelection(template, quantity, ammoVariant, {
         createdByPlayer: !window.isGM, cookedMeat,
     });
+    if (pdaRules) newItem.pdaConfiguredRules = pdaRules;
     if (itemAttributes) newItem.attributes = { ...(newItem.attributes || {}), ...itemAttributes };
     const targetContainer = targetPath.at(-1) === 'contents' ? getItemByPath(targetPath.slice(0, -1)) : null;
     if (liquidCanisterKind(newItem) === 'fuel' && !isLiquidCanister(targetContainer)) {
@@ -16643,6 +18189,7 @@ window.openInventoryTemplatePicker = async function(target = 'pockets', options 
     }
 
     modal._inventoryTarget = getInventoryTargetPath(target);
+    modal._pickerOptions = options;
     modal._templateSelectionHandler = typeof options.onSelect === 'function'
         ? options.onSelect
         : null;
@@ -16669,9 +18216,13 @@ window.openInventoryTemplatePicker = async function(target = 'pockets', options 
     const render = async () => {
         const targetCanister = modal._inventoryTarget?.at(-1) === 'contents'
             ? getItemByPath(modal._inventoryTarget.slice(0, -1)) : null;
-        const templates = (await getAllItemTemplates()).filter(t =>
-            (window.isGM || t.source !== 'local') && (!isLiquidCanister(targetCanister) || liquidCanisterKind(t)));
-        content.innerHTML = renderInventoryTemplatePicker(templates, searchInput.value);
+        const pickerOptions = modal._pickerOptions;
+        const allTemplates = await getAllItemTemplates();
+        if (!pickerOptions || pickerOptions !== modal._pickerOptions) return;
+        const templates = allTemplates.filter(t => (window.isGM || t.source !== 'local')
+            && (!isLiquidCanister(targetCanister) || liquidCanisterKind(t))
+            && (!pickerOptions.filter || pickerOptions.filter(t)));
+        content.innerHTML = renderInventoryTemplatePicker(templates, searchInput.value, {open: Boolean(pickerOptions.filter)});
     };
 
     if (!modal._pickerBound) {
@@ -16684,15 +18235,22 @@ window.openInventoryTemplatePicker = async function(target = 'pockets', options 
 };
 
 window.selectInventoryTemplate = async function(templateId) {
+    const picker = document.getElementById('inventory-template-picker-modal');
+    const pickerOptions = picker?._pickerOptions;
     const allTemplates = (await getAllItemTemplates()).filter(t => window.isGM || t.source !== 'local');
     const template = allTemplates.find(t => t.id === templateId);
-    if (!template) return;
-    const picker = document.getElementById('inventory-template-picker-modal');
+    if (!template || pickerOptions !== picker?._pickerOptions
+        || (pickerOptions?.filter && !pickerOptions.filter(template))) return;
+    if (pickerOptions?.canSelect && !pickerOptions.canSelect()) {
+        closeInventoryTemplatePicker();
+        showNotification('Оружие перемещено. Откройте выбор заново.');
+        return;
+    }
     const target = picker?._inventoryTarget || getInventoryTargetPath('pockets');
     const selectionHandler = picker?._templateSelectionHandler || null;
     if (template.category === 'ammo') {
         closeInventoryTemplatePicker();
-        openAmmoSelectionModal(templateId, target, selectionHandler);
+        openAmmoSelectionModal(templateId, target, selectionHandler, pickerOptions);
         return;
     }
 
@@ -16790,10 +18348,13 @@ function renderAmmoSelectionModalContent(templates, initialTemplateId = null) {
 
 window.closeAmmoSelectionModal = function() {
     const modal = document.getElementById('ammo-selection-modal');
-    if (modal) modal.style.display = 'none';
+    if (modal) {
+        modal.style.display = 'none';
+        modal._ammoPickerOptions = null;
+    }
 };
 
-window.openAmmoSelectionModal = async function(initialTemplateId = null, target = 'pockets', selectionHandler = null) {
+window.openAmmoSelectionModal = async function(initialTemplateId = null, target = 'pockets', selectionHandler = null, pickerOptions = null) {
     let modal = document.getElementById('ammo-selection-modal');
     if (!modal) {
         modal = document.createElement('div');
@@ -16826,6 +18387,7 @@ window.openAmmoSelectionModal = async function(initialTemplateId = null, target 
     }
 
     modal._inventoryTarget = getInventoryTargetPath(target);
+    modal._ammoPickerOptions = pickerOptions;
     modal._templateSelectionHandler = typeof selectionHandler === 'function'
         ? selectionHandler
         : null;
@@ -16842,8 +18404,10 @@ window.openAmmoSelectionModal = async function(initialTemplateId = null, target 
         document._ammoSelectionEscBound = true;
     }
 
-    const allTemplates = await getAllItemTemplates(true);
-    const ammoTemplates = allTemplates.filter(t => t.category === 'ammo');
+    const allTemplates = await getAllItemTemplates(!pickerOptions?.filter);
+    if (modal.style.display === 'none' || modal._ammoPickerOptions !== pickerOptions) return;
+    const ammoTemplates = allTemplates.filter(t => t.category === 'ammo'
+        && (!pickerOptions?.filter || pickerOptions.filter(t)));
     const { calibers, grouped, initialCaliber, initialTemplate } = renderAmmoSelectionModalContent(ammoTemplates, initialTemplateId);
     modal._ammoGrouped = grouped;
     modal._ammoTemplates = ammoTemplates;
@@ -16862,6 +18426,7 @@ window.openAmmoSelectionModal = async function(initialTemplateId = null, target 
     const getVariantsForTemplate = (template) => {
         const variants = normalizeAmmoVariants(template?.attributes?.ammo_variants);
         if (variants.length) return variants;
+        if (Array.isArray(template?.attributes?.ammo_variants) && template.attributes.ammo_variant === null) return [];
         const single = normalizeAmmoVariant(template?.attributes?.ammo_variant || template?.attributes?.ammo_kind || template?.attributes?.special_version || template?.attributes?.effect);
         return single ? [single] : [];
     };
@@ -16910,9 +18475,8 @@ window.openAmmoSelectionModal = async function(initialTemplateId = null, target 
     const chosenCaliber = grouped[initialCaliber] ? initialCaliber : calibers[0];
     if (chosenCaliber) {
         caliberSelect.value = chosenCaliber;
-        const selectedTemplate = (initialTemplate && getItemCaliber(initialTemplate) === normalizeCaliberText(chosenCaliber))
-            ? initialTemplate
-            : (grouped[chosenCaliber]?.[0] || null);
+        const selectedTemplate = grouped[chosenCaliber].find(t => t.id === initialTemplate?.id)
+            || grouped[chosenCaliber][0];
         modal._selectedAmmoTemplateId = selectedTemplate ? selectedTemplate.id : null;
         renderVariantOptions(selectedTemplate, normalizeAmmoVariant(initialTemplate?.attributes?.ammo_variant) || '');
     }
@@ -16925,6 +18489,11 @@ window.openAmmoSelectionModal = async function(initialTemplateId = null, target 
 window.confirmAmmoSelection = async function() {
     const modal = document.getElementById('ammo-selection-modal');
     if (!modal) return;
+    if (modal._ammoPickerOptions?.canSelect && !modal._ammoPickerOptions.canSelect()) {
+        closeAmmoSelectionModal();
+        showNotification('Оружие перемещено. Откройте выбор заново.');
+        return;
+    }
     const variantSelect = modal.querySelector('#ammo-selection-variant');
     const qtyInput = modal.querySelector('#ammo-selection-quantity');
     const templateId = modal._selectedAmmoTemplateId;
@@ -16960,53 +18529,20 @@ window.confirmAmmoSelection = async function() {
     if (added) closeAmmoSelectionModal();
 };
 
-window.addEffectToModal = function(type) {
-    const container = document.getElementById(`${type}-effects-container`);
-    const div = document.createElement('div');
-    div.className = 'effect-item';
-    div.style.display = 'flex';
-    div.style.gap = '8px';
-    div.style.marginBottom = '8px';
-    div.style.alignItems = 'center';
-
-    div.innerHTML = `
-        <select class="form-control effect-category" style="width: 160px;">
-            <optgroup label="Основные эффекты">
-                <option value="Исцеление">Исцеление</option>
-                <option value="Урон">Урон</option>
-                <option value="Защита">Защита</option>
-                <option value="Характеристика">Характеристика</option>
-                <option value="Радиация">Радиация</option>
-                <option value="Статус">Статус</option>
-            </optgroup>
-            <optgroup label="Другое">
-                <option value="__custom__">✨ Свой</option>
-            </optgroup>
-        </select>
-        <input type="text" class="form-control effect-value" placeholder="Значение (например, +5 HP)" style="flex: 2;">
-        <button type="button" class="btn btn-sm btn-danger" onclick="this.parentElement.remove()">✕</button>
-    `;
-    container.appendChild(div);
-
-    const categorySelect = div.querySelector('.effect-category');
-    const valueInput = div.querySelector('.effect-value');
-
-    categorySelect.addEventListener('change', function() {
-        if (this.value === '__custom__') {
-            const customInput = document.createElement('input');
-            customInput.type = 'text';
-            customInput.className = 'form-control effect-custom-category';
-            customInput.placeholder = 'Введите тип эффекта';
-            customInput.style.width = '160px';
-            customInput.style.marginRight = '8px';
-            this.parentNode.insertBefore(customInput, this);
-            this.style.display = 'none';
-        }
-    });
-};
-
 window.itemCategoryChanged = function(select) {
+    if (select.value === 'artifact') {
+        document.getElementById('create-inventory-item-modal').style.display = 'none';
+        window.createRoomTemplate('artifact');
+        return;
+    }
     currentItemCategory = select.value;
+    const modal=document.getElementById('create-inventory-item-modal');
+    const itemClass=modal.querySelector('[data-template-class]');
+    const category = select.value==='material' ? 'crafting_material' : select.value;
+    const template = modal._editingTemplate;
+    fillTemplatePurchaseClass(itemClass,templatePurchaseCategories(category),template?.item_class);
+    document.getElementById('inventory-item-editor-title').textContent = `${template?.id ? 'Редактировать шаблон'
+        : template ? 'Создать на основе предмета' : 'Создать шаблон'} · ${templateCategories[category]}`;
     showItemCategoryFields();
 };
 
@@ -17057,7 +18593,7 @@ function readCustomConsumableProfile() {
 }
 
 window.saveInventoryItemTemplate = async function() {
-    const name = document.getElementById('item-name').value;
+    const name = document.getElementById('item-name').value.trim();
     if (!name) {
         showNotification('Введите название');
         return;
@@ -17072,11 +18608,16 @@ window.saveInventoryItemTemplate = async function() {
                 || readCustomConsumableProfile();
         }
         catch (error) { showNotification(error.message); return; }
+        if (profile.direct?.requires_items?.some(item => !item.name?.trim()
+            || !Number.isInteger(item.quantity) || item.quantity < 1 || item.quantity > 100)) {
+            showNotification('Выберите требуемые предметы и укажите количество от 1 до 100');
+            return;
+        }
         attributes = {
             ...(document.getElementById('create-inventory-item-modal')._editingTemplate?.attributes || {}),
             weight: parseFloat(document.getElementById('consumable-weight').value) || 0,
             volume: parseFloat(document.getElementById('consumable-volume').value) || 0,
-            uses: parseInt(document.getElementById('consumable-uses').value) || 1,
+            uses: Number(document.getElementById('consumable-uses').value),
             consumable: profile
         };
         if (profile.editor_version === 2 && profile.direct?.uses !== undefined) {
@@ -17085,40 +18626,20 @@ window.saveInventoryItemTemplate = async function() {
     } else if (currentItemCategory === 'material') {
         category = 'crafting_material';
         attributes = {
+            ...(document.getElementById('create-inventory-item-modal')._editingTemplate?.attributes || {}),
+            craft_material: true,
+            consumed_on_use: document.getElementById('material-consumed').checked,
             weight: parseFloat(document.getElementById('material-weight').value) || 0,
             volume: parseFloat(document.getElementById('material-volume').value) || 0
         };
-    } else if (currentItemCategory === 'artifact') {
-        category = 'artifact';
-        const effects = [];
-        const items = document.querySelectorAll('#artifact-effects-container .effect-item');
-        items.forEach(item => {
-            let type = '';
-            const categorySelect = item.querySelector('.effect-category');
-            const customInput = item.querySelector('.effect-custom-category');
-            if (customInput && customInput.value) {
-                type = customInput.value;
-            } else if (categorySelect && categorySelect.value !== '__custom__') {
-                type = categorySelect.value;
-            }
-            const value = item.querySelector('.effect-value').value;
-            if (type && value) {
-                effects.push({ type, value });
-            }
-        });
-        attributes = {
-            weight: parseFloat(document.getElementById('artifact-weight').value) || 0,
-            volume: parseFloat(document.getElementById('artifact-volume').value) || 0,
-            effects: effects
-        };
-    }
+    } else return showNotification('Выберите расходник или материал');
 
     const editing = document.getElementById('create-inventory-item-modal')._editingTemplate;
     const data = {
         name: name,
         category: category,
         subcategory: editing?.subcategory ?? null,
-        description: editing?.description ?? null,
+        description: editing?.description ?? '',
         price: editing?.price ?? 0,
         weight: attributes.weight || 0,
         volume: attributes.volume || 0,
@@ -17126,12 +18647,16 @@ window.saveInventoryItemTemplate = async function() {
     };
 
     try {
-        if (editing) await Server.updateLobbyTemplate(currentLobbyId, editing.id - 1_000_000, data);
+        preserveTemplateEditorFields('create-inventory-item-modal',data);
+        if (editing?.id) await Server.updateLobbyTemplate(currentLobbyId, editing.id - 1_000_000, data);
         else await Server.createLobbyTemplate(currentLobbyId, data);
         clearAllTemplatesCache();
         await renderInventoryTab(currentCharacterData);
+        if (document.getElementById('templates-modal')?.style.display === 'flex') {
+            await loadTemplatesForManager(category);
+        }
         document.getElementById('create-inventory-item-modal').style.display = 'none';
-        showNotification('Предмет создан', 'success');
+        showNotification(editing?.id ? 'Шаблон обновлён' : 'Шаблон создан', 'success');
     } catch (err) {
         showNotification(err.message);
     }
@@ -17188,6 +18713,7 @@ function recalculateInventoryTotals(data = currentCharacterData) {
         'intoxication-penalty-source': movementPenalty.intoxicationPenalty,
         'temporary-penalty-source': movementPenalty.temporary,
         'artifact-penalty-source': movementPenalty.artifactPenalty,
+        'body-transport-penalty-source': movementPenalty.bodyTransportPenalty,
     };
     Object.entries(sourceValues).forEach(([id, value]) => {
         const element = document.getElementById(id);
@@ -17242,14 +18768,15 @@ window.openCreateBackpackTemplateModal = function(template = null) {
                 <h3>${template ? 'Редактировать' : 'Создать'} шаблон рюкзака</h3>
                 <input type="hidden" id="backpack-template-id">
                 <div class="form-group"><label>Название</label><input type="text" id="backpack-name" class="form-control"></div>
-                <div class="form-group"><label>Объём (лимит)</label><input type="number" id="backpack-limit" class="form-control number-input" value="0"></div>
-                <div class="form-group"><label>Снижение штрафа веса</label><input type="number" id="backpack-weightReduction" class="form-control number-input" value="0"></div>
-                <div class="form-group"><label>Собственный вес</label><input type="number" id="backpack-self-weight" class="form-control number-input" value="0" step="0.1"></div>
-                <div class="form-group"><label>Собственный объём</label><input type="number" id="backpack-self-volume" class="form-control number-input" value="0" step="0.1"></div>
+                <div class="form-group"><label>Вместимость, л</label><input type="number" id="backpack-limit" class="form-control number-input" value="0" min="0" step="any"></div>
+                <div class="form-group"><label>Снижение штрафа веса</label><input type="number" id="backpack-weightReduction" class="form-control number-input" value="0" min="0" step="any"></div>
+                <div class="form-group"><label>Вес пустого рюкзака, кг</label><input type="number" id="backpack-self-weight" class="form-control number-input" value="0" min="0" step="any"></div>
+                <div class="form-group"><label>Наружный объём, л</label><input type="number" id="backpack-self-volume" class="form-control number-input" value="0" min="0" step="any"></div>
                 <div class="form-actions"><button class="btn btn-primary" onclick="saveBackpackTemplate()">Сохранить</button><button class="btn btn-secondary" onclick="document.getElementById('create-backpack-template-modal').style.display='none'">Отмена</button></div>
             </div>`;
         document.body.appendChild(modal);
     }
+    prepareTemplateEditor(modal, template);
     if (template) {
         document.getElementById('backpack-template-id').value = template.id;
         document.getElementById('backpack-name').value = template.name || '';
@@ -17260,6 +18787,7 @@ window.openCreateBackpackTemplateModal = function(template = null) {
     } else {
         document.getElementById('backpack-template-id').value = '';
     }
+    modal._editingTemplate = template;
     modal.style.display = 'flex';
 };
 
@@ -17268,8 +18796,8 @@ window.saveBackpackTemplate = async function() {
     const name = document.getElementById('backpack-name').value.trim();
     if (!name) { showNotification('Введите название'); return; }
     const attributes = {
-        limit: parseInt(document.getElementById('backpack-limit').value) || 0,
-        weight_reduction: parseInt(document.getElementById('backpack-weightReduction').value) || 0
+        limit: Number(document.getElementById('backpack-limit').value) || 0,
+        weight_reduction: Number(document.getElementById('backpack-weightReduction').value) || 0
     };
     const data = {
         name, category: 'backpack', subcategory: null, price: 0,
@@ -17277,6 +18805,7 @@ window.saveBackpackTemplate = async function() {
         volume: parseFloat(document.getElementById('backpack-self-volume').value) || 0,
         attributes
     };
+    preserveTemplateEditorFields('create-backpack-template-modal', data);
     try {
         if (id) await Server.updateLobbyTemplate(currentLobbyId, id, data);
         else await Server.createLobbyTemplate(currentLobbyId, data);
@@ -17302,6 +18831,13 @@ function renderBackpackNew(items, groupedByCategory, allTemplates) {
 }
 
 function appendInventoryPowerWarning(element, item) {
+    const charge = batteryChargeLabel(item);
+    if (charge) {
+        const status = document.createElement('span');
+        status.className = 'inventory-battery-charge';
+        status.textContent = charge;
+        element.append(status);
+    }
     const warning = itemPowerWarning(item);
     const active = warning ? '' : activeGlowLabel(item?.glowState);
     if (!warning && !active) return;
@@ -17326,6 +18862,72 @@ function bindInventoryRow(row, path) {
     };
     for (const eventName of ['click', 'input', 'change', 'dragstart']) {
         row.addEventListener(eventName, rejectStaleAction, true);
+    }
+}
+
+function inventoryFilterCharges(item) {
+    const attributes = item.attributes || {};
+    const capacity = Number(item.maxDurability ?? attributes.max_durability ?? attributes.filter_charges
+        ?? attributes.consumable?.direct?.filter_charges ?? 0);
+    return { current: Number(item.durability ?? attributes.durability ?? capacity), capacity };
+}
+
+async function restoreInventoryFilter(path, item, button) {
+    if (medicalOperationInProgress || !currentCharacterCanEdit) return;
+    const characterId = currentCharacterId;
+    button.disabled = true;
+    let locked = false;
+    try {
+        if (autoSaveTimer) await forceSyncCharacter();
+        await Server.waitForCharacterSave(characterId);
+        if (currentCharacterId !== characterId || medicalOperationInProgress) return;
+        if (sheetSaveBlocked) throw new Error('Переоткройте лист перед восстановлением фильтра');
+        const current = getItemByPath(path);
+        if (!sameInventoryItem(current, item)) throw new Error('Фильтр перемещён. Выберите его заново.');
+        medicalOperationInProgress = locked = true;
+        medicalRemoteUpdate = null;
+        const identity = equipmentModuleIdentity(current);
+        const combat = await Server.getEquipmentCombat(characterId);
+        if (currentCharacterId !== characterId) return;
+        let charges;
+        if (combat) {
+            if (!combat.is_current_turn) throw new Error(equipmentCombatTurnError(combat));
+            const payload = {
+                location_character_id: combat.location_character_id, action_key: 'filter_recharge',
+                item_path: path, attribute_choice: identity,
+                pending_action_id: `filter-recharge-${combat.location_character_id}-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+            };
+            const result = await Server.performLocationCombatAction(combat.lobby_id, combat.location_id, payload);
+            if (result.pending_action) {
+                (await import('./locationScene.js')).registerDeferredCombatAction(result.pending_action_id, payload);
+                showNotification('Восстановление начато. Остаток ОД будет списан в следующих ходах.', 'system');
+                return;
+            }
+            charges = result.narrative_action.charges;
+            if (currentCharacterId === characterId) currentCharacterData = (await Server.getCharacter(characterId)).data;
+        } else {
+            const result = await Server.rechargeFilter(characterId, {
+                character_revision: currentCharacterData._revision, item_path: path, filter: identity,
+            });
+            if (currentCharacterId === characterId) currentCharacterData = result.data;
+            charges = result.operation.charges;
+        }
+        if (currentCharacterId !== characterId) return;
+        showNotification(`Фильтр восстановлен до ${charges} зарядов`, 'success');
+        window.dispatchEvent(new CustomEvent('character-item-operation-finished'));
+    } catch (error) {
+        showNotification(error.message || 'Не удалось восстановить фильтр', 'system');
+    } finally {
+        button.disabled = false;
+        if (locked) {
+            if (currentCharacterId === characterId && medicalRemoteUpdate?.character_id === Number(characterId)
+                && Number(medicalRemoteUpdate.data?._revision) > Number(currentCharacterData?._revision)) {
+                currentCharacterData = medicalRemoteUpdate.data;
+            }
+            medicalRemoteUpdate = null;
+            medicalOperationInProgress = false;
+            await refreshSavedSheet(characterId);
+        }
     }
 }
 
@@ -17509,7 +19111,7 @@ function renderBackpackItem(item, index, parentPath, parentContainer, allTemplat
     qtyDownBtn.className = 'btn btn-sm btn-secondary';
     qtyDownBtn.textContent = '−';
     qtyDownBtn.title = 'Уменьшить количество';
-    if (isLiquidCanister(item)||item.attributes?.rechargeable_battery||item.controllerState?.kind) qtyDownBtn.disabled = true;
+    if (isLiquidCanister(item)||item.controllerState?.kind) qtyDownBtn.disabled = true;
     qtyDownBtn.style.width = '28px';
     qtyDownBtn.style.height = '28px';
     qtyDownBtn.style.padding = '0';
@@ -17522,7 +19124,7 @@ function renderBackpackItem(item, index, parentPath, parentContainer, allTemplat
     const qtyInput = document.createElement('input');
     qtyInput.dataset.widgetKey = 'quantity';
     qtyInput.type = 'number';
-    if (isLiquidCanister(item)||item.attributes?.rechargeable_battery||item.controllerState?.kind) qtyInput.disabled = true;
+    if (isLiquidCanister(item)||item.controllerState?.kind) qtyInput.disabled = true;
     qtyInput.step = liquidCanisterKind(item) ? '0.1' : '1';
     if (liquidCanisterKind(item)) qtyInput.min = '0.1';
     qtyInput.className = 'form-control number-input';
@@ -17537,7 +19139,7 @@ function renderBackpackItem(item, index, parentPath, parentContainer, allTemplat
     qtyUpBtn.className = 'btn btn-sm btn-secondary';
     qtyUpBtn.textContent = '+';
     qtyUpBtn.title = 'Увеличить количество';
-    if (isLiquidCanister(item)||item.attributes?.rechargeable_battery||item.controllerState?.kind) qtyUpBtn.disabled = true;
+    if (isLiquidCanister(item)||item.controllerState?.kind) qtyUpBtn.disabled = true;
     qtyUpBtn.style.width = '28px';
     qtyUpBtn.style.height = '28px';
     qtyUpBtn.style.padding = '0';
@@ -17557,6 +19159,36 @@ function renderBackpackItem(item, index, parentPath, parentContainer, allTemplat
 
     const groundStashButton = createGroundStashButton(item, itemPath);
     if (groundStashButton) actionsDiv.append(groundStashButton);
+    const supplies = createWeaponSuppliesButton(item, itemPath);
+    if (supplies) actionsDiv.append(supplies);
+
+    if (getInventoryItemCategory(item) === 'gas_mask_module') {
+        const { current, capacity } = inventoryFilterCharges(item);
+        if (capacity > 0) {
+            const charges = document.createElement('span');
+            charges.className = 'inventory-power-warning';
+            charges.textContent = `${current}/${capacity} зарядов`;
+            nameWrapper.append(charges);
+        }
+        if (currentCharacterCanEdit && capacity > 0 && current === 0 && parentPath[1] !== 'held') {
+            const recharge = document.createElement('button');
+            recharge.type = 'button';
+            recharge.className = 'btn btn-sm btn-secondary';
+            recharge.dataset.widgetKey = 'recharge-filter';
+            recharge.textContent = 'Восстановить';
+            recharge.title = 'Две таблетки активированного угля. Инженерия выше 10. В бою 24 ОД.';
+            recharge.onclick = async event => {
+                event.stopPropagation();
+                const choice = await chooseConsumableApplication('Восстановить пустой фильтр', [
+                    { label: 'Потратить две таблетки активированного угля · в бою 24 ОД' },
+                ], { alwaysShow: true });
+                if (choice && sameInventoryItem(getItemByPath(itemPath), item)) {
+                    await restoreInventoryFilter(itemPath, item, recharge);
+                }
+            };
+            actionsDiv.append(recharge);
+        }
+    }
 
     if(item.attributes?.portable_station||item.attributes?.crafted_cover||item.attributes?.trap_recipe
         ||getInventoryItemCategory(item)==='tool'&&item.name?.trim().toLowerCase()==='самогонный аппарат') {
@@ -17615,9 +19247,16 @@ function renderBackpackItem(item, index, parentPath, parentContainer, allTemplat
 
     // Надеть
     const category = getInventoryItemCategory(item);
+    const takeButton = document.createElement('button');
+    takeButton.type = 'button';
+    takeButton.className = 'btn btn-sm btn-secondary';
+    takeButton.dataset.widgetKey = 'take-hand';
+    takeButton.textContent = isInventoryPda(item) ? 'В руки' : 'В руку';
+    takeButton.onclick = e => { e.stopPropagation(); void takeInventoryItemInHand(item, itemPath); };
+    actionsDiv.append(takeButton);
     const equippableCategories = ['armor', 'helmet', 'gas_mask', 'mask', 'weapon', 'belt', 'vest', 'backpack', 'detector', 'melee_weapon',
     'device', 'headphones', 'glasses', 'gloves', 'jewelry'];
-    if (!item.attributes?.rechargeable_battery && (item.isEquippable || equippableCategories.includes(category))) {
+    if (!isInventoryBatteryItem(item) && (item.isEquippable || equippableCategories.includes(category))) {
         const equipBtn = document.createElement('button');
         equipBtn.dataset.widgetKey = 'equip';
         equipBtn.type = 'button';
@@ -17645,7 +19284,7 @@ function renderBackpackItem(item, index, parentPath, parentContainer, allTemplat
             else if (category === 'glasses') return equipGlassesFromInventory(itemPath);
             else if (category === 'gloves') return equipGlovesFromInventory(itemPath, item.id ?? null);
             else if (category === 'jewelry') {
-                const sub = item.subcategory;
+                const sub = item.attributes?.slot_type || item.subcategory;
                 if (sub === 'ring') return equipRingFromInventory(itemPath);
                 else if (sub === 'necklace' || sub === 'amulet') return equipNecklaceFromInventory(itemPath);
                 else if (sub === 'earrings') return equipEarringsFromInventory(itemPath);
@@ -17688,8 +19327,10 @@ function renderBackpackItem(item, index, parentPath, parentContainer, allTemplat
         controllerButton.textContent='Взрыватель';controllerButton.title='Таймер и отсоединение провода';controllerButton.dataset.widgetKey='controller';
         controllerButton.onclick=event=>{event.stopPropagation();void openItemController(item,itemPath);};actionsDiv.append(controllerButton);
     }
-    const isBattery = (item.category === 'device' && item.subcategory === 'battery');
-    if ((usableCategories.includes(item.category) || item.attributes?.usable || isInventoryPda(item)) && !isBattery) {
+    const isStandardBattery = item.category === 'device' && item.subcategory === 'battery';
+    const isRepairTool = item.category === 'tool' && item.attributes?.repair_profile;
+    if ((usableCategories.includes(item.category) || isRepairTool || item.attributes?.usable || isInventoryPda(item))
+        && !isStandardBattery && !isLauncherGrenade(item)) {
         const useBtn = document.createElement('button');
         useBtn.dataset.widgetKey = 'use';
         useBtn.type = 'button';
@@ -18058,7 +19699,7 @@ window.addPocketItemManual = function() {
 
 function calculateStageDurability(baseDurability, material) {
     const coefficient = MATERIAL_COEFFICIENTS[material] || 1;
-    return Math.floor(10 * coefficient * baseDurability);
+    return Math.max(1, Math.floor(10 * coefficient * Math.max(0, Number(baseDurability) || 0)));
 }
 
 function initArmorStagedDurability(armor, template) {
@@ -18095,18 +19736,25 @@ function renderSettingsTab(data) {
     if (isGM) {
         html += `
             <hr>
-            <h4>Видимость</h4>
-            <div id="visibility-settings-container"></div>
-            <button type="button" class="btn btn-sm" onclick="applyVisibilityFromSheet()">Применить видимость</button>
+            <section class="sheet-access-settings">
+                <header class="sheet-settings-heading"><h4>Доступ к листу</h4>
+                    <button type="button" class="btn btn-sm btn-secondary" onclick="applyVisibilityFromSheet()">Сохранить доступ</button>
+                </header>
+                <div id="visibility-settings-container"></div>
+            </section>
         `;
     }
     if (isGM && isNpc) {
         html += `
             <hr>
-            <h4>Настройки НПС</h4>
-            <div class="form-actions">
+            <div class="sheet-settings-heading"><h4>Настройки НПС</h4>
                 <button type="button" class="btn btn-sm btn-secondary" id="npc-merchant-settings">Торговля и ремонт</button>
                 <button type="button" class="btn btn-sm btn-secondary" id="npc-loot-settings">Пулы добычи</button>
+            </div>
+            <div class="sheet-npc-world-activity">
+                <strong>Активность в мире</strong>
+                <label><input type="checkbox" id="npc-time-active" ${data._time_active === true ? 'checked' : ''}> Разрешить активность во времени</label>
+                <small>НПС можно добавить в группу. Он участвует в течении времени и отдыхе.</small>
             </div>
         `;
     }
@@ -18148,6 +19796,22 @@ function renderSettingsTab(data) {
     };
     container.querySelector('#npc-loot-settings')?.addEventListener('click', () => openNpcSettings('loot'));
     container.querySelector('#npc-merchant-settings')?.addEventListener('click', () => openNpcSettings('merchant'));
+    container.querySelector('#npc-time-active')?.addEventListener('change', async event => {
+        const checkbox = event.currentTarget;
+        const enabled = checkbox.checked;
+        const characterId = currentCharacterId;
+        checkbox.disabled = true;
+        try {
+            await forceSyncCharacter();
+            const saved = await Server.updateCharacter(characterId, {time_active:enabled});
+            await queueRemoteSheetData(saved.data, characterId);
+        } catch (error) {
+            checkbox.checked = !enabled;
+            showNotification(error.message || 'Не удалось сохранить активность НПС во времени', 'error');
+        } finally {
+            checkbox.disabled = false;
+        }
+    });
 
     const visContainer = document.getElementById('visibility-settings-container');
     if (visContainer && lobbyParticipants && lobbyParticipants.length) {
@@ -18156,9 +19820,11 @@ function renderSettingsTab(data) {
             const div = document.createElement('div');
             div.className = 'visibility-participant';
             div.innerHTML = `
-                <label><input class="character-visible-checkbox" type="checkbox" value="${p.user_id}" ${visibleTo.includes(p.user_id) ? 'checked' : ''}> Видимость</label>
-                <label><input class="character-editable-checkbox" type="checkbox" value="${p.user_id}" ${editableTo.includes(p.user_id) ? 'checked' : ''}> Редактирование</label>
-                <label>${p.username}</label>
+                <strong>${escapeHtml(p.username)}</strong>
+                <div class="sheet-access-controls">
+                    <label><input class="character-visible-checkbox" type="checkbox" value="${p.user_id}" ${visibleTo.includes(p.user_id) ? 'checked' : ''}> Смотреть</label>
+                    <label><input class="character-editable-checkbox" type="checkbox" value="${p.user_id}" ${editableTo.includes(p.user_id) ? 'checked' : ''}> Редактировать</label>
+                </div>
             `;
             const visible = div.querySelector('.character-visible-checkbox');
             const editable = div.querySelector('.character-editable-checkbox');
@@ -18170,6 +19836,8 @@ function renderSettingsTab(data) {
             });
             visContainer.appendChild(div);
         });
+    } else if (visContainer) {
+        visContainer.textContent = 'Пока нет участников.';
     }
 }
 
@@ -18208,6 +19876,7 @@ export async function openCharacterSheet(characterId, tabId = 'basic', options =
         showNotification('Дождитесь завершения применения предмета', 'system');
         return;
     }
+    rememberEquipmentView();
     if (Number(currentCharacterId) !== Number(characterId)) expandedInventoryContainers.clear();
     currentCharacterId = characterId;
     if (!options.snapshot) {
@@ -18284,14 +19953,26 @@ export async function openCharacterSheet(characterId, tabId = 'basic', options =
 
         const socket = getSocket();
         if (socket && !options.snapshot) {
-            socket.emit('join_character', { token: localStorage.getItem('access_token'), character_id: characterId });
             if (sheetSocketHandler) socket.off('character_data_updated', sheetSocketHandler);
+            if (sheetReconnectHandler) socket.off('authenticated', sheetReconnectHandler);
             sheetSocketHandler = async (data) => {
+                if (Number(data.character_id) !== Number(currentCharacterId)) return;
                 rememberCharacterSnapshots(data);
                 if (Server.isOwnCharacterSave(data.save_id)) return;
-                await receiveSheetRemoteData(data.character_id, data.updates.data);
+                if (data.updates?.name !== undefined) document.getElementById('character-sheet-name').textContent = data.updates.name;
+                if (!data.updates?.data || ['visible_to', 'editable_to', 'owner_id'].some(key => key in data.updates)) {
+                    await reloadOpenCharacterSnapshot(data.character_id);
+                } else await receiveSheetRemoteData(data.character_id, data.updates.data);
             };
             socket.on('character_data_updated', sheetSocketHandler);
+            sheetReconnectHandler = () => {
+                if (Number(currentCharacterId) !== Number(characterId)) return;
+                socket.emit('join_character', {token: localStorage.getItem('access_token'), character_id: characterId}, result => {
+                    if (result?.ok) reloadOpenCharacterSnapshot(characterId).catch(error => console.error('Не удалось обновить открытый лист', error));
+                });
+            };
+            socket.on('authenticated', sheetReconnectHandler);
+            sheetReconnectHandler();
         }
         if (packedItems && Number(currentCharacterId) === Number(characterId)) scheduleAutoSave();
     } catch (error) {
@@ -18335,6 +20016,7 @@ export function closeCharacterSheet() {
         showNotification('Дождитесь завершения применения предмета', 'system');
         return;
     }
+    rememberEquipmentView();
     if (autoSaveTimer) void forceSyncCharacter();
     disposeEquipmentAppearancePreview();
     equipmentRenderedCharacterId = null;
@@ -18342,6 +20024,9 @@ export function closeCharacterSheet() {
     if (socket && currentCharacterId) {
         socket.emit('leave_character', { token: localStorage.getItem('access_token'), character_id: currentCharacterId });
     }
+    if (socket && sheetSocketHandler) socket.off('character_data_updated', sheetSocketHandler);
+    if (socket && sheetReconnectHandler) socket.off('authenticated', sheetReconnectHandler);
+    sheetSocketHandler = sheetReconnectHandler = null;
     document.getElementById('character-sheet-modal').style.display = 'none';
     document.getElementById('character-sheet-form')?.querySelector('[data-armor-equip-error]')?.remove();
     document.body.classList.remove('character-sheet-open');
@@ -18357,35 +20042,29 @@ export function closeCharacterSheet() {
     document.dispatchEvent(new CustomEvent('character-sheet-closed'));
 }
 
-export function exportCharacter() {
-    const dataStr = JSON.stringify(currentCharacterData, null, 2);
-    const blob = new Blob([dataStr], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `character_${currentCharacterId}.json`;
-    a.click();
-    URL.revokeObjectURL(url);
+export async function exportCharacter() {
+    const characterId=currentCharacterId;
+    try{
+        await forceSyncCharacter();
+        if(Number(currentCharacterId)!==Number(characterId))return;
+        downloadTransfer(await Server.exportCharacterFile(characterId),`character_${characterId}.json`);
+    }catch(error){showNotification(error.message||'Не удалось экспортировать лист');}
 }
 
-export function importCharacter(file) {
-    const reader = new FileReader();
-    reader.onload = async (e) => {
-        try {
-            const importedData = JSON.parse(e.target.result);
-            importedData._revision = currentCharacterData?._revision;
-            importedData._character_id = currentCharacterData?._character_id;
-            currentCharacterData = importedData;
-            const nameEl = document.getElementById('character-sheet-name');
-            if (nameEl) {
-                renderCharacterSheet(nameEl.textContent, currentCharacterData);
-            }
-            showNotification('Данные импортированы', 'system');
-        } catch (err) {
-            showNotification('Ошибка парсинга JSON');
+export async function importCharacter(file) {
+    if(!file||!currentCharacterCanEdit)return;
+    const characterId=currentCharacterId;
+    const input=document.getElementById('import-character-file');if(input)input.value='';
+    try{
+        await forceSyncCharacter();
+        if(Number(currentCharacterId)!==Number(characterId))return;
+        const result=await importCharacterFile({characterId,revision:currentCharacterData?._revision,file,
+            isCurrent:()=>Number(currentCharacterId)===Number(characterId)});
+        if(result&&Number(currentCharacterId)===Number(characterId)){
+            await queueRemoteSheetData(result.data,characterId);
+            showNotification('Лист импортирован и сохранён','success');
         }
-    };
-    reader.readAsText(file);
+    }catch(error){showNotification(error.message||'Не удалось импортировать лист');}
 }
 
 window.rollSkill = async function(skillPath, skillLabel) {
@@ -18432,107 +20111,13 @@ window.rollSkill = async function(skillPath, skillLabel) {
             vegetation:skillPath==='other.stealth'&&Boolean(traitCount(currentCharacterData,'Человек-куст')),onSaved:data=>queueRemoteSheetData(data,characterId)});
         return;
     }
-    if (skillPath === 'physical.awareness' || skillPath === 'physical.shooting') {
-        const characterId=currentCharacterId;
-        await forceSyncCharacter();
-        if (Number(currentCharacterId)!==Number(characterId)) return;
-        return rollQuickSkill({characterId, skillLabel,
-            skillPath:awarenessMode ? `skills.physical.awareness.${awarenessMode}` : `skills.${skillPath}`,
-            locationId:window.isLocationActive ? window.currentLocationId : null,
-            onSaved:data=>queueRemoteSheetData(data,characterId)});
-    }
-    const parts = skillPath.split('.');
-    let skillObj = currentCharacterData.skills;
-    for (const part of parts) {
-        if (!skillObj) break;
-        skillObj = skillObj[part];
-    }
-    if (!skillObj) return;
-
-    const effectiveValue = getSkillEffectiveValue(currentCharacterData, skillPath);
-    const selfMod = Math.floor((effectiveValue - 10) / 2)+(skillPath==='social.charisma'?facialProfile(currentCharacterData).charismaBonus:0);
-
-    // Харизма для социальных навыков (кроме самой харизмы)
-    let charismaMod = 0;
-    if (skillPath.startsWith('social.') && skillPath !== 'social.charisma') {
-        const charismaValue = getSkillEffectiveValue(currentCharacterData, 'social.charisma');
-        charismaMod = Math.floor((charismaValue - 10) / 2)+facialProfile(currentCharacterData).charismaBonus;
-    }
-
-    // Бонус от экипировки
-    let equipmentBonus = 0;
-    const eq = currentCharacterData.equipment || {};
-
-    // --- Бонус к Харизме (от очков, перчаток, бижутерии) ---
-    if (skillPath === 'social.charisma') {
-        for (const key of ['glasses','gloves','ring','necklace','earrings','bracelet1','bracelet2','helmet','gasMask','mask']) {
-            const item=eq[key];if(!item)continue;
-            let bonus=Number(item.charismaBonus ?? item.charisma_bonus ?? item.attributes?.charisma_bonus)||0;
-            if(key==='glasses'&&traitCount(currentCharacterData,'Сварщик')
-                &&(item.attributes?.welding_glasses||['очки сварщика','сварочные защитные очки'].includes(item.name?.trim().toLowerCase())))bonus=1;
-            equipmentBonus+=bonus;
-        }
-    }
-
-    // --- Канальные бонусы к Внимательности ---
-    if (skillPath === 'physical.awareness') {
-        if (awarenessMode === 'hearing' && eq.headphones?.awarenessBonus) {
-            equipmentBonus += eq.headphones.awarenessBonus;
-        }
-        if (awarenessMode === 'visual') {
-            equipmentBonus += getConsumableStatValue(currentCharacterData, 'vision_awareness');
-            equipmentBonus += getConsumableStatValue(
-                currentCharacterData, darkness ? 'darkness_awareness' : 'light_awareness',
-            );
-        }
-    }
-
-    // Можно добавить другие бонусы по необходимости (например, от артефактов, контейнеров и т.д.)
-
-    const statusModifier = getHealthRollModifier(currentCharacterData, skillPath)
-        +(awarenessMode==='hearing'?hearingModifier(getDeafnessLevel(currentCharacterData)):0)
-        +(awarenessMode==='hearing'?facialProfile(currentCharacterData).hearing:0)
-        +(skillPath==='other.stealth'&&backgroundIs(currentCharacterData,'Ночной дозор')?(darkness?3:-5):0);
-    const nvgActive=usesNightVision(currentCharacterData);
-    const portablePenalty=(awarenessMode==='visual' || skillPath==='physical.shooting') && portableIllumination?.lit && portableIllumination.base_dark && !nvgActive
-        ? Number(portableIllumination.penalty)||0 : 0;
-    const totalBonus = selfMod + charismaMod + equipmentBonus + statusModifier-portablePenalty;
-
-    const deafness = awarenessMode === 'hearing' ? getDeafnessLevel(currentCharacterData) : 0;
-    const hearingBlocked = awarenessMode === 'hearing' && (deafness >= 90 || facialProfile(currentCharacterData).ears===2);
-    const firstDice = hearingBlocked ? 0 : Math.floor(Math.random() * 20) + 1;
-    const darknessImmunity = getConsumableStatValue(
-        currentCharacterData,
-        awarenessMode === 'visual' ? 'darkness_visual_immunity' : 'darkness_shooting_immunity',
-    ) > 0;
-    const darknessDisadvantage = darkness && (awarenessMode === 'visual' || skillPath === 'physical.shooting')
-        && !darknessImmunity && !nvgActive && !passiveTraits(currentCharacterData).noDarknessPenalty;
-    const disadvantaged = !hearingBlocked && (
-        hasHealthRollDisadvantage(currentCharacterData, skillPath) || darknessDisadvantage
-    );
-    const secondDice = disadvantaged ? Math.floor(Math.random() * 20) + 1 : firstDice;
-    const dice = disadvantaged ? Math.min(firstDice, secondDice) : firstDice;
-    const total = dice + totalBonus;
-
-    let modStr = `навык ${effectiveValue}, модификатор = ${selfMod}`;
-    if (charismaMod !== 0) modStr += ` + харизма = ${charismaMod}`;
-    if (equipmentBonus !== 0) modStr += ` + экипировка = ${equipmentBonus}`;
-    if (statusModifier !== 0) modStr += ` + состояния = ${statusModifier}`;
-    if (portablePenalty) modStr += ` − освещение = ${portablePenalty}`;
-
-    const disadvantageText = disadvantaged ? ', Помеха' : '';
-    const blockedText = hearingBlocked ? ', персонаж не слышит' : '';
-    showNotification(`🎲 ${skillLabel}: бросок к20 = ${dice}${disadvantaged ? ` (${firstDice}/${secondDice})` : ''}${disadvantageText}${blockedText}, ${modStr}, итог = ${total}`, 'system');
-
-    const socket = getSocket();
-    if (socket && currentLobbyId) {
-        const message = `🎲 ${skillLabel}: бросок к20 = ${dice}${disadvantaged ? ` (${firstDice}/${secondDice}), Помеха` : ''}${blockedText}, ${modStr}, итог = **${total}**`;
-        socket.emit('send_message', {
-            token: localStorage.getItem('access_token'),
-            lobby_id: currentLobbyId,
-            message: message
-        });
-    }
+    const characterId=currentCharacterId;
+    await forceSyncCharacter();
+    if (Number(currentCharacterId)!==Number(characterId)) return;
+    return rollQuickSkill({characterId, skillLabel,
+        skillPath:awarenessMode ? `skills.physical.awareness.${awarenessMode}` : `skills.${skillPath}`,
+        locationId:window.isLocationActive ? window.currentLocationId : null,
+        onSaved:data=>queueRemoteSheetData(data,characterId)});
 };
 
 // ========== УНИВЕРСАЛЬНЫЕ ОБЁРТКИ ДЛЯ СЛОТОВ ==========
@@ -18546,6 +20131,7 @@ export async function openExoskeletonBatteryPicker(actorId, recipientId, locatio
 }
 
 window.universalInstallModulePrompt = async function(targetPath, slotType, recipient = null) {
+    if (slotType === 'visor') return;
     const characterId=currentCharacterId;
     const selectedTarget = recipient ? null : getItemByPath(targetPath);
     await forceSyncCharacter();
@@ -18557,6 +20143,10 @@ window.universalInstallModulePrompt = async function(targetPath, slotType, recip
     }
     if (slotType === 'visor_device' && !canInstallVisorDevice(targetItem)) {
         showNotification('На забрале должно быть свободное крепление');
+        return;
+    }
+    if (slotType === 'helmet_device' && !canInstallShroudDevice(targetItem)) {
+        showNotification('На шлеме должно быть свободное «Крепление для ПНВ»');
         return;
     }
 
@@ -18583,13 +20173,19 @@ window.universalInstallModulePrompt = async function(targetPath, slotType, recip
                     (it.category === 'gas_mask_module' && (it.subcategory === 'filter' || it.attributes?.slot_type === 'filter'))
                     || Number.isFinite(Number(it.attributes?.consumable?.direct?.filter_charges))
                     || Number.isFinite(Number(it.attributes?.filter_charges))
-                );
+                ) && inventoryFilterCharges(it).current > 0;
+            } else if (slotType === 'vest_loader') {
+                matches = isAmmoFeederTool(it);
             } else if (slotType === 'artifact') {
                 matches = (it.category === 'artifact');
-            } else if (slotType === 'light' || slotType === 'visor_device') {
-                matches = it.category !== 'weapon_module' && (['hand','improved','head'].includes(it.attributes?.portable_light)
-                    || ['фонарик','улучшенный фонарик','налобный фонарик','налобный фонарь'].includes((it.name||'').trim().toLowerCase()));
-                if (slotType === 'visor_device') {
+            } else if (['light', 'visor_device', 'helmet_device'].includes(slotType)) {
+                const headOnly = slotType === 'helmet_device';
+                const kinds = headOnly ? ['head'] : ['hand', 'improved', 'head'];
+                const names = headOnly ? ['налобный фонарик','налобный фонарь']
+                    : ['фонарик','улучшенный фонарик','налобный фонарик','налобный фонарь'];
+                matches = it.category !== 'weapon_module' && (kinds.includes(it.attributes?.portable_light)
+                    || names.includes((it.name||'').trim().toLowerCase()));
+                if (slotType !== 'light') {
                     type = matches ? 'light' : 'nvg';
                     matches ||= (it.slot_type ?? it.attributes?.slot_type) === 'nvg';
                 }
@@ -18623,7 +20219,7 @@ window.universalInstallModulePrompt = async function(targetPath, slotType, recip
     modal.innerHTML = `
         <div class="modal-content">
             <span class="close" onclick="this.closest('.modal').remove()">&times;</span>
-            <h3>${slotType === 'visor_device' ? 'Выберите фонарик или ПНВ' : 'Выберите модуль'}</h3>
+            <h3>${['visor_device', 'helmet_device'].includes(slotType) ? 'Выберите фонарик или ПНВ' : 'Выберите модуль'}</h3>
             <select id="universal-module-select" class="form-control" size="5"></select>
             ${battery ? `<p>В бою ${getExoskeletonPowerProfile(currentCharacterData).isExoskeleton ? 24 : 12} ОД. Нужна отвёртка.</p>` : ''}
             <div class="form-actions" style="margin-top:15px;">
@@ -18719,6 +20315,7 @@ function universalUninstallModule(targetItem, targetPath, slotType) {
 }
 
 window.universalUninstallModuleByPath = async function(targetPath, slotType) {
+    if (slotType === 'visor') return;
     if (slotType === 'exoskeleton_battery' || slotType === 'filter'
             || (slotType === 'artifact' && artifactContainerKind(getItemByPath(targetPath)))) {
         try {

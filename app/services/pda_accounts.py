@@ -49,7 +49,11 @@ def _device(character,payload):
     return device
 
 
-def account_for_device(character,item,*,accounts=None,legacy=None):
+def account_for_device(character,item,*,accounts=None,legacy=None,guards=None):
+    from app.services.pda_heartbeat import guard
+    protection = guards.get(item.get('id')) if guards is not None else guard(character.lobby_id, item)
+    if protection and (protection.status != 'attached' or protection.carrier_id != character.id):
+        return None
     network=item.get('pdaNetwork') or {}
     if not isinstance(network,dict):network={}
     if 'account_id' in network:
@@ -71,6 +75,9 @@ def _account(character,device):
 
 
 def _assign(character,device,account):
+    from app.services.pda_heartbeat import bind
+    if device is None and account:
+        device = next((item for _, item in _devices(character)), None)
     def network(item):
         if not isinstance(item.get('pdaNetwork'),dict):item['pdaNetwork']={}
         return item['pdaNetwork']
@@ -84,6 +91,7 @@ def _assign(character,device,account):
         from app.services.pda_profiles import assign
         network(device)
         assign(device,account.id if account else None)
+        bind(character, device, account)
     else:
         # Совместимость прежнего API без выбора устройства.
         if account:
@@ -94,9 +102,14 @@ def _assign(character,device,account):
     flag_modified(character,'data')
 
 
-def account_status(character_id, user_id,payload=None):
+def account_status(character_id, user_id,payload=None, *, include_note_files=False):
     character = _character(character_id, user_id, edit=True)
-    return device_status(character,_device(character,payload),user_id)
+    device = _device(character,payload)
+    status = device_status(character,device,user_id)
+    if include_note_files:
+        from app.services.pda_notes import files
+        status['note_files'] = files(_account(character,device)) if device and status.get('account') else []
+    return status
 
 
 def device_status(character,device,user_id):
@@ -105,15 +118,20 @@ def device_status(character,device,user_id):
     reason=device_block_reason(character.data or {},device,jammed_by=for_character(character) if device else None)
     if reason:return {'account':None,'unavailable':reason}
     account = _account(character,device)
+    from app.services.pda_heartbeat import group_options, public as heartbeat_status
     from app.services.pda_profiles import owner_id, public
     profiles=public(device) if device else {}
     if profiles and owner_id(device) != character.id:
         profiles.pop('profiles',None)
         if owner_id(device) is None and character.lobby.gm_id == user_id:
             profiles['can_bind_profile_owner'] = True
+    heartbeat = heartbeat_status(character.lobby_id, device)
+    heartbeat_fields = {'heartbeat': heartbeat} if heartbeat else {}
     if not account or account.lobby_id != character.lobby_id:
-        return {'account': None,**profiles}
-    return {'account': {'id': account.id, 'login': account.login, 'notes': account.notes or ''},**profiles}
+        return {'account': None, **(heartbeat_fields if heartbeat and heartbeat['status'] != 'attached' else {}), **profiles}
+    return {'account': {'id': account.id, 'login': account.login, 'notes': account.notes or '',
+                        'group_id': account.group_id}, 'groups': group_options(character.lobby_id),
+            **heartbeat_fields, **profiles}
 
 
 @atomic_operation
@@ -121,6 +139,7 @@ def account_action(character_id, user_id, operation, payload):
     character = _character(character_id, user_id, edit=True)
     if not isinstance(payload,dict):raise ValidationError('Выберите действие с аккаунтом КПК')
     device=_device(character,payload)
+    from app.services import pda_heartbeat
     if operation == 'bind_profile_owner':
         if character.lobby.gm_id != user_id:
             raise PermissionDenied('Владельца старого профиля назначает ГМ')
@@ -130,13 +149,42 @@ def account_action(character_id, user_id, operation, payload):
         bind_legacy_owner(device, character.id)
         flag_modified(character,'data')
         return device_status(character,device,user_id)
-    if device is not None and operation in {'login','register','save_notes','switch_profile','move_file'}:
+    if device is not None and operation in {'login','register','save_notes','switch_profile','move_file',
+                                            'detach_heartbeat','confirm_death','recover_group','set_group','note_save','note_delete'}:
         from app.services.artifact_effects import require_device_available
         from app.services.artifact_jamming import for_character
         require_device_available(character.data or {},device,jammed_by=for_character(character))
         from app.services.portable_lights import pda_state
         power=pda_state(device)
         if not power['on'] or power['charge_percent']<=0:raise ValidationError('Включите исправный заряженный КПК')
+    if operation in {'detach_heartbeat', 'confirm_death', 'recover_group', 'set_group'}:
+        if device is None:
+            raise ValidationError('Выберите физический КПК')
+        row = pda_heartbeat.guard(character.lobby_id, device)
+        if operation == 'detach_heartbeat':
+            if not row or row.status != 'attached' or row.carrier_id != character.id:
+                raise ValidationError('Датчик КПК уже отсоединён')
+            pda_heartbeat.detach(row, character, device)
+        elif operation == 'confirm_death':
+            pda_heartbeat.confirm(character, device)
+        elif operation == 'recover_group':
+            _assign(character, device, pda_heartbeat.recover(character, device, payload.get('code')))
+        else:
+            account = _account(character, device)
+            if not account:
+                raise ValidationError('Сначала войдите в аккаунт КПК')
+            group_id = payload.get('group_id')
+            if group_id is not None and not any(group['id'] == group_id for group in pda_heartbeat.group_options(character.lobby_id)):
+                raise ValidationError('Выберите группировку этого мира')
+            account.group_id = group_id
+        db.session.flush()
+        return device_status(character, device, user_id)
+    if device and operation in {'register','login','switch_profile'}:
+        row = pda_heartbeat.guard(character.lobby_id, device)
+        if row and row.status != 'attached':
+            account = db.session.get(PdaAccount, row.account_id)
+            if operation in {'register','login'} and (operation != 'login' or row.status == 'confirmed' and account.group_id):
+                raise ValidationError('КПК заблокирован датчиком сердцебиения')
     if operation in {'switch_profile','move_file'}:
         if device is None:raise ValidationError('Выберите физический КПК')
         if operation=='switch_profile':
@@ -147,6 +195,8 @@ def account_action(character_id, user_id, operation, payload):
         from app.services.pda_profiles import switch,assign_file,require_owner
         require_owner(device, character.id)
         if operation=='switch_profile':
+            if not pda_heartbeat.linked(character.lobby_id, device, character.id):
+                raise ValidationError('КПК заблокирован датчиком сердцебиения')
             # Материализуем старый общий вход перед первым переключением.
             current=_account(character,device)
             _assign(character,device,current)
@@ -164,6 +214,14 @@ def account_action(character_id, user_id, operation, payload):
         _assign(character,device,None)
         db.session.flush()
         return device_status(character,device,user_id)
+    if operation in {'note_save','note_delete'}:
+        if device is None:
+            raise ValidationError('Выберите физический КПК')
+        from app.services.pda_notes import change, files
+
+        account = _account(character, device)
+        change(account, operation, payload)
+        return {**device_status(character,device,user_id), 'note_files': files(account)}
     if operation == 'save_notes':
         account = _account(character,device)
         if not account or account.lobby_id != character.lobby_id:
@@ -176,6 +234,10 @@ def account_action(character_id, user_id, operation, payload):
     if operation not in {'register', 'login'} or not isinstance(payload, dict):
         raise ValidationError('Неизвестное действие с аккаунтом КПК')
     account = authenticate(character.lobby_id, operation, payload)
+    if device and operation == 'login':
+        row = pda_heartbeat.guard(character.lobby_id, device)
+        if row and row.status != 'attached' and row.account_id != account.id:
+            raise ValidationError('Введите данные заблокированного аккаунта')
     _assign(character,device,account)
     return device_status(character,device,user_id)
 
@@ -199,4 +261,9 @@ def authenticate(lobby_id, operation, payload):
             raise ConflictError('Этот логин уже занят в данном мире') from error
     elif not account or not account.check_password(password):
         raise ValidationError('Неверный логин или пароль', code=401)
+    else:
+        from app.models import PdaDeviceGuard
+        for row in PdaDeviceGuard.query.filter_by(account_id=account.id).filter(
+                PdaDeviceGuard.expires_at_minute.is_not(None)).all():
+            row.expires_at_minute = None
     return account

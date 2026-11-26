@@ -1,5 +1,6 @@
 """Броски обычных вещей используют проверку гранат и переносят экземпляр на клетку."""
 from copy import deepcopy
+import math
 
 import pytest
 
@@ -42,6 +43,28 @@ def test_throw_item_moves_one_instance_and_spends_server_ap(grenade_game, monkey
     assert actor.action_points_current==before-plan['action_points']
     assert actor.character.data['inventory']['pockets'][0]['quantity']==1
     assert result['thrown_item']['ground_object_id']
+
+
+@pytest.mark.parametrize('target_x,angle,landing', [(4, 0, (6, 5)), (4.2, .125, (5, 6))])
+def test_short_throw_limits_miss_to_selected_distance(grenade_game, monkeypatch, target_x, angle, landing):
+    actor = grenade_game['actor_location']
+    actor.pos_x, actor.pos_y = 2, 5
+    data = deepcopy(actor.character.data)
+    data['inventory']['pockets'] = [{'id': 'can', 'name': 'Канистра', 'category': 'misc', 'weight': 2}]
+    actor.character.data = data
+    db.session.commit()
+    monkeypatch.setattr('app.services.brigadier_order.boost_roll', lambda data, rolls, **kwargs: ([1], 1, 0))
+    monkeypatch.setattr('app.services.combat.random.random', lambda: angle)
+
+    thrown = CombatService.perform_action(actor.location_id, grenade_game['lobby'].gm_id, actor.id,
+        'throw_item', item_path=['inventory', 'pockets', 0], item_id='can',
+        target_x=target_x, target_y=5)['thrown_item']
+
+    assert not thrown['success']
+    assert thrown['failure'] > target_x - 2
+    assert (thrown['landing']['x'], thrown['landing']['y']) == landing
+    assert math.dist((4, 5), landing) <= target_x - 2
+    assert thrown['ground_object_id']
 
 
 def test_ordinary_item_can_be_thrown_on_empty_ground_without_combat(grenade_game, monkeypatch):
@@ -127,20 +150,40 @@ def test_throw_hit_uses_random_d6_zone_and_armor_damage(grenade_game, monkeypatc
     assert hit['damage']>=0
 
 
-def test_only_allowed_non_crushing_melee_attack_can_be_thrown(grenade_game, monkeypatch):
+@pytest.mark.parametrize(('allowed', 'expected'), [
+    (['Дробящий', 'Колющий', 'Рубящий', 'Круговой'], 'Рубящий'),
+    (['Режущий', 'Колющий'], 'Колющий'),
+    (['Вспарывающий', 'Режущий'], 'Режущий'),
+    (['Дробящий', 'Вспарывающий'], 'Вспарывающий'),
+    (['Круговой', 'Дробящий'], 'Дробящий'),
+    (['Круговой'], None),
+])
+def test_throw_selects_first_supported_melee_attack(grenade_game, allowed, expected):
     actor=grenade_game['actor_location'];location=grenade_game['location']
     data=deepcopy(actor.character.data)
     data['weapons']=[{'id':'throw-knife','name':'Нож','category':'melee_weapon',
-        'weight':.4,'quantity':1,'attributes':{'allowed_attacks':['Колющий','Дробящий','Круговой']}}]
+        'weight':.4,'quantity':1,'attributes':{'allowed_attacks':allowed}}]
     actor.character.data=data;actor.drawn_weapon_index=0;db.session.commit()
-    for attack in ('Дробящий','Круговой'):
-        with pytest.raises(ValidationError):
-            prepare(location,actor,actor.character.data,['weapons',0],'throw-knife',4,5,attack_type=attack)
+    plan = prepare(location,actor,actor.character.data,['weapons',0],'throw-knife',4,5)
+    assert plan['attack_type'] == expected
+
+
+def test_throw_does_not_take_attack_choice_from_old_client(grenade_game, monkeypatch):
+    actor=grenade_game['actor_location'];location=grenade_game['location']
+    target=grenade_game['target_location'];target.pos_x,target.pos_y=4,5
+    data=deepcopy(actor.character.data)
+    data['weapons']=[{'id':'throw-knife','name':'Нож','category':'melee_weapon','weight':.4,'quantity':1,
+        'attributes':{'allowed_attacks':['Колющий','Рубящий'],'damage':12}}]
+    actor.character.data=data;actor.drawn_weapon_index=0;db.session.commit()
     monkeypatch.setattr('app.services.brigadier_order.boost_roll',lambda data,rolls,**kwargs:([20],20,0))
+    monkeypatch.setattr('app.services.thrown_items.random.randint',lambda low,high: high if high == 20 else 5)
+    monkeypatch.setattr(CombatService,'_resolve_attack',lambda *args,profile_override,**kwargs: profile_override)
     result=CombatService.perform_action(location.id,grenade_game['lobby'].gm_id,
         actor.id,'throw_item',item_path=['weapons',0],item_id='throw-knife',
         target_x=4,target_y=5,attack_type='Колющий')
     assert result['thrown_item']['success']
+    assert result['thrown_item']['damage']['melee_damage_type'] == 'Рубящий'
+    assert result['thrown_item']['damage']['damage'] == 12
     assert actor.drawn_weapon_index is None
     assert actor.character.data['weapons']==[]
 

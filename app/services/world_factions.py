@@ -17,13 +17,29 @@ def _require_gm(lobby,user_id):
 
 def _payload(config):
     return {'source':config.source,'groups':deepcopy(config.groups or []),
-        'relations':deepcopy(config.relations or []),'revision':config.revision}
+        'relations':deepcopy(config.relations or []),'revision':config.revision,
+        'pda_recovery_codes': dict(config.pda_recovery_codes or {})}
 
 
 def get_config(lobby,user_id):
     _require_gm(lobby,user_id)
     config=db.session.get(WorldFactionConfig,lobby.id)
     return _payload(config) if config else {'source':'custom','groups':[],'relations':[],'revision':0}
+
+
+def character_affiliation(character):
+    basic = (character.data or {}).get('basic') or {}
+    if not basic.get('group_id'):
+        return {'group': None, 'faction': None}
+    config = db.session.get(WorldFactionConfig, character.lobby_id)
+    group = next((group for group in (config.groups or [] if config else [])
+                  if group['id'] == basic['group_id']), None)
+    if not group:
+        return {'group': None, 'faction': None}
+    return {
+        'group': {'id': group['id'], 'name': group['name'], 'has_factions': bool(group['factions'])},
+        'faction': next((faction for faction in group['factions'] if faction['id'] == basic.get('faction_id')), None),
+    }
 
 
 def _identifier(value):
@@ -37,7 +53,7 @@ def _name(value,label):
 
 
 def validate_config(payload):
-    if not isinstance(payload,dict) or set(payload)!={'revision','source','groups','relations'}:
+    if not isinstance(payload,dict) or set(payload).difference({'pda_recovery_codes'})!={'revision','source','groups','relations'}:
         raise ValidationError('Некорректный справочник группировок')
     source=payload['source']
     if source not in ('custom','ready','ready_customized'):
@@ -168,6 +184,8 @@ def save_config(lobby,user_id,payload):
         db.session.add(config)
     else:
         for key,value in fields.items():setattr(config,key,value)
+    from app.services.pda_heartbeat import sync_codes
+    sync_codes(config)
     try:db.session.commit()
     except (StaleDataError,IntegrityError) as error:
         db.session.rollback()

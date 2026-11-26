@@ -334,13 +334,13 @@ function paintPixels(tiles, image, pixelsPerTile, startX, startZ, endX, endZ,
 }
 
 export function createLocationTerrainPixels(tiles, pixelsPerTile = 20,
-    includeGrassBlend = false) {
+    includeGrassBlend = false, rowStart = 0, rowCount = tiles.length - rowStart) {
     const width = (tiles[0]?.length || 0) * pixelsPerTile;
-    const height = tiles.length * pixelsPerTile;
+    const height = rowCount * pixelsPerTile;
     const data = new Uint8Array(width * height * 4);
     const image = { data, width, height };
     if (includeGrassBlend) image.grassBlendData = new Uint8Array(data.length);
-    paintPixels(tiles, image, pixelsPerTile, 0, 0, width, height);
+    paintPixels(tiles, image, pixelsPerTile, 0, 0, width, height, 0, rowStart);
     return image;
 }
 

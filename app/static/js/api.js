@@ -39,6 +39,8 @@ const characterSaver = createCharacterSaver((characterId, updates) => apiFetch(`
 export const Server = {
     getNpcGenerationConfig: lobbyId => apiFetch(`/lobbies/${lobbyId}/npc-generation-config`),
     getWorldFactions: lobbyId => apiFetch(`/lobbies/${lobbyId}/world-factions`),
+    getFactionEmblems: lobbyId => apiFetch(`/lobbies/${lobbyId}/world-factions/emblems`),
+    getCharacterAffiliation: (lobbyId, characterId) => apiFetch(`/lobbies/${lobbyId}/world-factions/characters/${characterId}`),
     saveWorldFactions: (lobbyId,payload) => apiFetch(`/lobbies/${lobbyId}/world-factions`,{
         method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)}),
     assignWorldFaction: (lobbyId,characterId,payload) => apiFetch(`/lobbies/${lobbyId}/world-factions/characters/${characterId}`,{
@@ -54,17 +56,21 @@ export const Server = {
         method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)}),
     saveTimePlan: (lobbyId,planId,payload) => apiFetch(`/lobbies/${lobbyId}/time-plans/${planId}`,{
         method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)}),
+    deleteTimePlan: (lobbyId,planId,payload) => apiFetch(`/lobbies/${lobbyId}/time-plans/${planId}`,{
+        method:'DELETE',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)}),
     reviewTimePlan: (lobbyId,planId,payload) => apiFetch(`/lobbies/${lobbyId}/time-plans/${planId}/review`,{
         method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)}),
     rollTimePlan: (lobbyId,planId,payload) => apiFetch(`/lobbies/${lobbyId}/time-plans/${planId}/roll`,{
         method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)}),
     getCrafting: characterId => apiFetch(`/lobbies/characters/${characterId}/crafting`),
     getPdaAccount: (characterId,selection={}) => apiFetch(`/lobbies/characters/${characterId}/pda-account?${new URLSearchParams({
-        ...(selection.item_path?{item_path:JSON.stringify(selection.item_path)}:{}),...(selection.item_id?{item_id:selection.item_id}:{})})}`),
+        ...(selection.item_path?{item_path:JSON.stringify(selection.item_path)}:{}),...(selection.item_id?{item_id:selection.item_id}:{}),
+        ...(selection.note_files?{note_files:1}:{})})}`),
     getPdaProximity: (characterId,lobbyId,locationId) => apiFetch(`/lobbies/characters/${characterId}/pda-proximity?${new URLSearchParams({
         lobby_id:lobbyId,...(locationId?{location_id:locationId}:{})})}`),
     getPdaAccess: (characterId,selection) => apiFetch(`/lobbies/characters/${characterId}/pda-access?${new URLSearchParams({
-        item_path:JSON.stringify(selection.item_path),item_id:selection.item_id,...(selection.session_id?{session_id:selection.session_id}:{})})}`),
+        item_path:JSON.stringify(selection.item_path),item_id:selection.item_id,...(selection.session_id?{session_id:selection.session_id}:{}),
+        ...(selection.contact_id?{contact_id:selection.contact_id}:{}),...(selection.note_files?{note_files:1}:{})})}`),
     changePdaAccess: (characterId,payload) => apiFetch(`/lobbies/characters/${characterId}/pda-access`,{
         method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)}),
     getControllers: (characterId,selection={}) => apiFetch(`/lobbies/characters/${characterId}/controllers?${new URLSearchParams({
@@ -89,6 +95,9 @@ export const Server = {
     getCraftingRequests: lobbyId => apiFetch(`/lobbies/${lobbyId}/crafting-requests`),
     sterilizeGloves: (characterId,payload) => apiFetch(`/lobbies/characters/${characterId}/sterilize-gloves`,{
         method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)}),
+    rechargeFilter: (characterId, payload) => apiFetch(`/lobbies/characters/${characterId}/filter-recharge`, {
+        method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload),
+    }),
     useSparePlates: (characterId,payload) => apiFetch(`/lobbies/characters/${characterId}/spare-plates`,{
         method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)}),
     rechargeExoskeleton: (characterId,payload) => apiFetch(`/lobbies/characters/${characterId}/exoskeleton-recharge`,{
@@ -98,18 +107,28 @@ export const Server = {
     rechargeNeckBrace: (characterId,payload) => apiFetch(`/lobbies/characters/${characterId}/neck-brace-recharge`,{
         method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)}),
     getActionJournal: lobbyId => apiFetch(`/lobbies/${lobbyId}/action-journal`),
+    editTemporaryModifier: (lobbyId, characterId, payload) => apiFetch(`/lobbies/${lobbyId}/characters/${characterId}/temporary-modifiers`, {
+        method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
+    }),
     changeWeaponPair: (characterId,payload) => apiFetch(`/lobbies/characters/${characterId}/weapon-pair`,{
         method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)}),
     getPortableLights: characterId => apiFetch(`/lobbies/characters/${characterId}/portable-lights`),
     getPdaNetwork: (characterId,selection) => apiFetch(`/lobbies/characters/${characterId}/pda-network?${new URLSearchParams({item_path:JSON.stringify(selection.item_path),
-        ...(selection.item_id?{item_id:selection.item_id}:{}),...(selection.location_id?{location_id:selection.location_id}:{})})}`),
+        ...(selection.item_id?{item_id:selection.item_id}:{}),...(selection.location_id?{location_id:selection.location_id}:{}),
+        ...(selection.contact_id?{contact_id:selection.contact_id}:{})})}`),
     changePdaNetwork: (characterId,payload) => apiFetch(`/lobbies/characters/${characterId}/pda-network`,{
+        method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)}),
+    getPdaStorage: (characterId, selection, photoId) => apiFetch(`/lobbies/characters/${characterId}/pda-storage?${new URLSearchParams({
+        item_path:JSON.stringify(selection.item_path),item_id:selection.item_id,...(photoId?{photo_id:photoId}:{})})}`),
+    changePdaStorage: (characterId, payload) => apiFetch(`/lobbies/characters/${characterId}/pda-storage`,{
         method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)}),
     getRadiationAccess: (lobbyId,characterId,locationId) => apiFetch(`/lobbies/${lobbyId}/radiation-access?character_id=${encodeURIComponent(characterId)}${locationId?'&location_id='+encodeURIComponent(locationId):''}`),
     operateProsthesis: (characterId,payload) => apiFetch(`/lobbies/characters/${characterId}/prostheses`,{
         method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)}),
     operatePortableLight: (characterId,payload) => apiFetch(`/lobbies/characters/${characterId}/portable-lights`,{
         method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)}),
+    operateHands: (characterId, payload) => apiFetch(`/lobbies/characters/${characterId}/hands`, {
+        method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)}),
     getExtinguishingOptions: (lobbyId,locationId,actorId) => apiFetch(`/lobbies/${lobbyId}/locations/${locationId}/extinguishing-options/${actorId}`),
     async awardCharacterSession(lobbyId,characterId,payload) {
         return apiFetch(`/lobbies/${lobbyId}/characters/${characterId}/session-reward`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
@@ -180,6 +199,14 @@ export const Server = {
     async operateStation(lobbyId,locationId,payload) {
         return apiFetch(`/lobbies/${lobbyId}/locations/${locationId}/stations`, {
             method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload),
+        });
+    },
+    getStationRepairs(lobbyId, locationId, objectId, characterId) {
+        return apiFetch(`/lobbies/${lobbyId}/locations/${locationId}/stations/${objectId}/repair?character_id=${characterId}`);
+    },
+    repairAtStation(lobbyId, locationId, objectId, payload) {
+        return apiFetch(`/lobbies/${lobbyId}/locations/${locationId}/stations/${objectId}/repair`, {
+            method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload),
         });
     },
     getGenerator(lobbyId, locationId, generatorId, characterId) {
@@ -288,11 +315,12 @@ export const Server = {
         });
     },
 
-    async repairCharacterEquipment(characterId, toolPath, targetPath) {
+    async repairCharacterEquipment(characterId, toolPath, targetPath, preview = false, revision = null) {
         return apiFetch(`/lobbies/characters/${characterId}/repair-equipment`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ tool_path: toolPath, target_path: targetPath }),
+            body: JSON.stringify({ tool_path: toolPath, target_path: targetPath, ...(preview ? {preview: true} : {}),
+                ...(revision != null ? {character_revision: revision} : {}) }),
         });
     },
 
@@ -355,6 +383,14 @@ export const Server = {
             method: 'PATCH',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ active }),
+        });
+    },
+
+    async renameWorldGroup(lobbyId, groupId, name) {
+        return apiFetch(`/lobbies/${lobbyId}/world-groups/${groupId}`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ name }),
         });
     },
 
@@ -574,6 +610,14 @@ export const Server = {
     },
 
     // ----- Шаблоны предметов -----
+    exportTemplates: lobbyId => apiFetch(`/lobbies/${lobbyId}/templates/transfer`),
+    transferTemplates: (lobbyId, packageData, preview) => apiFetch(`/lobbies/${lobbyId}/templates/transfer`, {
+        method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({package:packageData,preview}),
+    }),
+    exportCharacterFile: characterId => apiFetch(`/lobbies/characters/${characterId}/transfer`),
+    transferCharacterFile: (characterId,payload) => apiFetch(`/lobbies/characters/${characterId}/transfer`, {
+        method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload),
+    }),
     async getLobbyTemplates(lobbyId, category, subcategory = null) {
         const params = new URLSearchParams({ category });
         if (subcategory) params.set('subcategory', subcategory);
@@ -586,6 +630,11 @@ export const Server = {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(templateData),
         });
+    },
+
+    getLobbyItemRules(lobbyId, templateId, version = null) {
+        const query = version == null ? '' : `?version=${encodeURIComponent(version)}`;
+        return apiFetch(`/lobbies/${lobbyId}/templates/${templateId}/rules${query}`);
     },
 
     async updateLobbyTemplate(lobbyId, templateId, templateData) {
@@ -845,6 +894,10 @@ export const Server = {
 
     async getLocationCombatState(lobbyId, locationId) {
         return apiFetch(`/lobbies/${lobbyId}/locations/${locationId}/combat`);
+    },
+
+    async previewLocationCombatCover(lobbyId, locationId, actorId, targetId) {
+        return apiFetch(`/lobbies/${lobbyId}/locations/${locationId}/combat/cover/${actorId}/${targetId}`);
     },
 
     async getLocationTeams(lobbyId, locationId) {

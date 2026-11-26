@@ -115,13 +115,18 @@ def cartridge_visual(item):
 
 def belt_visuals(data, held_indices=()):
     """Только силуэты, количества и заполненность, без идентификаторов предметов."""
-    from app.services.character_appearance import equipment_visual
+    from app.services.character_appearance import equipment_visual, grenade_model
     from app.services.equipment_modifications import rule
+    from app.services.vest_equipment import pouch_model
 
     belt = (data.get('equipment') or {}).get('belt')
     if not isinstance(belt, dict) or not belt:
         return None
-    result = {'pouches': min(7, sum(isinstance(pouch, dict) and bool(pouch) for pouch in belt.get('pouches') or []))}
+    pouches = [pouch_model(pouch,appearance=True) or 'utility' for pouch in belt.get('pouches') or []
+               if isinstance(pouch, dict) and pouch][:7]
+    result = {'pouches': len(pouches)}
+    if pouches:
+        result['pouchKinds'] = pouches
     stored = belt.get('storedItem')
     stored = stored if isinstance(stored, dict) else {}
     attributes = stored.get('savedAttributes')
@@ -137,6 +142,9 @@ def belt_visuals(data, held_indices=()):
     for kind in ('grenade', 'syringe', 'detector', 'radio', 'dressing', 'artifact', 'tool'):
         if count := min(MOUNTS[kind]['capacity'], len(loaded(belt, kind))):
             result[kind] = count
+    if grenades := loaded(belt, 'grenade'):
+        if key := grenade_model(grenades[0][1]):
+            result['grenadeModel'] = key
     restraints = [item for _, item in loaded(belt, 'restraint')]
     if any(rope(item) for item in restraints):
         result['rope'] = True

@@ -133,7 +133,7 @@ test('facing socket API is exported, idempotent and supports one fog refresh per
     assert.match(source, /export function applyCharacterFacingVisual\(/);
     let refreshes = 0, lightRefreshes = 0;
     const entry = {model:{rotation:{}},facingX:0,facingY:1};
-    const context = vm.createContext({scoutedCharacters:new Set(),getCharacterModelEntry:()=>entry,applyFogOfWar:()=>refreshes++,queueTrueSightRefresh(){},syncPortableLights(){lightRefreshes++;}});
+    const context = vm.createContext({scoutedCharacters:new Set(),getCharacterModelEntry:()=>entry,applyFogOfWar:()=>refreshes++,queueTrueSightRefresh(){},queueFirstPersonLightRefresh(){},syncPortableLights(){lightRefreshes++;}});
     vm.runInContext(functionSource('applyCharacterFacingVisual'),context);
     context.applyCharacterFacingVisual(1,1,0,{deferRefresh:true});
     assert.equal(entry.model.rotation.y,Math.PI/2);
@@ -198,7 +198,7 @@ test('Пробег начинается с серверного старта и 
     const THREE = await import('../app/static/vendor/three-0.162.0/build/three.module.min.js');
     const entry = {
         posX: 41, posY: 48, floorLevel: 0, physicalHeight: 1, posture: 'standing', humanAppearanceModel: {},
-        model: { position: new THREE.Vector3(45.8, 1, 48.5), rotation: { y: -Math.PI / 2 } },
+        model: { position: new THREE.Vector3(45.8, 1, 48.5), rotation: { y: -Math.PI / 2 }, userData: {} },
         label: { position: new THREE.Vector3() },
     };
     const callbacks = [];
@@ -208,7 +208,7 @@ test('Пробег начинается с серверного старта и 
     const context = vm.createContext({
         THREE, getCharacterModelEntry: () => entry, queueTrueSightRefresh: noop, applyFogOfWar: noop,
         tintLocationMesh: noop, darknessFactorAt: () => 1, characterLabelOffset: () => 1.8,
-        invalidateMovementMapCache: noop, syncPortableLights: noop, portableLightRenderer: null,
+        invalidateMovementMapCache: noop, syncPortableLights: noop, queueFirstPersonLightRefresh: noop, portableLightRenderer: null,
         currentLocationData: { objects: [] }, STOREY_HEIGHT: 2.4, document: { hidden: false },
         humanStrideTileMs: new Map([['run', 340]]), performance: { now: () => 0 },
         firstPersonView: {characterId: 1}, canControlCharacter: () => true, locationViewLevel: 0,
@@ -216,7 +216,7 @@ test('Пробег начинается с серверного старта и 
         requestAnimationFrame: callback => callbacks.push(callback),
     });
     for (const name of ['characterMovementDirection', 'applyCharacterFacingVisual', 'updateCharacterPosition',
-        'positionFirstPersonCamera']) {
+        'aimCharacterCamera', 'positionFirstPersonCamera']) {
         vm.runInContext(functionSource(name), context);
     }
     const path = Array.from({ length: 41 }, (_, index) => ({

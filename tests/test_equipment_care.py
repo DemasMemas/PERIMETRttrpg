@@ -10,6 +10,55 @@ from app.services.combat import CombatService
 from test_quick_skill_checks import checks
 
 
+@pytest.mark.parametrize('mode', ['outside', 'low_skill', 'one_tablet', 'active_combat'])
+def test_recharge_empty_filter_consumes_two_physical_tablets(client, checks, auth_headers, mode):
+    from app.models import LocationCombatState
+    from app.models.templates import ItemTemplate
+
+    character, actor = checks['actor_character'], checks['actor_location']
+    charcoal = ItemTemplate(name='Активированный уголь (Таблетка)', category='consumable')
+    db.session.add(charcoal)
+    db.session.flush()
+    data = deepcopy(character.data)
+    data.setdefault('skills', {}).setdefault('other', {})['engineering'] = {'base': 10 if mode == 'low_skill' else 11}
+    empty = {'id': 'spent-filter', 'name': 'Фильтр для противогаза', 'category': 'gas_mask_module',
+             'subcategory': 'filter', 'quantity': 2, 'durability': 0, 'maxDurability': 20}
+    tablet = {'id': 'charcoal', 'name': charcoal.name, 'category': 'consumable', 'templateId': charcoal.id}
+    pockets = [] if mode == 'one_tablet' else [dict(tablet, id='charcoal-spare')]
+    data['inventory'].update(backpack=[tablet, empty], pockets=pockets)
+    character.data = data
+    actor.action_points_current = 5
+    if mode != 'active_combat':
+        LocationCombatState.query.filter_by(location_id=actor.location_id).one().status = 'ended'
+    db.session.commit()
+    revision = character.revision
+    url = f'/lobbies/characters/{character.id}/filter-recharge'
+    payload = {'character_revision': revision, 'item_path': ['inventory', 'backpack', 1],
+               'filter': {'id': 'spent-filter'}}
+    headers = auth_headers(checks['actor_user'])
+    response = client.post(url, headers=headers, json=payload)
+    if mode != 'outside':
+        assert response.status_code == 400, response.json
+        assert character.revision == revision
+        assert character.data['inventory']['backpack'] == [tablet, empty]
+        assert actor.action_points_current == 5
+        return
+    assert response.status_code == 200, response.json
+    assert response.json['operation'] == {'charges': 20, 'action_points': 0}
+    stored = response.json['data']
+    assert stored['inventory']['pockets'] == []
+    spent, restored = stored['inventory']['backpack']
+    assert (spent['quantity'], spent['durability']) == (1, 0)
+    assert (restored['quantity'], restored['durability']) == (1, 20)
+    assert restored['id'] != spent['id']
+    entry = stored['health']['combatMeta']['actionJournal'][-1]
+    assert (entry['action'], entry['action_points']) == ('filter_recharge', 0)
+    assert actor.action_points_current == 5
+    repeated = client.post(url, headers=headers, json=payload)
+    assert repeated.status_code == 409
+    assert actor.action_points_current == 5
+
+
 @pytest.mark.parametrize('mode', ['combat', 'outside', 'no_battery', 'trash', 'full', 'low_ap', 'other_turn'])
 def test_artifact_power_station_recharges_the_installed_battery_once(client, checks, auth_headers, mode):
     from app.models import LocationCombatState

@@ -85,6 +85,28 @@ test('перемещение и зум камеры не меняют экзем
     assert.equal(scene.children.length, 0);
 });
 
+test('Подготовленный водосбор переиспользуется при включении и усилении дождя', async () => {
+    const { createRainPuddles, planRainPuddles } = await source;
+    const THREE = await import('../app/static/js/threeRuntime.js');
+    const scene = new THREE.Scene(), bounds = { width: 12, height: 12 };
+    let surfaceReads = 0;
+    const puddles = createRainPuddles(THREE, scene, { ...ground, bounds: () => bounds,
+        surface: () => { surfaceReads++; return 1; } });
+    puddles.warm(1);
+    const mesh = scene.getObjectByName('location-rain-puddles');
+    const warmed = surfaceReads;
+    assert.ok(warmed > 0);
+    assert.equal(mesh.visible, false);
+    for (const strength of [.4, 1, .6]) {
+        puddles.update(strength, 1, .016);
+        assert.equal(puddles.diagnostics().puddles, planRainPuddles(bounds, strength, ground).length);
+        assert.equal(surfaceReads, warmed);
+        assert.equal(scene.getObjectByName('location-rain-puddles'), mesh);
+        puddles.hide();
+    }
+    puddles.dispose();
+});
+
 test('погода пересчитывает лужи при изменении грунта и крыш', async () => {
     const { createLocationWeather } = await import('../app/static/js/locationWeather.js');
     const THREE = await import('../app/static/vendor/three-0.162.0/build/three.module.min.js');
@@ -109,7 +131,7 @@ test('погода пересчитывает лужи при изменении
     assert.equal(weather.diagnostics({ x: 4, z: 4 }).surfaceHeight, 3);
 
     const attribute = scene.getObjectByName('location-weather-rain').geometry.getAttribute('position');
-    const drops = weather.diagnostics().drops;
+    const drops = weather.diagnostics().activeDrops;
     const positions = attribute.array.slice(0, drops * 6);
     const checked = queries;
     weather.apply({ rain: { enabled: true, intensity: .5 }, fog: { enabled: true, intensity: .7 } });

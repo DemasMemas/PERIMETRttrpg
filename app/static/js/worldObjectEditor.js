@@ -270,7 +270,6 @@ export function initDirectWorldObjectEditor({ lobbyId, state, protectedTypes, la
             const object = quickTarget || selection.selected.object;
             if (scaleDirection) nudge(worldObjectMouseTransform('scale', object, scaleDirection * 10));
             else if (!field('rotation-option').hidden) {
-                rotateHeld(rotateDirection, 1);
                 window.startMapRotationHold?.(event, rotateHeld, rotationContext);
             }
         }

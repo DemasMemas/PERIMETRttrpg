@@ -10,7 +10,7 @@ test('a house has an entrance hall, one ground-floor kitchen, and cellar access 
         const entry=source.find(o=>o.type==='door'&&o.properties.building_generation);
         const hall=rooms.find(r=>r.level===0&&r.name.includes('Прихожая'));
         assert.ok(hall.cells.some(c=>c.x===entry.tile_x&&c.z===entry.tile_y+1),shape);
-        const layout=I.planBuildingInterior(source,{buildingId:'b',level:0,seed:'furniture'});
+        const layout=I.planBuildingInterior(source,{buildingId:'b',level:0,seed:'furniture',adjustGeneratedWindows:true});
         for(const hatch of source.filter(o=>o.type==='hatch'&&o.properties.level===0)) {
             const p=A.structurePose(hatch);
             assert.ok(layout.rooms.find(r=>r.name.includes('Прихожая')).cells.some(c=>Math.hypot(c.x+.5-p.x,c.z+.5-p.z)<1.5),shape);
@@ -94,9 +94,10 @@ test('furnished homes pair tables with seats, keep cookers in poor kitchens, and
     for(const wealth of ['poor','ordinary','rich']) {
         const {rooms,plan}=await fixture({shellOptions:{width:16,depth:16,wealth,basements:0,storeys:1}});
         const bathroom=rooms.find(r=>r.name==='Санузел');
-        if(wealth==='poor')assert.equal(bathroom,undefined,'poor homes use the existing utility/storage layout');
-        else assert.ok(bathroom&&bathroom.cells.length<=16);
-        assert.ok(plan.objects.some(o=>o.type==='household_cooker'&&o.properties.furniture_generation.role==='kitchen'));
+        assert.ok(bathroom);
+        const living=rooms.find(r=>['Гостиная','Кухня-гостиная'].includes(r.name));
+        assert.ok(living&&bathroom.cells.length<living.cells.length);
+        assert.ok(plan.objects.some(o=>o.type==='household_cooker'&&['kitchen','studio'].includes(o.properties.furniture_generation.role)));
         const tables=plan.objects.filter(o=>o.type==='table');assert.ok(tables.length);
         for(const table of tables) {
             const p=A.structurePose(table);

@@ -1,3 +1,4 @@
+import {percentFieldLabel, toPercentInput, fromPercentInput} from './itemFieldUnits.js';
 // Form controls for editing the same structured profile used by catalogue consumables.
 const LABELS = {
     direct: 'Немедленные и специальные правила', effects: 'Действующие и отложенные эффекты',
@@ -34,7 +35,7 @@ const LABELS = {
     satisfy_water: 'Утоляет жажду', satisfy_food: 'Утоляет голод', satisfy_sleep: 'Сон',
     nutrition: 'Питание', bleeding_modifier_scope: 'Область снижения кровотечения',
     key: 'Ключ зависимости', label: 'Название зависимости', chance: 'Шанс зависимости, %',
-    multipliers: 'Множители повторных доз', kind: 'Вид',
+    multipliers: 'Эффект повторных доз', kind: 'Вид',
     action_points_delta: 'Дополнительные ОД', action_points_duration: 'Длительность бонуса ОД',
     movement_points_delta: 'Дополнительное передвижение',
     affects_all_limbs: 'Влияет на все конечности', agility_delta: 'Ловкость',
@@ -86,9 +87,9 @@ const LABELS = {
 };
 
 const clone = value => JSON.parse(JSON.stringify(value));
-const label = key => LABELS[key] || String(key);
+const label = key => percentFieldLabel(key) || LABELS[key] || String(key);
 // Публичные подсказки не должны выводить неизвестные служебные ключи.
-export const profileFieldLabel = key => LABELS[key] || null;
+export const profileFieldLabel = key => percentFieldLabel(key) || LABELS[key] || null;
 
 export function profileComponentOptions(template) {
     const profile = template?.attributes?.consumable || {};
@@ -134,17 +135,20 @@ export function copyProfileComponent(target, template, component) {
     return target;
 }
 
-export function renderConsumableProfileTree(root, profile) {
+export function renderConsumableProfileTree(root, profile, itemNames = []) {
     root.replaceChildren();
-    const redraw = () => renderConsumableProfileTree(root, profile);
+    const redraw = () => renderConsumableProfileTree(root, profile, itemNames);
 
-    function appendNode(parent, key, value, holder, depth) {
-        if (depth > 7 || key === 'editor_version') return;
+    function appendNode(parent, key, value, holder, depth, parentKey) {
+        if (depth > 7 || key === 'editor_version' || (parentKey === 'direct' && key === 'requires_items')) return;
         const row = document.createElement('div');
         row.className = 'consumable-profile-node';
         parent.appendChild(row);
         const title = document.createElement('label');
-        title.textContent = Array.isArray(holder) ? `${Number(key) + 1}. ${value?.name || value?.type || ''}` : label(key);
+        const dose=parentKey==='multipliers'&&typeof value==='number';
+        const unitKey=dose?'dose_multiplier':key;
+        title.textContent = dose?`Доза ${Array.isArray(holder)?Number(key)+1:key} · сила, % от обычной`
+            :Array.isArray(holder)?`${Number(key)+1}. ${value?.name || value?.type || ''}`:label(key);
         row.appendChild(title);
         if (value !== null && typeof value === 'object') {
             const details = document.createElement('details');
@@ -155,7 +159,7 @@ export function renderConsumableProfileTree(root, profile) {
             details.appendChild(summary);
             row.appendChild(details);
             const entries = Array.isArray(value) ? value.entries() : Object.entries(value);
-            for (const [childKey, childValue] of entries) appendNode(details, childKey, childValue, value, depth + 1);
+            for (const [childKey, childValue] of entries) appendNode(details, childKey, childValue, value, depth + 1, key);
         } else {
             const input = document.createElement('input');
             input.className = 'form-control';
@@ -166,12 +170,14 @@ export function renderConsumableProfileTree(root, profile) {
             } else {
                 input.type = typeof value === 'number' ? 'number' : 'text';
                 if (input.type === 'number') input.step = 'any';
-                input.value = value ?? '';
+                const percentage=typeof value==='number'&&Boolean(percentFieldLabel(unitKey));
+                input.value = percentage ? toPercentInput(value) : value ?? '';
                 input.onchange = () => {
-                    const next = input.type === 'number' ? Number(input.value) : input.value;
+                    const next = input.type === 'number' ? percentage?fromPercentInput(Number(input.value),value):Number(input.value) : input.value;
                     if (input.type !== 'number' || Number.isFinite(next)) holder[key] = next;
                 };
             }
+            input.setAttribute('aria-label',title.textContent);
             row.appendChild(input);
         }
         if (depth > 0) {
@@ -185,18 +191,62 @@ export function renderConsumableProfileTree(root, profile) {
         }
     }
 
-    for (const section of ['direct', 'effects', 'modifiers', 'status_removals', 'status_additions', 'requirements', 'addiction', 'notes']) {
-        if (section in profile) appendNode(root, section, profile[section], profile, 0);
-    }
+    if ('direct' in profile) appendNode(root, 'direct', profile.direct, profile, 0);
+    const requiredItems = document.createElement('fieldset');
+    requiredItems.className = 'consumable-required-items';
+    const heading = document.createElement('legend');
+    heading.textContent = 'Предметы для применения';
+    requiredItems.appendChild(heading);
+    const requirements = Array.isArray(profile.direct?.requires_items) ? profile.direct.requires_items : [];
+    const choices = [...new Set(itemNames)].sort((a,b)=>a.localeCompare(b,'ru'));
+    requirements.forEach((requirement, index) => {
+        const row = document.createElement('div');
+        const itemLabel = document.createElement('label'), item = document.createElement('select');
+        itemLabel.textContent = 'Предмет';
+        item.className = 'form-control';
+        item.setAttribute('aria-label', 'Предмет');
+        const option = (value, text = value) => {
+            const node = document.createElement('option');
+            node.value = value;
+            node.textContent = text;
+            item.appendChild(node);
+        };
+        option('', 'Выберите предмет');
+        for (const name of choices) option(name);
+        if (requirement.name && !choices.includes(requirement.name)) option(requirement.name, `Сохранено ранее: ${requirement.name}`);
+        item.value = requirement.name || '';
+        item.onchange = () => { requirement.name = item.value; };
+        itemLabel.appendChild(item);
+        const countLabel = document.createElement('label'), count = document.createElement('input');
+        countLabel.textContent = 'Количество';
+        count.className = 'form-control';
+        count.type = 'number';
+        count.min = '1';count.max = '100';count.step = '1';
+        count.value = requirement.quantity ?? 1;
+        count.setAttribute('aria-label', 'Количество требуемых предметов');
+        count.onchange = () => { requirement.quantity = Number(count.value); };
+        countLabel.appendChild(count);
+        const remove = document.createElement('button');
+        remove.type = 'button';
+        remove.className = 'btn btn-sm btn-danger';
+        remove.textContent = 'Убрать';
+        remove.onclick = () => { requirements.splice(index,1); redraw(); };
+        for (const node of [itemLabel,countLabel,remove]) row.appendChild(node);
+        requiredItems.appendChild(row);
+    });
     const addRequirement = document.createElement('button');
     addRequirement.type = 'button';
     addRequirement.className = 'btn btn-sm btn-secondary';
-    addRequirement.textContent = 'Добавить требуемый предмет';
+    addRequirement.textContent = 'Добавить предмет';
     addRequirement.onclick = () => {
         profile.direct ||= {};
-        profile.direct.requires_items ||= [];
-        profile.direct.requires_items.push({ name: '', quantity: 1 });
+        profile.direct.requires_items = requirements;
+        requirements.push({ name: '', quantity: 1 });
         redraw();
     };
-    root.appendChild(addRequirement);
+    requiredItems.appendChild(addRequirement);
+    root.appendChild(requiredItems);
+    for (const section of ['effects', 'modifiers', 'status_removals', 'status_additions', 'requirements', 'addiction', 'notes']) {
+        if (section in profile) appendNode(root, section, profile[section], profile, 0);
+    }
 }

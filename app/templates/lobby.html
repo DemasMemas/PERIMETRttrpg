@@ -79,6 +79,8 @@
             <button class="menu-item" id="actions-toggle" type="button" aria-label="Последние действия" aria-controls="panel-chat" aria-expanded="false" title="Последние действия и броски"><svg class="menu-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><circle cx="12" cy="12" r="8" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M12 7v5l3 2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg></button>
             <button class="menu-item" id="chat-toggle" type="button" aria-label="Чат" aria-controls="panel-chat" aria-expanded="false" title="Открыть или закрыть чат"><svg class="menu-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M4 4h16v12H9l-5 4V4Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M8 8h8M8 12h5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg></button>
             <button class="menu-item" id="common-tools-toggle" type="button" aria-label="Инструменты карты" aria-controls="panel-common-tools" aria-expanded="false" title="Открыть или закрыть инструменты карты"><svg class="menu-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="m3 6 6-3 6 3 6-3v15l-6 3-6-3-6 3V6Zm6-3v15m6-12v15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg></button>
+            <button class="menu-item" id="characters-toggle" type="button" aria-label="Персонажи" aria-controls="panel-characters" aria-expanded="true" title="Персонажи">♟</button>
+            <button class="menu-item" id="participants-toggle" type="button" aria-label="Участники" aria-controls="panel-participants" aria-expanded="true" title="Участники">☷</button>
             <button class="menu-item edit-toggle" id="edit-toggle" style="display:none;" onclick="toggleEditMode()" title="Режим редактирования карты">✏️</button>
             <button class="menu-item" id="lobby-rest-btn" style="display:none;" onclick="openLobbyRestModal()" title="Отдых и сон персонажей">Отдых</button>
             <button class="menu-item" id="time-plans-btn" type="button" title="Планы игрового времени">Планы <span id="time-plans-count" hidden></span></button>
@@ -684,6 +686,12 @@
         <div class="modal-content" style="width: 800px; max-height: 80vh; overflow-y: auto;">
             <span class="close" onclick="closeTemplatesManager()">&times;</span>
             <h3>Управление шаблонами</h3>
+            <div class="form-actions">
+                <button type="button" class="btn btn-secondary" onclick="exportRoomTemplates()">Экспорт шаблонов</button>
+                <button type="button" class="btn btn-secondary" onclick="document.getElementById('import-templates-file').click()">Импорт шаблонов</button>
+                <input type="file" id="import-templates-file" accept=".json,application/json" hidden onchange="importRoomTemplates(this)">
+            </div>
+            <p id="templates-transfer-status" role="status"></p>
             <div class="settings-tabs">
                 <button class="tab-btn active" data-cat="weapon">Оружие</button>
                 <button class="tab-btn" data-cat="armor">Броня</button>
@@ -694,6 +702,9 @@
                 <button class="tab-btn" data-cat="weapon_module">Модули</button>
                 <button class="tab-btn" data-cat="magazine">Магазины</button>
                 <button class="tab-btn" data-cat="ammo">Патроны</button>
+                <button class="tab-btn" data-cat="consumable">Расходники</button>
+                <button class="tab-btn" data-cat="crafting_material">Материалы</button>
+                <button class="tab-btn" data-cat="artifact">Артефакты</button>
             </div>
             <div id="templates-manager-actions" style="margin-top: 12px; display:flex; gap:8px; flex-wrap:wrap;"></div>
             <div id="templates-list" style="margin-top: 15px;"></div>
@@ -704,11 +715,10 @@
             <div class="modal-content lobby-rest-content">
                 <span class="close" onclick="closeLobbyRestModal()">&times;</span>
                 <h3>Отдых группы</h3>
-                <p class="lobby-rest-note">Течение глобального времени влияет на все активные листы, включая НПС и мутантов. Левый флажок выбирает участников текущего отдыха.</p>
+                <p class="lobby-rest-note">Флажки выбирают участников отдыха. Активность НПС во времени меняется в настройках листа.</p>
                 <div class="lobby-rest-tools">
                     <button type="button" class="btn btn-sm btn-secondary" id="lobby-rest-select-all">Выбрать всех</button>
                     <button type="button" class="btn btn-sm btn-secondary" id="lobby-rest-clear">Снять выбор</button>
-                    <button type="button" class="btn btn-sm btn-primary" onclick="saveLobbyTimeActivity()">Сохранить активных</button>
                 </div>
                 <div id="lobby-rest-character-list" class="lobby-rest-character-list"></div>
                 <div class="form-actions">
@@ -724,20 +734,19 @@
                 <span class="close" onclick="closeWorldTravelModal()">&times;</span>
                 <h3>Перемещение по миру</h3>
                 <p class="world-travel-note">Мировой ход занимает 10 минут. Время перейдёт вперёд, когда все активные группы переместятся или выберут «Ждать».</p>
+                <nav class="world-travel-navigation" aria-label="Разделы перемещения по миру">
+                    <button type="button" class="btn btn-secondary" data-world-travel-panel="groups" aria-pressed="true">Группы</button>
+                    <button type="button" class="btn btn-secondary" data-world-travel-panel="events" aria-pressed="false">События на карте</button>
+                    <button type="button" class="btn btn-secondary" data-world-travel-panel="decisions" aria-pressed="false">Ожидают решения</button>
+                </nav>
+                <section data-world-travel-section="groups" aria-label="Группы">
+                <details class="world-travel-create" data-world-travel-create>
+                    <summary>Создать группу</summary>
                 <div id="world-group-create" class="world-group-create" style="display:none;">
                     <input id="world-group-name" class="form-control" maxlength="100" placeholder="Название группы">
                     <button type="button" class="btn btn-primary" onclick="beginWorldGroupCreation()">Создать на карте</button>
                 </div>
-                <div id="world-map-event-create" class="world-map-event-create" style="display:none;">
-                    <h4>Новое событие на карте</h4>
-                    <input id="world-map-event-name" class="form-control" maxlength="100" placeholder="Название события">
-                    <textarea id="world-map-event-description" class="form-control" rows="3" placeholder="Что произойдёт после одобрения ГМа"></textarea>
-                    <label class="world-map-event-repeatable">
-                        <input id="world-map-event-repeatable" type="checkbox">
-                        Повторяемое событие
-                    </label>
-                    <button type="button" class="btn btn-secondary" onclick="beginWorldMapEventCreation()">Разместить маркер</button>
-                </div>
+                </details>
                 <h4>Группы</h4>
                 <div id="world-group-list" class="world-group-list"></div>
                 <div id="world-group-members-editor" class="world-group-members-editor" style="display:none;">
@@ -748,10 +757,22 @@
                         <button type="button" class="btn btn-sm btn-secondary" data-world-members-cancel>Отмена</button>
                     </div>
                 </div>
-                <h4 class="world-map-event-heading">События на карте</h4>
+                </section>
+                <section data-world-travel-section="events" aria-label="События на карте" hidden>
+                <details class="world-travel-create" data-world-travel-create>
+                    <summary>Создать событие на карте</summary>
+                    <div id="world-map-event-create" class="world-map-event-create" style="display:none;">
+                        <label>Название события<input id="world-map-event-name" class="form-control" maxlength="100"></label>
+                        <label>Что произойдёт после одобрения ГМа<textarea id="world-map-event-description" class="form-control" rows="3"></textarea></label>
+                        <label class="world-map-event-repeatable"><input id="world-map-event-repeatable" type="checkbox">Повторяемое событие</label>
+                        <button type="button" class="btn btn-secondary" onclick="beginWorldMapEventCreation()">Разместить маркер</button>
+                    </div>
+                </details>
                 <div id="world-map-event-list" class="world-map-event-list"></div>
-                <h4>Ожидающие события</h4>
+                </section>
+                <section data-world-travel-section="decisions" aria-label="Ожидающие решения" hidden>
                 <div id="world-event-list" class="world-event-list"></div>
+                </section>
             </div>
     </div>
 
@@ -768,11 +789,11 @@
         </div>
     </div>
 
-    <div id="time-plans-modal" class="modal" style="display:none;" role="dialog" aria-modal="true" aria-labelledby="time-plans-title">
+    <div id="time-plans-modal" class="modal" data-no-drag style="display:none;" role="dialog" aria-modal="true" aria-labelledby="time-plans-title">
         <div class="modal-content time-plans-dialog">
             <button type="button" class="time-plans-close" aria-label="Закрыть">×</button>
             <h2 id="time-plans-title">Планы игрового времени</h2>
-            <p class="time-plans-note">План согласует намерения. Игровое время и ресурсы меняются только при выполнении действий в игре.</p>
+            <p class="time-plans-note">Здесь вы согласуете занятия и записываете броски. Предметы расходуются при использовании. Время сюжетных занятий ГМ добавляет в меню «Время».</p>
             <div id="time-plans-create" hidden></div>
             <div id="time-plans-list"></div>
         </div>

@@ -22,6 +22,22 @@ def test_effect_aliases_are_canonicalized():
     assert canonical_type("") == "generic"
 
 
+@pytest.mark.parametrize('exhaustion', [6, 7.5])
+def test_lethal_exhaustion_persists_after_a_later_reduction(exhaustion):
+    health = {'current': 100, 'max': 100, 'exhaustion': 5.5, 'effects': []}
+    sync_health_derived_statuses(health)
+    assert health['effects'] == []
+
+    apply_effect_to_health(health, {'type': 'exhaustion', 'value': exhaustion - 5.5})
+    deaths = [effect for effect in health['effects'] if effect['type'] == 'death']
+    assert len(deaths) == 1
+    assert deaths[0]['source'] == 'maximum_exhaustion'
+    assert health['current'] == 100
+
+    apply_effect_to_health(health, {'type': 'exhaustion', 'value': -2})
+    assert [effect['id'] for effect in health['effects'] if effect['type'] == 'death'] == [deaths[0]['id']]
+
+
 def test_world_time_completes_all_medication_ticks_and_crash_once():
     health = {'current': 100, 'max': 300, 'radiation': 25, 'effects': [
         {'type': 'regeneration', 'value': 10, 'remaining': 10, 'tick': 'turn_end', 'source': 'consumable-template:1'},
@@ -264,6 +280,52 @@ def test_tourniquets_suppress_new_wounds_and_restore_legacy_wounds_on_removal():
     assert get_bleeding_state(health)["totalSeverity"] == 4
     assert CombatService._movement_penalty_breakdown(data)["total"] == 0
     assert not CombatService._has_roll_disadvantage(data, "skills.physical.shooting")
+
+
+def test_overdue_tourniquet_adds_necrosis_then_expires_unless_limb_was_removed():
+    from app.services.effects import advance_timed_effects
+
+    health = {'effects': [{'type': 'tourniquet', 'area': 'rightLeg'}]}
+    advance_timed_effects(health, health['effects'], 3599)
+    assert all(effect['type'] != 'necrosis' for effect in health['effects'])
+    advance_timed_effects(health, health['effects'], 1)
+    necrosis = next(effect for effect in health['effects'] if effect['type'] == 'necrosis')
+    assert (necrosis['area'], necrosis['remaining_seconds']) == ('rightLeg', 86400)
+    health['effects'] = [necrosis]
+    treated = {'effects': [necrosis, {'type': 'amputation', 'area': 'right_leg'}]}
+    advance_timed_effects(treated, treated['effects'], 86400)
+    assert [effect['type'] for effect in treated['effects']] == ['amputation']
+    advance_timed_effects(health, health['effects'], 86399)
+    assert health['effects'][0]['remaining_seconds'] == 1
+    advance_timed_effects(health, health['effects'], 1)
+    assert [effect['type'] for effect in health['effects']] == ['death']
+
+
+def test_exhaustion_received_after_critical_state_is_lethal():
+    from app.services.effects import apply_effect_to_health, sync_health_derived_statuses
+
+    health = {'exhaustion': 3, 'effects': []}
+    apply_effect_to_health(health, {'type': 'critical_condition'})
+    assert not any(effect['type'] == 'death' for effect in health['effects'])
+    apply_effect_to_health(health, {'type': 'exhaustion', 'value': .5})
+    sync_health_derived_statuses(health)
+    assert not any(effect['type'] == 'death' for effect in health['effects'])
+    apply_effect_to_health(health, {'type': 'exhaustion', 'value': .5})
+    assert [(effect['type'], effect['source']) for effect in health['effects'] if effect['type'] == 'death'] == [
+        ('death', 'critical_exhaustion'),
+    ]
+
+
+def test_leaving_critical_state_resets_received_exhaustion():
+    from app.services.effects import apply_effect_to_health, sync_health_derived_statuses
+
+    health = {'exhaustion': 2, 'effects': [{'type': 'critical_condition'}]}
+    apply_effect_to_health(health, {'type': 'exhaustion', 'value': .5})
+    health['effects'] = []
+    sync_health_derived_statuses(health)
+    apply_effect_to_health(health, {'type': 'critical_condition'})
+    apply_effect_to_health(health, {'type': 'exhaustion', 'value': .5})
+    assert not any(effect['type'] == 'death' for effect in health['effects'])
 
 
 def test_periodic_adjustment_respects_bounds():

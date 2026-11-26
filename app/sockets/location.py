@@ -2,10 +2,11 @@ from app.services.water_profiles import WATER_PROFILES
 import logging
 
 from flask import has_request_context, request
-from flask_socketio import emit, join_room, leave_room
+from flask_socketio import emit, join_room, leave_room, rooms
 from sqlalchemy.orm.attributes import flag_modified
 
 from app.extensions import socketio, db
+from app.services.location_visibility import emit_location_combat_state, emit_location_actor_event
 from app.models import LobbyParticipant, LobbyCharacter
 from app.models.location import Location
 from app.models.location_character import LocationCharacter
@@ -106,10 +107,12 @@ def handle_join_location(data):
     )
 
     all_chars = LocationCharacter.query.filter_by(location_id=location_id).all()
+    from app.services.location_visibility import project_state, visible_ids
+    visible = visible_ids(all_chars, user.id)
     state = []
     for lc in all_chars:
         character = lc.character
-        if not character:
+        if not character or lc.id not in visible:
             continue
         state.append({
             'character_id': character.id,
@@ -134,6 +137,7 @@ def handle_join_location(data):
                 character.data if isinstance(character.data, dict) else {}
             ),
             'mutant_type': CombatService._mutant_profile_name(character.data),
+            'mutant_variant': CombatService._mutant_variant_name(character.data),
             'is_npc': is_npc(character),
             'gm_hidden': bool(lc.gm_hidden),
             **({'appearance': appearance} if not lc.gm_hidden and (appearance :=
@@ -142,7 +146,7 @@ def handle_join_location(data):
     emit('location_state', state, room=request.sid)
 
     combat_state = CombatService.get_state(location_id, user.id)
-    emit('combat_state', combat_state, room=request.sid)
+    emit('combat_state', project_state(combat_state, user.id, all_chars), room=request.sid)
     from .map_tools import sync_measurements
     sync_measurements(location.lobby_id, request.sid)
 
@@ -161,7 +165,41 @@ def handle_leave_location(data):
 
     room = f"location_{location_id}"
     leave_room(room)
+    from app.services.pda_usage import clear_pda_window
+    if str(location_id).isdecimal():
+        clear_pda_window(request.sid, int(location_id))
     emit('left_location', {'character_id': character_id}, room=request.sid)
+
+
+@socketio.on('pda_shell_open')
+def handle_pda_shell_open(payload):
+    from .auth import sid_to_lobby, sid_to_user
+    from app.services.pda_usage import clear_pda_window, show_pda_window
+    from app.services.portable_lights import definition, walk
+
+    sid = request.sid
+    user_id = sid_to_user.get(sid)
+    if not user_id or not isinstance(payload, dict) or type(payload.get('open')) is not bool:
+        return
+    if not payload['open']:
+        clear_pda_window(sid)
+        return
+    location_id, character_id, item_id = (payload.get(key) for key in ('location_id', 'character_id', 'item_id'))
+    if type(location_id) is not int or type(character_id) is not int or not isinstance(item_id, str):
+        return
+    if f'location_{location_id}' not in rooms(sid):
+        return
+    actor = _find_existing_location_character(location_id, character_id)
+    if not actor or not actor.character or actor.gm_hidden or str(actor.location.lobby_id) != str(sid_to_lobby.get(sid)):
+        return
+    participant = db.session.get(LobbyParticipant, (actor.location.lobby_id, user_id))
+    if not participant or participant.is_banned or not actor.location.lobby.is_active:
+        return
+    if user_id not in (actor.character.owner_id, actor.controlled_by, actor.location.lobby.gm_id):
+        return
+    if (any(item.get('id') == item_id and definition(item) == 'pda' for _, item in walk(actor.character.data or {}))
+            and f'location_{location_id}' in rooms(sid)):
+        show_pda_window(sid, actor, item_id)
 
 
 @socketio.on('move_in_location')
@@ -217,7 +255,7 @@ def handle_move_in_location(data):
         )
         return
 
-    emit(
+    emit_location_actor_event(
         'character_moved',
         {
             'character_id': character_id,
@@ -236,6 +274,7 @@ def handle_move_in_location(data):
             'facing_y': moved_character.facing_y,
         },
         room=f"location_{location_id}",
+        protect_path=getattr(moved_character, '_stealth_was_active', False),
     )
     revealed = getattr(moved_character, '_revealed_anomaly', None)
     from app.services.traps import publish as publish_traps,publish_effects as publish_trap_effects
@@ -262,7 +301,7 @@ def handle_move_in_location(data):
             moved_character.grapple_target_id,
         )
         if captive:
-            emit(
+            emit_location_actor_event(
                 'character_moved',
                 {
                     'character_id': captive.character_id,
@@ -278,11 +317,11 @@ def handle_move_in_location(data):
 
     body = getattr(moved_character, '_transported_body', None)
     if body:
-        emit('character_moved', {'character_id': body.character_id, 'x': body.pos_x, 'y': body.pos_y,
+        emit_location_actor_event('character_moved', {'character_id': body.character_id, 'x': body.pos_x, 'y': body.pos_y,
              **CombatService.physical_position(body), 'movement_cost': 0, 'moved_with_transport': True},
              room=f'location_{location_id}')
     if combat_state:
-        socketio.emit('combat_state_updated', combat_state, room=f"location_{location_id}")
+        emit_location_combat_state(combat_state, room=f"location_{location_id}")
 
 
 @socketio.on('update_location_tiles')

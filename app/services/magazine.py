@@ -9,6 +9,18 @@ from app.services.exceptions import ConflictError, ValidationError
 from app.services.inventory import normalize_caliber
 from app.services.transaction import atomic_operation
 
+MAGAZINE_FEEDER_NAME = 'Снаряжатель магазина'
+MAGAZINE_FEEDER_ALIASES = ('снаряжатель магазина', 'подавач')
+
+
+def is_magazine_feeder(item, attributes=None):
+    if item.get('category') != 'magazine':
+        return False
+    if attributes is None:
+        attributes = _attributes(item)
+    return attributes.get('loadingTool') == 'feeder' or any(
+        alias in str(item.get('name') or '').casefold() for alias in MAGAZINE_FEEDER_ALIASES)
+
 
 def _template(item):
     try:
@@ -19,8 +31,9 @@ def _template(item):
 
 
 def _attributes(item):
+    from app.services.weapon_catalog import shooting_knife_attributes
     template = _template(item)
-    return {**((template.attributes or {}) if template else {}), **(item.get('attributes') or {})}
+    return shooting_knife_attributes(item, {**((template.attributes or {}) if template else {}), **(item.get('attributes') or {})})
 
 
 def inventory_slot(data, path):
@@ -61,7 +74,8 @@ def validate_magazine_selection(data, weapon_index, item_path, template_id=None,
     attributes = _attributes(item)
     if item.get('category') != 'magazine' or attributes.get('isLoader') or attributes.get('loadingDevice'):
         raise ValidationError('Нужен съёмный магазин, а не устройство зарядки')
-    if any(word in str(item.get('name') or '').lower() for word in ('спидлоадер', 'лента', 'подавач')):
+    if is_magazine_feeder(item, attributes) or any(
+            word in str(item.get('name') or '').lower() for word in ('спидлоадер', 'лента')):
         raise ValidationError('Устройство зарядки нельзя установить вместо магазина')
     if type(item.get('quantity', 1)) not in (int, float) or item.get('quantity', 1) != 1:
         raise ValidationError('Магазины должны храниться отдельными предметами')
@@ -78,10 +92,14 @@ def validate_magazine_selection(data, weapon_index, item_path, template_id=None,
             if any(actual.get(key) != value for key, value in expected.items()):
                 raise ConflictError('Магазин или оружие изменились. Выберите их заново.')
     template = _template(item)
-    compatible = (template.attributes or {}).get('compatible_weapons') if template else None
-    if compatible is None:
-        compatible = attributes.get('compatible_weapons') or []
-    if compatible and str(weapon.get('templateId')) not in {str(value) for value in compatible}:
+    from app.services.magazine_compatibility import compatible_weapon_ids
+    # Шаблон задаёт совместимость; экземпляр не может подменить её своими ID.
+    template_attributes = (template.attributes or {}) if template else {}
+    compatibility_attributes = template_attributes if any(
+        template_attributes.get(key) is not None for key in ('compatible_weapons', 'compatible_weapon_names')
+    ) else attributes
+    compatible = compatible_weapon_ids(compatibility_attributes)
+    if compatible is not None and str(weapon.get('templateId')) not in compatible:
         raise ValidationError('Этот магазин не подходит к данному оружию')
     weapon_caliber, magazine_caliber = _caliber(weapon), _caliber(item)
     if weapon_caliber and magazine_caliber and weapon_caliber != magazine_caliber:

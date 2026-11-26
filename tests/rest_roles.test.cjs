@@ -25,23 +25,22 @@ async function setup(characters, isGM=true) {
     return {api:module.namespace,dialog,list,requests};
 }
 
-test('ГМ может включить во время персонажа, НПС и мутанта независимо от исходного вида листа',async()=>{
-    const characters=[{id:1,name:'Игрок',time_active:true,data:{}},
-        {id:2,name:'НПС',time_active:false,data:{basic:{is_npc:true}}},
-        {id:3,name:'Мутант',time_active:false,data:{basic:{is_mutant:true}}},
-        {id:4,name:'Включённый ГМом НПС',time_active:true,data:{character_type:'npc'}}];
+test('отдых учитывает активную группу при выключенном личном флаге и сохраняет паузу остальных',async()=>{
+    const characters=[{id:1,name:'Игрок',time_active:true,listed_for_rest:true,data:{}},
+        {id:2,name:'НПС',time_active:false,listed_for_rest:true,data:{basic:{is_npc:true}}},
+        {id:3,name:'Мутант',time_active:false,listed_for_rest:false,data:{basic:{is_mutant:true}}},
+        {id:4,name:'Участник группы',time_active:false,world_time_active:true,listed_for_rest:true,data:{}}];
     const s=await setup(characters);await s.api.openLobbyRestModal();
-    assert.deepEqual(s.requests,[9]);assert.equal(s.list.children.length,4);
-    for(let i=0;i<4;i++){
-        const row=s.list.children[i],participant=row.children[0].children[0],active=row.children[1].children[0];
-        assert.equal(participant.value,characters[i].id);
-        const enabled=i===0||i===3;
+    assert.deepEqual(s.requests,[9]);assert.equal(s.list.children.length,3);
+    const listed=characters.filter(character=>character.listed_for_rest);
+    for(let i=0;i<3;i++){
+        const row=s.list.children[i],participant=row.children[0].children[0];
+        assert.equal(participant.value,listed[i].id);
+        const enabled=i!==1;
         assert.equal(participant.checked,enabled);assert.equal(participant.disabled,!enabled);
-        assert.equal(active.checked,enabled);
+        assert.equal(row.children.length,1);
     }
-    const inactive=s.list.children[1],participant=inactive.children[0].children[0],active=inactive.children[1].children[0];
-    active.checked=true;active.events.change();assert.equal(participant.disabled,false);assert.equal(participant.checked,true);
-    active.checked=false;active.events.change();assert.equal(participant.disabled,true);assert.equal(participant.checked,false);
+    assert.match(s.list.children[1].children[0].children[2].textContent,/время на паузе/);
 });
 
 test('Игрок не открывает настройку общего сна и активности времени вместо ГМа',async()=>{

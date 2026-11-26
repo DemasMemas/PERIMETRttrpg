@@ -7,23 +7,13 @@ their mechanics. New items should store the same fields in their own profile.
 from copy import deepcopy
 
 
-INHIBITOR_REMOVALS = (
-    "bleeding", "bleeding_external_light", "bleeding_external_medium",
-    "bleeding_external_severe", "bleeding_external_extreme",
-    "bleeding_internal_light", "bleeding_internal_medium",
-    "bleeding_internal_severe", "bleeding_internal_extreme",
-    "pain", "exhaustion", "stress", "intoxication", "infection",
-    "blindness", "deafness", "shock", "unconsciousness",
-    "amputation", "organ_loss",
-)
-
-
 EARLY_CATALOG_RULES = (
     {"contains_all": ("жаропонижающее средство", "мороз"),
      "direct": {},
      "notes": ("temperature_drop_1",)},
-    {"contains": ("ингибитор",), "direct": {"delay": 1, "sleep_duration": 60},
-     "status_removals": INHIBITOR_REMOVALS, "notes": ("inhibitor_cleanup",)},
+    {"contains": ("ингибитор",), "direct_remove": ("delay", "duration", "sleep_duration"),
+     "effects": ({"type":"inhibitor", "name":"Ингибитор: ожидание действия",
+                  "remaining":1, "tick":"time_elapsed", "time_unit":"minute", "remaining_seconds":60},)},
     {"contains": ("подавитель эмоций",), "direct": {
         "stress_advantage": True, "stress_attack_block_chance": 50, "psy_delta": -25,
     }},
@@ -211,7 +201,7 @@ EVERYDAY_CATALOG_RULES = (
 def _painkiller_rule(name, delay, pain, duration, temperature, infection, stress):
     return {
         "contains": (name,), "exclusive_group": "painkiller",
-        "direct_remove": ("pain_delta",),
+        "direct_remove": ("pain_delta", "duration", "delay"),
         "effects": ({
             "type": "delayed_treatment", "value": pain,
             "name": f"{name.capitalize()}: ожидание действия",
@@ -222,9 +212,13 @@ def _painkiller_rule(name, delay, pain, duration, temperature, infection, stress
                 {"field": "infection", "delta": infection, "min": 0, "max": 100},
                 {"field": "stress", "delta": stress, "min": 0, "max": 10},
             ],
-            "activate_effects": [{"type": "analgesia", "name": f"Обезболивание {pain}",
-                                  "value": pain, "remaining": duration,
-                                  "tick": "turn_end"}],
+            # Первое снижение — при срабатывании задержки, остальные — в конце
+            # следующих ходов. Всего ровно duration снижений, не пустой таймер.
+            "activate_effects": [{"type": "periodic_adjustment", "name": f"{name.capitalize()}: облегчение боли",
+                                  "value": -pain, "remaining": duration - 1,
+                                  "tick": "turn_end", "adjustments": [
+                                      {"field": "painLevel", "delta": -pain, "min": 0, "max": 10},
+                                  ]}] if duration > 1 else [],
         },),
     }
 
@@ -467,8 +461,11 @@ LATE_CATALOG_RULES = (
     {"contains": ("настойка подорожника",),
      "direct": {"hp":25,"satisfy_water":True,"duration":1,"duration_phase":"movement_end"}},
     {"contains": ("стимулятор гора.",),
-     "direct": {"strength_delta":6,"pain_delta":-1,"duration":5,"duration_phase":"turn_end",
-                "post_duration_hp_delta":-50,"post_duration_pain_delta":1}},
+     "direct_remove": ("pain_delta",),
+     "direct": {"strength_delta":6,"duration":5,"duration_phase":"turn_end",
+                "post_duration_hp_delta":-50,"post_duration_pain_delta":1},
+     "effects": ({"type":"periodic_adjustment","name":"Гора: облегчение боли","remaining":5,"tick":"turn_end",
+                  "adjustments":[{"field":"painLevel","delta":-1,"min":0,"max":10}]},)},
     {"contains_all": ("жаропонижающее средство", "мороз"),
      "direct_remove": ("temperature_delta",), "effects_remove_types": ("temperature_control",),
      "effects": ({"type": "periodic_adjustment", "value": -1,
@@ -498,8 +495,10 @@ LATE_CATALOG_RULES = (
     }},
     {"contains_any": ("миколий", "ампула миколия"), "direct": {"pain_delta":-1}},
     {"contains": ("препарат 02",), "direct": {"pain_delta":-3,"stress_delta":-2}},
-    {"contains": ("питательный стимулятор",), "direct": {"pain_delta":-1,"duration":3,"duration_phase":"turn_end",
-        "post_duration_pain_delta":3}},
+    {"contains": ("питательный стимулятор",), "direct_remove": ("pain_delta",),
+     "direct": {"duration":3,"duration_phase":"turn_end","post_duration_pain_delta":3},
+     "effects": ({"type":"periodic_adjustment","name":"Питательный стимулятор: облегчение боли","remaining":3,"tick":"turn_end",
+                  "adjustments":[{"field":"painLevel","delta":-1,"min":0,"max":10}]},)},
     {"contains": ("регенеративный стимулятор альфа",), "direct_remove": ("exhaustion_delta",),
      "effects_remove_types": ("exhaustion", "temporary_exhaustion"),
      "effects": ({"type":"periodic_adjustment","name":"Альфа: +1 истощения за ход","remaining":3,"tick":"turn_end",

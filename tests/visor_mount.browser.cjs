@@ -6,7 +6,7 @@ module.exports=async({page,request,token,lobby,offered,loc,safeSession})=>{
     await page.call('Emulation.setDeviceMetricsOverride',{width:1920,height:1080,deviceScaleFactor:1,mobile:false});
     const item=(template,id)=>({id,templateId:template.id,name:template.name,category:template.category,
         attributes:structuredClone(template.attributes||{}),quantity:1,weight:template.weight,volume:template.volume});
-    const helmet=item(offered.global.find(t=>t.category==='helmet'&&!t.attributes?.soft_headwear),'visor-test-helmet');
+    const helmet=item(offered.global.find(t=>t.name==='Шлем Гусар'&&t.category==='helmet'),'visor-test-helmet');
     helmet.attributes.slots=[{type:'visor',label:'Забрало'}];helmet.installedModules=[{
         id:'visor-test',name:'Пользовательское забрало',category:'helmet_module',slotType:'visor',itemClass:'1',quantity:1,
         durability:100,maxDurability:100,installedModules:[]}];
@@ -78,7 +78,7 @@ module.exports=async({page,request,token,lobby,offered,loc,safeSession})=>{
     await request(loc+'/characters/'+actor.id+'/facing',{facing_x:-1,facing_y:0},token,'PATCH');
     const shooter=await request(`/lobbies/${lobby.id}/characters`,{name:'Проверочный стрелок',data:{
         skills:{physical:{shooting:{base:100},strength:{base:20}}},weapons:[{name:'Проверочная винтовка',
-            range:30,ergonomics:50,damage:100,ammo:20,durability:100,maxDurability:100}]}},token);
+            range:30,ergonomics:50,damage:100,armor_piercing:100,ammo:20,durability:100,maxDurability:100}]}},token);
     const gunner=await request(loc+'/spawn_character',{character_id:shooter.id,tile_x:42,tile_y:48},token);
     await request(loc+'/characters/'+shooter.id+'/facing',{facing_x:1,facing_y:0},token,'PATCH');
     await request(loc+'/combat/start',{location_character_ids:[gunner.location_character_id,placed.location_character_id],
@@ -92,10 +92,12 @@ module.exports=async({page,request,token,lobby,offered,loc,safeSession})=>{
     const shotCost=combat.current_character.weapon_ergonomics.find(profile=>profile.weapon_index===0).aimed_shot_action_points;
     const shot=await request(loc+'/combat/action',{...command,action_key:'attack',fire_mode:'aimed',target_zone:'head',
         shot_count:1,volley_count:1,action_points:shotCost},token);
-    assert.ok(shot.attack.results[0].stop_layer);assert.equal(shot.attack.results[0].damage,0);
-    await page.until("document.querySelector('[data-widget-slots="+JSON.stringify('equipment.helmet')+"]')?.textContent.includes('разрушено Стоп-слоем')",'Забрало разрушено по сетевому обновлению');
+    const hit=shot.attack.results[0];
+    assert.ok(hit.stop_layer);assert.equal(hit.damage,0);assert.ok(hit.stop_layer.blocked_damage>10);
+    assert.equal(hit.stop_layer.stage_after,Math.min(5,hit.stop_layer.stage_before+2));
+    await page.until("document.querySelector('[data-equipment-panel=helmet] .equipment-protection-overview')?.textContent.includes('Забрало утрачено до ремонта')",'Утраченная зона видна после сетевого обновления');
     const after=await request('/lobbies/characters/'+actor.id,null,token,'GET');
-    assert.ok(after.data.equipment.helmet.installedModules[0].stopLayerBroken);
+    assert.ok(after.data.equipment.helmet.faceProtectionLost);
     assert.deepEqual(after.data.equipment.helmet.installedModules[0].installedModules.map(m=>m.id),[light.id]);
     fs.writeFileSync(path.join(safeSession.artifacts,'visor-stop-layer.png'),Buffer.from((await page.call('Page.captureScreenshot',{format:'png'})).data,'base64'));
     for(const [width,height]of [[1920,1080],[1600,900],[1366,768],[1280,720]]){
@@ -104,14 +106,10 @@ module.exports=async({page,request,token,lobby,offered,loc,safeSession})=>{
         await page.until("(()=>{const root=document.getElementById('sheet-tab-equipment').getBoundingClientRect();const slots=[...document.querySelectorAll('.equipment-loadout .loadout-slot')];const devices=[...document.querySelectorAll('.portable-light-row')].filter(row=>row.getClientRects().length);return slots.length===18&&devices.length===1&&[...slots,...devices].every(item=>{const b=item.getBoundingClientRect();return b.width>0&&b.y>=root.y&&b.bottom<=Math.min(innerHeight,root.bottom)+1&&b.right<=root.right+1})})()",'Все слоты и прибор видимы '+width+'×'+height);
         await selectHelmet();
         await page.until("(()=>{const root=document.getElementById('sheet-tab-equipment').getBoundingClientRect();const controls=[...document.querySelectorAll('[data-equipment-panel=helmet] input,[data-equipment-panel=helmet] select,[data-equipment-panel=helmet] button')].filter(e=>e.getClientRects().length);return controls.length>0&&controls.every(e=>{const r=e.getBoundingClientRect();return r.y>=root.y&&r.bottom<=Math.min(innerHeight,root.bottom)+1&&r.right<=root.right+1})})()",'Шлем целиком без прокрутки '+width+'×'+height);
-        await page.until(`(()=>{const slots=document.querySelector('[data-widget-slots="equipment.helmet"]');
-            const pin=slots?.querySelector(':scope > .sheet-pin');
-            const remove=slots?.firstElementChild.querySelector('button[onclick*="uninstallModuleFromSlot"]');
-            return pin?.getClientRects().length&&remove?.getClientRects().length
-                &&remove.getBoundingClientRect().right<=pin.getBoundingClientRect().left})()`,
-        'Закрепление виджета не перекрывает снятие забрала '+width+'×'+height);
+        await page.until("!document.querySelector('[data-equipment-panel=helmet] button[onclick$=\"\\x27visor\\x27)\"]')",
+            'У встроенного забрала нет кнопки снятия '+width+'×'+height);
         if(width===1280)fs.writeFileSync(path.join(safeSession.artifacts,'visor-stop-layer-1280x720.png'),Buffer.from((await page.call('Page.captureScreenshot',{format:'png'})).data,'base64'));
     }
-    console.log('Стоп-слой: слот куплен у механика, g21 установлен, настоящее попадание в лицо поглощено, разрушение пришло в лист по сети, вложенные приборы сохранены.');
+    console.log('Стоп-слой: установлен у механика, попадание повредило шлем, зона утрачена, вложенные приборы сохранены.');
     await require('./neck_brace.browser.cjs')({page,request,token,lobby,offered,loc,npc,shooter,gunner,safeSession});
 };

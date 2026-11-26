@@ -36,6 +36,52 @@ def preserve(current,incoming):
 def now(character):return ((character.lobby.game_day or 1)*1440+(character.lobby.game_time_minutes or 0))*60
 
 
+def _can_queue_behind(job):
+    return job and job.get('kind') != 'book' and 'preparation_remaining' not in job
+
+
+def _work_schedule(state, current_time, enqueue):
+    current = state.get('current')
+    if not current:
+        return current_time
+    if not enqueue:
+        raise ConflictError('Сначала завершите или отмените текущую работу')
+    if not _can_queue_behind(current):
+        raise ValidationError('Сначала закончите чтение или работу у самогонного аппарата')
+    tail = state['queue'][-1] if state.get('queue') else current
+    return max(current_time, tail['ready_at'])
+
+
+def _schedule_work(state, job, current_time):
+    if state.get('current'):
+        job['queued_at'] = current_time
+        state.setdefault('queue', []).append(job)
+    else:
+        state['current'] = job
+
+
+def _remove_work(state, job, current_time, cancelled):
+    queue = state.get('queue', [])
+    active = job is state.get('current')
+    if active:
+        del state['current']
+        following = queue
+    else:
+        position = queue.index(job)
+        queue.pop(position)
+        following = queue[position:]
+    if cancelled and following:
+        end = min(job['ready_at'], max(current_time, job['started_at']))
+        for next_job in following:
+            duration = next_job['ready_at'] - next_job['started_at']
+            next_job['started_at'] = max(end, next_job['queued_at'])
+            next_job['ready_at'] = end = next_job['started_at'] + duration
+    if active and queue:
+        state['current'] = queue.pop(0)
+    if not queue:
+        state.pop('queue', None)
+
+
 def _visible_book(data, path, item):
     from app.services.portable_lights import definition
     from app.services.pda_profiles import active, file_profile
@@ -163,6 +209,41 @@ def _template(name):
 def _environment(component):
     name=normalized(component['name'])
     return name.startswith('доступ к ') or name in {'в округе должна быть мебель из дерева или готовые доски','трава'}
+
+
+def recipe_scene(character):
+    placement=LocationCharacter.query.filter_by(character_id=character.id).order_by(
+        LocationCharacter.last_action.desc().nullslast(),LocationCharacter.id.desc()).first()
+    if not placement:return None
+    location=placement.location
+    return {'location_id':location.id,'name':location.name,'description':location.description or '',
+        'world_x':location.world_tile_x,'world_z':location.world_tile_z,
+        'x':placement.pos_x,'y':placement.pos_y,'floor':placement.floor_level or 0}
+
+
+def _work_restrictions(character,data):
+    from app.services.combat import CombatService
+    missing=[]
+    if CombatService._character_condition(data)['state']!='active':missing.append('Персонаж не может работать в текущем состоянии.')
+    if LocationCharacter.query.join(LocationCombatState,LocationCombatState.location_id==LocationCharacter.location_id).filter(
+            LocationCharacter.character_id==character.id,LocationCombatState.status=='active').first():
+        missing.append('Длительная работа доступна только вне боя. Сначала завершите бой.')
+    return missing
+
+
+def recipe_request_details(character,entry):
+    """Старые заявки дополняются условиями рецепта, без выдуманного места подачи."""
+    result=deepcopy(entry)
+    if 'conditions' not in result:
+        try:
+            recipe=recipe_by_id(entry['recipe_id'])
+            result['conditions']=[c['name'] for c in recipe['components']
+                if _environment(c) and normalized(c['name'])!='трава']
+        except (ValidationError,NotFoundError):
+            result['conditions']=[]
+    result['current_scene']=recipe_scene(character)
+    result['scene_recorded']='scene' in entry
+    return result
 
 
 def _grass_at_location(character):
@@ -430,7 +511,7 @@ def quote(character,data,payload):
     precise_eye = trait_count(data, 'Точный глаз')
     if precise_eye and (recipe['skill'] == 'other.medicine' or output and output.category == 'ammo'):
         recipe = {**recipe, 'output_count': recipe['output_count'] * (5 + precise_eye) // 5}
-    difficulty_modifier = craft_difficulty_modifier(data)
+    difficulty_modifier = craft_difficulty_modifier(data, character.lobby_id)
     if recipe['skill'] == 'other.medicine' and background_is(data, 'Фармацевт'):
         difficulty_modifier -= 40
     if output and output.category == 'ammo':
@@ -626,19 +707,24 @@ def snapshot(character,user_id):
     CharacterService.check_access(character,user_id)
     data=character.data or {};state=deepcopy(data.get('crafting') or {})
     current=state.get('current')
+    current_time=now(character)
+    for queued in state.get('queue', []):
+        queued['starts_in_seconds']=max(0,queued['started_at']-current_time)
+        queued['remaining_seconds']=max(0,queued['ready_at']-current_time)
     if current:
         if 'preparation_remaining' in current:
             from app.services.distillery import placement_at
             current['at_station']=bool(placement_at(character,current['station_usage']['object_id']))
             preparing=current['preparation_remaining']>0
-            current['remaining_seconds']=current['preparation_remaining'] if preparing else max(0,current['ready_at']-now(character))
+            current['remaining_seconds']=current['preparation_remaining'] if preparing else max(0,current['ready_at']-current_time)
             current['phase']='preparing' if preparing else 'running' if current['remaining_seconds'] else 'ready'
-        else:current['remaining_seconds']=max(0,current['ready_at']-now(character))
+        else:current['remaining_seconds']=max(0,current['ready_at']-current_time)
     rules=catalog()
     placement=LocationCharacter.query.filter_by(character_id=character.id).order_by(LocationCharacter.last_action.desc().nullslast(),LocationCharacter.id.desc()).first()
     for entry in rules['modifications']:entry['automatic_installation']=supported(entry)
-    return {'catalog':rules,'ammo_options':available_ammo(),'state':state,'inventory':[{'path':path,'item':item,'uses':_available_uses(item),'salvage_kind':kind_of(item),'salvage_tool_bonus':tool_bonus(item,data),'tripwire_compatible':tripwire_grenade_allowed(item,character.lobby_id)} for path,item in entries(data)],
-        'targets':modification_targets(data),'is_gm':character.lobby.gm_id==user_id,'revision':character.revision,
+    return {'catalog':rules,'ammo_options':available_ammo(),'state':state,'queue_allowed':bool(_can_queue_behind(current)),'inventory':[{'path':path,'item':item,'uses':_available_uses(item),'salvage_kind':kind_of(item),'salvage_tool_bonus':tool_bonus(item,data),'tripwire_compatible':tripwire_grenade_allowed(item,character.lobby_id)} for path,item in entries(data)],
+        'can_install_pda_modifications': bool(trait_count(data, 'Программист')),
+        'targets':modification_targets(data),'is_gm':character.lobby.gm_id==user_id,'revision':character.revision,'scene':recipe_scene(character),
         'buckshot_tuning': min(100, sum(quantity for _, _, quantity in _buckshot_stacks(data)))
             if background_is(data,'Утиный стрелок') else None,
         'trap_rules':{'placement_allowed':not background_is(data,'Полевой инженер'),
@@ -653,19 +739,55 @@ def snapshot(character,user_id):
 
 
 def modification_targets(data):
+    from app.services.combat import CombatService
     from app.services.equipment_modifications import family,slots
     result=[]
-    for path,item in walk(data,True):
+    items = {tuple(path): item for path, item in walk(data, True)}
+    for path, item in items.items():
         if not item.get('name') and not item.get('model'):continue
-        if family(item):result.append({'path':path,'item':item,'slots':slots(item)})
+        item_family = family(item)
+        if not item_family:
+            continue
+        entry = {'path': list(path), 'item': item, 'slots': slots(item)}
+        parent = items.get(path[:-2]) if path[-2:-1] == ('installedModules',) else None
+        if item_family == 'Забрала' and parent:
+            entry.update(parent_path=list(path[:-2]), parent_name=parent.get('name') or parent.get('model'))
+        result.append(entry)
+        if item_family != 'Шлема с забралом' or not (
+            item.get('integratedWithArmor') or CombatService._template_attributes(item).get('integrated_visor')
+        ):
+            continue
+        modules = item.get('installedModules')
+        modules = modules if isinstance(modules, list) else []
+        if any(isinstance(module, dict) and family(module) == 'Забрала' for module in modules):
+            continue
+        visor = {'id': f"integrated-visor:{item.get('id') or repr(path)}", 'name': 'Встроенное забрало',
+                 'slotType': 'visor', 'integratedVisor': True, 'itemClass': entry['slots']['factor']}
+        result.append({'path': [*path, 'installedModules', len(modules)], 'item': visor, 'slots': slots(visor),
+                       'parent_path': list(path), 'parent_name': item.get('name') or item.get('model'),
+                       'uninitialized_visor': True})
     return result
 
 
-def modification_target_plan(data,payload):
+def modification_target(data, path, *, materialize_visor=False):
+    entry = next((entry for entry in modification_targets(data) if entry['path'] == path), None)
+    if entry is None:
+        return None
+    if materialize_visor and entry.get('uninitialized_visor'):
+        parent = data
+        for key in entry['parent_path']:
+            parent = parent[key]
+        if not isinstance(parent.get('installedModules'), list):
+            parent['installedModules'] = []
+        parent['installedModules'].append(entry['item'])
+    return entry['item']
+
+
+def modification_target_plan(data,payload,*,materialize_visor=False):
     from app.services.equipment_modifications import definition,supported,installed,slots
     rule=definition(payload.get('rule_id'))
     if not supported(rule):raise ValidationError('Эта модификация ожидает подключения своего специального механизма')
-    target=next((entry['item'] for entry in modification_targets(data) if entry['path']==payload.get('target_path')),None)
+    target=modification_target(data,payload.get('target_path'),materialize_visor=materialize_visor)
     if not target:raise ValidationError('Выберите предмет для модификации')
     slot=slots(target)
     if slot['family']!=rule['family']:raise ValidationError('Модификация предназначена для другого вида снаряжения')
@@ -685,10 +807,10 @@ def modification_target_plan(data,payload):
     return {'rule':rule,'target':target,'slots':slot,'previous':[m['ruleId'] for m in existing]}
 
 
-def modification_plan(character,data,payload):
+def modification_plan(character,data,payload,*,materialize_visor=False):
     from app.services.crafting_rules import modification_quote
     from app.services.combat import CombatService
-    common=modification_target_plan(data,payload)
+    common=modification_target_plan(data,payload,materialize_visor=materialize_visor)
     rule,target,slot=common['rule'],common['target'],common['slots']
     if rule.get('scientist_only'):raise ValidationError('Модификации экзоскелета устанавливаются только у учёных')
     if rule['family'] not in {'Ушанка','Забрала','Пояс'} and not any(book.get('book_kind')=='equipment' and normalized(book.get('book_subject')).replace(' броня','')==normalized(rule['family']) for book in (data.get('crafting') or {}).get('library',[])):
@@ -733,7 +855,7 @@ def modification_plan(character,data,payload):
     from app.services.equipment_passives import craft_difficulty_modifier
     from app.services.generators import difficulty_bonus
     power_bonus = difficulty_bonus(station)
-    plan['difficulty'] += craft_difficulty_modifier(data) - power_bonus
+    plan['difficulty'] += craft_difficulty_modifier(data, character.lobby_id) - power_bonus
     if rule['kind']=='belt':plan['professional_price']=1000
     if not plan['skill_sufficient']:raise ValidationError(f"Нужна Инженерия {plan['required_engineering']}")
     grade={'simplified':1,'standard':2,'advanced':3}[plan['tool_grade']]
@@ -765,18 +887,16 @@ def operate(character_id,user_id,payload):
         from app.services.pda_modifications import plan
         return character,plan(character,data,payload)
     if action=='quote_salvage':
-        from app.services.salvage import plan
-        return character,plan(data,payload)
+        from app.services.salvage import preview
+        return character,{**preview(data,payload),'missing':_work_restrictions(character,data)}
     operation_id=payload.get('operation_id')
     if not isinstance(operation_id,str) or not 1<=len(operation_id)<=120:raise ValidationError('Нужен идентификатор операции')
     previous=next((r['result'] for r in state.get('receipts',[]) if r['id']==operation_id),None)
     if previous is not None:return character,{**deepcopy(previous),'replayed':True}
     if type(payload.get('character_revision')) is not int or payload['character_revision']!=character.revision:raise ConflictError()
     if action in {'start','read_book','modify','finish','salvage','install_pda_modification','tune_buckshot'}:
-        from app.services.combat import CombatService
-        if CombatService._character_condition(data)['state']!='active':raise ValidationError('Персонаж не может работать')
-        if LocationCharacter.query.join(LocationCombatState,LocationCombatState.location_id==LocationCharacter.location_id).filter(
-            LocationCharacter.character_id==character.id,LocationCombatState.status=='active').first():raise ValidationError('Работа с длительным сроком доступна вне боя')
+        missing=_work_restrictions(character,data)
+        if missing:raise ValidationError(missing[0])
     if action=='request_tool':
         from app.services.equipment_modifications import definition
         subject_id=payload.get('recipe_id')
@@ -785,7 +905,10 @@ def operate(character_id,user_id,payload):
         if not environment or payload.get('tool_path'):
             raise ValidationError('Заявка нужна только для подтверждения условия сцены')
         result={'id':str(uuid4()),'recipe_id':recipe['id'],'recipe_name':recipe.get('name') or recipe.get('description'),'status':'pending',
-            'tool_id':None,'tool_name':None,'environment':True}
+            'tool_id':None,'tool_name':None,'environment':True,
+            'conditions':[c['name'] for c in recipe['components'] if _environment(c) and normalized(c['name'])!='трава'],
+            'scene':recipe_scene(character),'requested_day':character.lobby.game_day or 1,
+            'requested_minutes':character.lobby.game_time_minutes or 0}
         state.setdefault('tool_requests',[]).append(result)
         state['tool_requests']=state['tool_requests'][-50:]
     elif action=='approve_tool':
@@ -796,7 +919,9 @@ def operate(character_id,user_id,payload):
         modifier=payload.get('modifier')
         if type(payload.get('approved')) is not bool:raise ValidationError('Одобрите или отклоните условие')
         if modifier != 0:raise ValidationError('Подтверждение условия не меняет сложность')
-        pending.update(status='approved' if payload.get('approved') is True else 'rejected',modifier=modifier)
+        comment=payload.get('comment','')
+        if not isinstance(comment,str) or len(comment)>500:raise ValidationError('Комментарий ГМа — не больше 500 символов')
+        pending.update(status='approved' if payload.get('approved') is True else 'rejected',modifier=modifier,comment=comment.strip())
         result=deepcopy(pending)
     elif action=='install_pda_modification':
         from app.services.pda_modifications import plan, record
@@ -827,25 +952,45 @@ def operate(character_id,user_id,payload):
     elif action=='modify':
         from app.services.character_traits import background_is
         from app.services.equipment_modifications import make_record,installed
-        if state.get('current'):raise ConflictError('Сначала завершите или отмените текущую работу')
-        plan=modification_plan(character,data,payload);target=plan['target'];target.setdefault('id',str(uuid4()))
+        current_time = now(character)
+        started = _work_schedule(state, current_time, payload.get('enqueue') is True)
+        queued = bool(state.get('current'))
+        plan=modification_plan(character,data,payload,materialize_visor=True);target=plan['target'];target.setdefault('id',str(uuid4()))
         station_usage=None
+        reserved = []
+        paid_materials = []
+        if queued:
+            if plan.get('station_id'):
+                raise ValidationError('Для модификации на станке сначала завершите текущую работу')
+            existing_jobs = [state['current'], *state.get('queue', [])]
+            if any(job.get('target_id') == target['id'] for job in existing_jobs):
+                raise ConflictError('Для этого предмета уже запланирована модификация')
+            tool = plan['tool']
+            single_tool = tool.get('quantity', 1) == 1
+            tool_allocation = {'component':len(plan['material_allocations']), 'path':payload['tool_path'],
+                'item':tool, 'amount':1, 'whole':True}
+            reserved = _escrow(data, [*plan['material_allocations'], tool_allocation])
+            reserved[-1]['modification_tool_uses'] = plan['tool_uses']
+            if single_tool:
+                reserved[-1]['item']['id'] = tool['id']
         if plan.get('station_id'):
             from app.services.portable_stations import consume_for_job
             station=LocationObject.query.filter_by(id=plan['station_id']).with_for_update().first()
             if not station:raise ConflictError('Станок недоступен')
             station_usage=consume_for_job(station)
-        else:
+        elif not queued:
             tool=plan['tool'];available=tool.get('uses',tool.get('maxUses',(tool.get('attributes') or {}).get('uses',0)))
             tool['uses']=available-plan['tool_uses'];tool.setdefault('attributes',{})['uses_remaining']=tool['uses']
-        paid_materials=_escrow(data,plan['material_allocations'])
+        if not queued:
+            paid_materials=_escrow(data,plan['material_allocations'])
         record=make_record(plan['rule']['id'],gunsmith=background_is(data,'Оружейник'),installer_id=character.id)
         result={'id':str(uuid4()),'kind':'modification','name':record['name'],'record':record,'target_id':target['id'],
             'replace_rule_id':payload.get('replace_rule_id'),'previous':[m['ruleId'] for m in installed(target)],
             'station_usage':station_usage,
             'quote':{'difficulty':plan['difficulty'],'automatic_success':plan['automatic_success'],'failure_loss':{'random':0,'chosen':0,'all':False}},
-            'escrow':[],'spent_materials':paid_materials,'material_value':plan['material_value'],'output_count':0,'started_at':now(character),'ready_at':now(character)+plan['duration_seconds']}
-        state['current']=result
+            'escrow':reserved,'spent_materials':paid_materials,'material_value':plan['material_value'],'output_count':0,
+            'started_at':started,'ready_at':started+plan['duration_seconds']}
+        _schedule_work(state,result,current_time)
         if plan['approval_id']:next(r for r in state['tool_requests'] if r['id']==plan['approval_id'])['used']=True
     elif action=='tune_buckshot':
         from app.services.character_traits import background_is
@@ -879,14 +1024,18 @@ def operate(character_id,user_id,payload):
         state['current'] = result
     elif action=='salvage':
         from app.services.salvage import plan
-        if state.get('current'):raise ConflictError('Сначала завершите или отмените текущую работу')
+        current_time=now(character)
+        started=_work_schedule(state,current_time,payload.get('enqueue') is True)
         prepared=plan(data,payload)
-        reserve=_escrow(data,[{'component':0,'path':prepared['path'],'item':prepared['item'],'amount':prepared['quantity']}])
+        item_id = prepared['item'].get('id')
+        if item_id and any(job.get('target_id') == item_id for job in [state.get('current') or {}, *state.get('queue', [])]):
+            raise ConflictError('Для этого предмета уже запланирована модификация')
+        reserve=_escrow(data,[{'component':0,'path':prepared['path'],'item':prepared['item'],'amount':prepared['quantity'],'whole':True}])
         result={'id':str(uuid4()),'kind':'salvage','salvage_kind':prepared['kind'],'name':'Разбор: '+prepared['name'],
             'quantity':prepared['quantity'],'bonus':prepared['bonus'],'modifications':prepared['modifications'],
             'quote':{'difficulty':0,'automatic_success':True,'failure_loss':{'random':0,'chosen':0,'all':False}},
-            'escrow':reserve,'output_count':0,'started_at':now(character),'ready_at':now(character)+prepared['duration_seconds']}
-        state['current']=result
+            'escrow':reserve,'output_count':0,'started_at':started,'ready_at':started+prepared['duration_seconds']}
+        _schedule_work(state,result,current_time)
     elif action=='read_book':
         from app.services.character_creation import _catalog
         from app.services.item_template_lookup import resolve_item_template
@@ -925,10 +1074,13 @@ def operate(character_id,user_id,payload):
     elif action=='start':
         from app.services.character_traits import background_is, trait_count
         from app.services.distillery import RECIPES,placement_at
-        if state.get('current'):raise ConflictError('Сначала завершите или отмените текущую работу')
+        current_time=now(character)
+        started=_work_schedule(state,current_time,payload.get('enqueue') is True)
         for _,item in entries(data):item.setdefault('id',str(uuid4()))
         plan=quote(character,data,payload)
         if plan['missing']:raise ValidationError('; '.join(plan['missing']))
+        if state.get('current') and (plan.get('station_id') or plan['preparation_seconds']):
+            raise ValidationError('Для работы у станка или аппарата сначала завершите текущую работу')
         station_usage=None
         if plan.get('station_id'):
             from app.services.portable_stations import consume_for_job
@@ -944,7 +1096,7 @@ def operate(character_id,user_id,payload):
             'output_uses':plan['output_uses'],'output_variant':plan['output_variant'],
             'ammo_template_id':plan['ammo_template_id'],
             'station_usage':station_usage,
-            'started_at':now(character),'ready_at':now(character)+plan['duration_seconds']}
+            'started_at':started,'ready_at':started+plan['duration_seconds']}
         if result['recipe_id'] in {'recipe-aa15', 'recipe-aa16'}:
             result['cook_bonus'] = trait_count(data, 'Первоклассный повар')
         result['output_key'] = plan['output_key']
@@ -958,15 +1110,19 @@ def operate(character_id,user_id,payload):
         if plan['preparation_seconds']:
             result.update(preparation_remaining=plan['preparation_seconds'],
                 processing_seconds=plan['duration_seconds'],ready_at=None)
-        state['current']=result
+        _schedule_work(state,result,current_time)
         if plan['approval_id']:
             next(r for r in state['tool_requests'] if r['id']==plan['approval_id'])['used']=True
+            if 'queued_at' in result:
+                result['approval_id']=plan['approval_id']
     elif action in {'finish','cancel'}:
         job=state.get('current')
         if not job:
             raise ConflictError('Нет активной работы. Сначала начните создание.')
         if payload.get('job_id') != job['id']:
-            raise ConflictError('Работа уже завершена или изменена')
+            job = next((entry for entry in state.get('queue', []) if entry['id'] == payload.get('job_id')), None) if action == 'cancel' else None
+            if not job:
+                raise ConflictError('Работа уже завершена или изменена')
         if action=='finish' and job.get('preparation_remaining',0)>0:
             raise ValidationError('Сначала завершите подготовку у самогонного аппарата')
         if action=='finish' and now(character)<job['ready_at']:raise ValidationError('Время работы ещё не прошло')
@@ -1046,6 +1202,18 @@ def operate(character_id,user_id,payload):
             if chance:
                 station_spoil=random.SystemRandom().randint(1,100)
                 if station_spoil<=chance:success=False
+        if (job['kind'] == 'modification' and 'queued_at' in job
+                and (action == 'finish' or now(character) >= job['started_at'])):
+            for index, entry in enumerate(job['escrow']):
+                charges = entry.get('modification_tool_uses')
+                if not charges:
+                    lost[index] = entry['amount']
+                    continue
+                lost.pop(index, None)
+                tool = entry['item']
+                available = tool.get('uses',tool.get('maxUses',(tool.get('attributes') or {}).get('uses',0)))
+                tool['uses'] = available - charges
+                tool.setdefault('attributes', {})['uses_remaining'] = tool['uses']
         _return_materials(data,job['escrow'],lost)
         if job['kind']=='buckshot_tuning':
             from app.services.inventory import normalize_inventory_ammo_stacks
@@ -1127,7 +1295,12 @@ def operate(character_id,user_id,payload):
             result['spoiled_by_station']=station_spoil<=job['station_usage']['spoil_chance']
         if job.get('station_usage'):
             result['station_usage']=job['station_usage']
-        state.pop('current');state.setdefault('history',[]).append(result);state['history']=state['history'][-30:]
+        if action == 'cancel' and job.get('approval_id') and now(character) < job['started_at']:
+            approval = next((entry for entry in state.get('tool_requests', []) if entry['id'] == job['approval_id']), None)
+            if approval:
+                approval['used'] = False
+        _remove_work(state, job, now(character), action == 'cancel')
+        state.setdefault('history',[]).append(result);state['history']=state['history'][-30:]
     else:raise ValidationError('Неизвестное действие создания')
     state.setdefault('receipts',[]).append({'id':operation_id,'result':deepcopy(result)});state['receipts']=state['receipts'][-50:]
     from app.services.action_journal import append_work

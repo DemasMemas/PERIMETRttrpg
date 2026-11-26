@@ -30,7 +30,12 @@ module.exports=async({page,request,token,actor,lobby,offered,safeSession})=>{
         const before=await measure();results.push(before);
         before.devices=devices.devices;
         fs.writeFileSync(path.join(safeSession.artifacts,'desktop-layout.json'),JSON.stringify(results,null,2));
-        assert.equal(before.slots.length,18,'Все быстрые слоты присутствуют');
+        const slotLabels = before.slots.map(slot => slot.label.split(':', 1)[0]).sort();
+        assert.deepEqual(slotLabels, [
+            'Шлем', 'Противогаз', 'Броня', 'Детектор', 'Пояс', 'Оружие I', 'Оружие II', 'Ближний бой',
+            'Разгрузка', 'Рюкзак', 'Наушники', 'Очки', 'Перчатки', 'Маска', 'Кольцо', 'Амулет',
+            'Серьги', 'Браслет I', 'Браслет II',
+        ].sort(),'Все быстрые слоты присутствуют');
         assert.ok(before.slots.every(r=>r.y>=Math.max(0,before.root.y)&&r.bottom<=Math.min(height,before.root.bottom)&&r.x>=0&&r.right<=width),`Все быстрые слоты видны на ${width}×${height}; геометрия сохранена в desktop-layout.json`);
         assert.ok(before.figure.y>=Math.max(0,before.root.y)&&before.figure.bottom<=Math.min(height,before.root.bottom),'Силуэт виден полностью');
         assert.ok(before.scrollWidth<=before.clientWidth+2,'Нет горизонтальной прокрутки');

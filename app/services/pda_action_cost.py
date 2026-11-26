@@ -15,6 +15,8 @@ def charge(character,user_id,pda_id,payload,result,label):
     if state.current_location_character_id!=actor.id or not CombatService._can_end_turn_for_character(actor,user_id,is_gm=is_gm):
         raise PermissionDenied(f'{label}: действие доступно только в свой ход')
     if (held_pda(character.data) or {}).get('id')!=pda_id:raise ValidationError('Возьмите этот КПК в руку')
+    from app.services.held_items import validate_take
+    validate_take(character.data, actor, required_hands=2)
     if actor.action_points_current<3:raise ValidationError(f'{label}: недостаточно ОД')
     actor.action_points_current-=3
     return 3

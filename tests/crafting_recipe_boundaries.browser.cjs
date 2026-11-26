@@ -55,8 +55,12 @@ module.exports = async ({page, request, token, api, loc}) => {
         await click('Обновить');
     };
     const finish = async minutes => {
-        await page.until(`Boolean(${button('Завершить · к100')}?.disabled)`, 'До окончания срока кнопка заблокирована');
+        await page.until(`${button('Завершить · к100')}?.dataset.waiting === 'true'`, 'Работа ещё не закончена');
+        await click('Завершить · к100');
+        await page.until("document.querySelector('#crafting-modal [role=alert]:not([hidden])')?.textContent.includes('Время работы ещё не истекло')",
+            'Раннее завершение показывает причину и оставшееся время');
         await advance(minutes);
+        await page.until(`${button('Завершить · к100')}?.dataset.waiting === 'false'`, 'Можно завершить работу');
         await click('Завершить · к100');
         await waitState('!data.crafting?.current', 'Работа завершена');
     };
@@ -190,11 +194,12 @@ module.exports = async ({page, request, token, api, loc}) => {
     await relocate(35,48);
     await advance(1440);
     const collect = 'Забрать результат · к100';
-    await page.until(`Boolean(${button(collect)}?.disabled) &&
+    await page.until(`${button(collect)}?.dataset.waiting === 'true' &&
         document.querySelector('#crafting-modal').innerText.includes('Вернитесь к аппарату за результатом')`,
         'Готовую партию нельзя забрать издалека');
     await relocate(41,48);
     await click('Обновить');
+    await page.until(`${button(collect)}?.dataset.waiting === 'false'`, 'Можно забрать партию у аппарата');
     await click(collect);
     await waitState(`!data.crafting?.current && data.crafting?.history.at(-1)?.job_id===${JSON.stringify(spiritJob.id)}`,
         'После возвращения партия завершена');

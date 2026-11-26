@@ -1,6 +1,51 @@
 const EPSILON = 0.000001;
 const NEIGHBORS = [[0, -1], [1, 0], [0, 1], [-1, 0]];
 const RELIEF_SIZE = 64;
+
+export function createTerrainTileSlots(mesh, extraAttributes = []) {
+    const slots = new Int32Array(mesh.count).fill(-1);
+    const cellsBySlot = new Int32Array(mesh.count);
+    const tiles = mesh.userData.tileByInstance = [];
+    const attributes = [mesh.instanceMatrix, mesh.instanceColor, ...extraAttributes];
+    mesh.count = 0;
+    mesh.visible = false;
+
+    return {
+        get(cell) { return slots[cell]; },
+        add(cell, x, z) {
+            if (slots[cell] >= 0) return slots[cell];
+            const slot = mesh.count++;
+            if (slot === 0) mesh.visible = true;
+            slots[cell] = slot;
+            cellsBySlot[slot] = cell;
+            tiles.push({ x, z });
+            return slot;
+        },
+        remove(cell) {
+            const slot = slots[cell];
+            if (slot < 0) return;
+            const last = --mesh.count;
+            if (last === 0) mesh.visible = false;
+            slots[cell] = -1;
+            if (slot !== last) {
+                // Переносим последний куб в освободившийся слот вместе с цветом и береговыми атрибутами.
+                const movedCell = cellsBySlot[last];
+                cellsBySlot[slot] = movedCell;
+                slots[movedCell] = slot;
+                tiles[slot] = tiles[last];
+                for (const attribute of attributes) {
+                    const { array, itemSize } = attribute;
+                    array.copyWithin(slot * itemSize, last * itemSize, (last + 1) * itemSize);
+                    attribute.needsUpdate = true;
+                }
+            }
+            tiles.pop();
+            mesh.boundingBox = null;
+            mesh.boundingSphere = null;
+        },
+    };
+}
+
 // Порядок карт совпадает с local-relief.sources.json. Для каждого покрытия
 // заданы рабочий диапазон, перепад в метрах и, где нужно, плотность сетки.
 const reliefProfiles = new Map([
@@ -114,7 +159,7 @@ function landTile(tiles, x, z) {
     return tile && tile.terrain !== 'water' ? tile : null;
 }
 
-function tileHeight(tiles, x, z) {
+export function tileHeight(tiles, x, z) {
     const value = tiles[z][x].height;
     const height = value == null ? NaN : Number(value);
     return Number.isFinite(height) ? height : 1;

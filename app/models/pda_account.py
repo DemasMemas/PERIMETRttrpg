@@ -2,6 +2,7 @@
 from datetime import datetime, timezone
 
 from werkzeug.security import check_password_hash, generate_password_hash
+from sqlalchemy.orm import deferred
 
 from app.extensions import db
 
@@ -16,6 +17,8 @@ class PdaAccount(db.Model):
     login_key = db.Column(db.String(32), nullable=False)
     password_hash = db.Column(db.String(255), nullable=False)
     notes = db.Column(db.Text, nullable=False, default='')
+    note_files = deferred(db.Column(db.JSON, nullable=False, default=list, server_default='[]'))
+    group_id = db.Column(db.String(80), nullable=True)
     created_at = db.Column(db.DateTime, default=lambda: datetime.now(timezone.utc), nullable=False)
 
     def set_password(self, password):
@@ -32,6 +35,17 @@ class PdaAccountLogin(db.Model):
     account_id = db.Column(db.Integer, db.ForeignKey('pda_accounts.id', ondelete='CASCADE'), nullable=False)
     account = db.relationship('PdaAccount')
 
+class PdaDeviceGuard(db.Model):
+    """Привязка сердечного датчика и состояние последнего защищённого входа."""
+    __tablename__ = 'pda_device_guards'
+
+    lobby_id = db.Column(db.Integer, db.ForeignKey('lobbies.id', ondelete='CASCADE'), primary_key=True)
+    device_id = db.Column(db.String(100), primary_key=True)
+    account_id = db.Column(db.Integer, db.ForeignKey('pda_accounts.id', ondelete='CASCADE'), nullable=False, index=True)
+    carrier_id = db.Column(db.Integer, db.ForeignKey('lobby_characters.id', ondelete='SET NULL'), nullable=True, index=True)
+    status = db.Column(db.String(12), nullable=False)
+    expires_at_minute = db.Column(db.Integer, nullable=True)
+
 
 class PdaContact(db.Model):
     __tablename__='pda_contacts'
@@ -42,12 +56,14 @@ class PdaContact(db.Model):
 
 class PdaTransmission(db.Model):
     __tablename__='pda_transmissions'
+    sender_hidden = db.Column(db.Boolean, nullable=False, default=False, server_default=db.false())
     id=db.Column(db.String(100),primary_key=True)
     lobby_id=db.Column(db.Integer,db.ForeignKey('lobbies.id',ondelete='CASCADE'),nullable=False,index=True)
     sender_account_id=db.Column(db.Integer,db.ForeignKey('pda_accounts.id',ondelete='CASCADE'),nullable=False)
     source_signal_id=db.Column(db.String(64),nullable=False)
     recipient_account_ids=db.Column(db.JSON,nullable=False,default=list)
     text=db.Column(db.Text,nullable=False)
+    note_attachment=db.Column(db.JSON,nullable=True)
     target_login=db.Column(db.String(32),nullable=True)
     game_time=db.Column(db.Integer,nullable=False)
     signature=db.Column(db.String(64),nullable=False)

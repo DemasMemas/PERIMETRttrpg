@@ -117,9 +117,6 @@ test('saved building IDs produce separate storey ranges and rotated footprints',
         structureBuildingId: object => object?.properties?.building_id || null,
         structureLevel: object => Number(object?.properties?.level || 0),
         structureLevelOffset: object => Number(object?.properties?.level || 0) * 2.4,
-        structurePose: object => ({ x: object.tile_x + 0.5, z: object.tile_y + 0.5,
-            angle: 0, width: object.properties.dimensions.width,
-            depth: object.properties.dimensions.depth, height: 0.12 }),
         getTileHeight: () => 0,
     });
     vm.runInContext(functionSource('getLocationBuildingViews', 'lampDisplayLevel'), context);
@@ -280,7 +277,8 @@ test('GM floor menu synchronizes the existing placement level without editing sa
 test('floor menu releases keyboard focus after choosing a level or using its buttons', () => {
     let menu;
     const makeElement = tag => ({ tag, style: {}, dataset: {}, children: [], blurred: false,
-        setAttribute() {}, remove() {}, blur() { this.blurred = true; },
+        setAttribute() {}, remove() {}, addEventListener(name, callback) { this['on'+name] = callback; },
+        blur() { this.blurred = true; },
         append(...children) { this.children.push(...children); },
         appendChild(child) { this.children.push(child); },
     });
@@ -295,6 +293,8 @@ test('floor menu releases keyboard focus after choosing a level or using its but
         refreshLocationFloorMenu() {}, applyFogOfWar() {},
         updateLocationLampFixtureFloors() {}, updateRoofVisibility() {}, lampRenderSources: [],
     });
+    const numericInputs=fs.readFileSync(path.join(__dirname,'../app/static/js/worldNumericInputs.js'),'utf8');
+    vm.runInContext(numericInputs.replaceAll('export ',''),context);
     const start = source.indexOf('export function addLocationFloorMenu()');
     const end = source.indexOf('export function destroyLocationScene()', start);
     assert.ok(start >= 0 && end > start);
@@ -304,8 +304,8 @@ test('floor menu releases keyboard focus after choosing a level or using its but
     const select = label.children[0];
     select.value = '1';
     select.onchange();
-    down.onclick();
-    up.onclick();
+    down.onclick({detail:0});
+    up.onclick({detail:0});
     assert.deepEqual(chosen, ['1', -1, 1]);
     assert.equal(select.blurred, true);
     assert.equal(down.blurred, true);

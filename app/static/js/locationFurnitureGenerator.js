@@ -1,4 +1,4 @@
-import { structurePose, structureLevel, structureBuildingId, floorVisualPose, floorSlabParts, doorOnWall } from './locationArchitecture.js';
+import { structurePose, structureLevel, structureBuildingId, floorVisualPose, floorSlabParts, floorPartContains, doorOnWall, surfaceHasBreach, tiltedStructureSize } from './locationArchitecture.js';
 import { findLocationAsset } from './locationAssetCatalog.js';
 import { planBuildingInterior } from './locationInteriorGenerator.js';
 
@@ -10,10 +10,14 @@ export function hasFurnitureSupport(source, object, groundHeight=()=>0) {
     const y=level*2.4+Number(object.properties?.elevation||0)+Number(groundHeight(object.tile_x,object.tile_y));
     const peers=source.filter(o=>structureBuildingId(o)===building);
     if(wallMounted)return peers.some(o=>{
-        if(o.type!=='wall'||structureLevel(o)!==level)return false;
+        if(o.type!=='wall'||structureLevel(o)!==level||surfaceHasBreach(o)||o.properties?.structural_damage)return false;
         const w=structurePose(o),base=level*2.4+Number(o.properties?.elevation||0)+Number(groundHeight(o.tile_x,o.tile_y));
         if(y<base-.06||y+p.height>base+w.height+.02)return false;
         if(Math.abs(p.axis.x*w.axis.x+p.axis.z*w.axis.z)<.99)return false;
+        const openings=peers.flatMap(portal=>['door','window'].includes(portal.type)?[doorOnWall(portal,o)].filter(Boolean):[]);
+        const along=(p.x-w.x)*w.axis.x+(p.z-w.z)*w.axis.z;
+        if(openings.some(c=>Math.abs(c.along-along)<(c.width+p.width)/2+.04
+            && y+p.height>base+c.bottom-.03&&y<base+c.bottom+c.height+.03))return false;
         return [-.5,0,.5].every(t=>{
             const dx=p.x+p.axis.x*p.width*t-w.x,dz=p.z+p.axis.z*p.width*t-w.z;
             return Math.abs(dx*w.axis.x+dz*w.axis.z)<=w.width/2-.01
@@ -30,7 +34,7 @@ export function hasFurnitureSupport(source, object, groundHeight=()=>0) {
         if(o.type==='floor'){
             const f=floorVisualPose(o,source),dx=p.x-f.x,dz=p.z-f.z;
             const x=dx*f.axis.x+dz*f.axis.z,z=dx*f.normal.x+dz*f.normal.z;
-            return floorSlabParts(o,source).some(r=>Math.abs(x-r.x)<=r.width/2-.01&&Math.abs(z-r.z)<=r.depth/2-.01);
+            return floorSlabParts(o,source).some(r=>floorPartContains(r,x,z));
         }
         if(!contains(p.x,p.z,q))return false;
         const vertices=o.properties?.roof_geometry;
@@ -48,8 +52,15 @@ export function hasFurnitureSupport(source, object, groundHeight=()=>0) {
 
 const key = (x,z) => `${x}:${z}`;
 const adjacent = c => [[c.x-1,c.z],[c.x+1,c.z],[c.x,c.z-1],[c.x,c.z+1]];
-const inside = (p,x,z,margin=0) => Math.abs((x-p.x)*p.axis.x+(z-p.z)*p.axis.z)<=p.width/2+margin
-    && Math.abs((x-p.x)*p.normal.x+(z-p.z)*p.normal.z)<=p.depth/2+margin;
+const inside = (p,x,z,margin=0) => {
+    const dx=x-p.x,dz=z-p.z,a=dx*p.axis.x+dz*p.axis.z,b=dx*p.normal.x+dz*p.normal.z;
+    return p.polygon ? floorPartContains({...p,x:0,z:0},a,b) : Math.abs(a)<=p.width/2+margin&&Math.abs(b)<=p.depth/2+margin;
+};
+
+const furnishedPose = object => {
+    const pose=structurePose(object), {tilt_x,tilt_z}=object.properties||{};
+    return tilt_x||tilt_z?{...pose,...tiltedStructureSize(pose,tilt_x,tilt_z)}:pose;
+};
 const bounds = p => ({x:Math.abs(p.axis.x)*p.width+Math.abs(p.normal.x)*p.depth,
     z:Math.abs(p.axis.z)*p.width+Math.abs(p.normal.z)*p.depth});
 const distanceTo = (p,rectangle) => Math.hypot(
@@ -75,6 +86,7 @@ export function buildingFloorParts(source,buildingId,level,groundHeight=()=>0) {
             const p=floorVisualPose(o,source);
             return floorSlabParts(o,source).map(r=>({...p,x:p.x+r.x*p.axis.x+r.z*p.normal.x,
                 z:p.z+r.x*p.axis.z+r.z*p.normal.z,width:r.width,depth:r.depth,
+                polygon:r.polygon?.map(([x,z])=>[x-r.x,z-r.z]),
                 surfaceHeight:Number(groundHeight(o.tile_x,o.tile_y))+Number(o.properties?.elevation||0)+.035}));
         });
 }
@@ -122,7 +134,8 @@ export function getFurnitureRooms(source,buildingId) {
             if(typeof room.id!=='string'||!Array.isArray(room.cells))continue;
             const clipped=room.cells.filter(c=>Number.isInteger(c.x)&&Number.isInteger(c.z)&&cells.has(key(c.x,c.z)));
             if(clipped.length)result.push({id:room.id,name:String(room.name||'Помещение'),level,cells:clipped,
-                wealth:layout?.wealth||shell?.wealth||'ordinary',condition:layout?.condition||shell?.condition||'intact'});
+                wealth:layout?.wealth||shell?.wealth||'ordinary',condition:layout?.condition||shell?.condition||'intact',
+                buildingType:layout?.buildingType||shell?.buildingType||'residential'});
         }
     }
     return result;
@@ -175,7 +188,7 @@ function roleOf(name) {
     if(/торгов/i.test(name))return 'shop';
     return 'living';
 }
-function recipe(role,wealth) {
+function recipe(role,wealth,industrialStorage) {
     const rich=wealth==='rich',poor=wealth==='poor';
     return {
         hallway:[],
@@ -202,7 +215,9 @@ function recipe(role,wealth) {
         bathroom:['household_toilet','household_washbasin','household_bathtub','household_storage_rack'],
         office:['table','shelf','household_dresser','household_armchair','household_storage_rack'],
         technical:['household_generator','household_storage_rack','household_jerrycan','household_wood_crate','household_cardboard_box'],
-        storage:['household_storage_rack','household_pallet','household_wood_crate','household_cardboard_box','shelf','household_pallet_jack'],
+        storage:industrialStorage
+            ? ['household_storage_rack','household_wood_crate','household_cardboard_box','shelf','household_pallet']
+            : ['household_storage_rack','household_wood_crate','household_cardboard_box','shelf','household_wardrobe','household_bucket_metal'],
         shop:['household_shop_counter','household_display_case','household_refrigerated_display','household_storage_rack','shelf'],
         living:['household_sofa','table','household_tv_stand','household_armchair','shelf'],
     }[role];
@@ -224,6 +239,9 @@ export function planBuildingFurniture(source,{buildingId,scope='floor',level=0,r
     const objects=[],diagnostics={candidates:0,skipped:0,preservedEdits:source.filter(o=>belongs(o)&&o.properties?.furniture_generation&&!isUnchangedFurniture(o)).length};
     const random=text=>{
         let h=2166136261;for(const c of `${seed}:${text}`)h=Math.imul(h^c.charCodeAt(0),16777619);
+        h=Math.imul(h^(h>>>16),0x45d9f3b);
+        h=Math.imul(h^(h>>>16),0x45d9f3b);
+        h^=h>>>16;
         return (h>>>0)/4294967296;
     };
     for(const currentLevel of [...new Set(rooms.map(r=>r.level))]) {
@@ -235,13 +253,14 @@ export function planBuildingFurniture(source,{buildingId,scope='floor',level=0,r
             .map(o=>({...structurePose(o),stair:o.type==='stairs'}));
         const doors=sameLevel.filter(o=>o.type==='door');
         const obstacles=sameLevel.filter(o=>o.properties?.passable!==true&&!['floor','ceiling','roof','floor_opening','hatch','stairs','ladder','door'].includes(o.type));
-        const poses=obstacles.map(structurePose);
+        const poses=obstacles.map(furnishedPose);
+        const rubble=sameLevel.filter(o=>o.properties?.structural_debris?.source).map(structurePose);
         const walls=obstacles.flatMap((o,i)=>o.type==='wall'?[poses[i]]:[]);
         const windows=sameLevel.filter(o=>o.type==='window').map(o=>({...structurePose(o),sill:Number(o.properties?.elevation||0)}));
         const blocked=new Set();
         for(const o of obstacles) {
             const cut=new Set(o.type==='wall'?doors.filter(d=>doorOnWall(d,o)).flatMap(d=>furnitureFootprint(structurePose(d)).map(c=>key(c.x,c.z))):[]);
-            for(const c of furnitureFootprint(structurePose(o)))if(!cut.has(key(c.x,c.z)))blocked.add(key(c.x,c.z));
+            for(const c of furnitureFootprint(furnishedPose(o)))if(!cut.has(key(c.x,c.z)))blocked.add(key(c.x,c.z));
         }
         const free=new Map([...floor].filter(([k])=>!blocked.has(k)));
         const reserved=new Set(occupiedCells.filter(c=>c.level===currentLevel).map(c=>key(c.x,c.z)));
@@ -277,13 +296,18 @@ export function planBuildingFurniture(source,{buildingId,scope='floor',level=0,r
             if(empty)continue;
             const roomWealth=wealth==='auto'?room.wealth:wealth,roomCondition=condition==='auto'?room.condition:condition;
             const roomRole=role==='auto'||scope!=='room'?roleOf(room.name):role;
-            const choices=[...recipe(roomRole,roomWealth)];
+            const industrialStorage = ['warehouse','workshop'].includes(room.buildingType);
+            const choices = recipe(roomRole,roomWealth,industrialStorage);
+            const hasPalletJack = o => o.type==='household_pallet_jack' && structureBuildingId(o)===buildingId;
+            if (roomRole==='storage' && industrialStorage && !objects.some(hasPalletJack) && !retained.some(hasPalletJack)) {
+                choices.push('household_pallet_jack');
+            }
             // Keep essential items first; vary only the optional furnishings.
             const essential={bedroom:1,kitchen:3,studio:4,bathroom:2,office:1,living:3,classroom:3,workshop:2,shop:3}[roomRole]||1;
             choices.splice(essential,choices.length-essential,...choices.slice(essential).sort((a,b)=>random(`${room.id}:${a}`)-random(`${room.id}:${b}`)));
             const roomKeys=new Set(room.cells.map(c=>key(c.x,c.z)));
             const amount=Math.min(choices.length,{poor:3,ordinary:5,rich:7}[roomWealth],Math.max(1,Math.floor(room.cells.length/5)));
-            const keep={intact:1,worn:.75,damaged:.45,ruins:.16}[roomCondition];
+            const keep={intact:1,worn:.75,damaged:.59,ruins:.44}[roomCondition];
             const centers=room.cells.flatMap(c=>[.25,.5,.75].flatMap(dx=>[.25,.5,.75].map(dz=>({x:c.x+dx,z:c.z+dz}))));
             const edgeDistance=p=>Math.min(...walls.map(w=>distanceTo(p,w)),4);
             for(let index=0;index<amount&&objects.length<256;index++) {
@@ -292,14 +316,24 @@ export function planBuildingFurniture(source,{buildingId,scope='floor',level=0,r
                 if(retained.some(o=>structureLevel(o)===currentLevel
                     && (o.type===(asset.baseType||asset.id)||asset.id.startsWith('household_bed_')&&o.type.startsWith('household_bed_'))
                     && (()=>{const p=structurePose(o);return roomKeys.has(key(Math.floor(p.x),Math.floor(p.z)));})()))continue;
-                const [width,depth,height]=asset.dimensions;
+                const [w,d,h]=asset.dimensions;
+                const unstable=/chair|stool|nightstand|wardrobe|cupboard|shelf|cabinet|dresser|bookcase|locker|sofa|armchair/.test(asset.id)
+                    && asset.mount!=='wall';
+                const fallenAlready=objects.some(o=>o.properties.tilt_x||o.properties.tilt_z);
+                const fall=unstable&&['damaged','ruins'].includes(roomCondition)
+                    && (!fallenAlready||random(`${room.id}:fallen:${index}`)<.33);
+                const sideways=random(`${room.id}:fall-axis:${index}`)<.38;
+                const turn=(random(`${room.id}:fall-face:${index}`)<.5?-1:1)*Math.PI/2;
+                const fallBearing=fall?(random(`${room.id}:fall-bearing:${index}`)-.5)*.40:0;
+                const tilt_x=fall&&!sideways?turn:0,tilt_z=fall&&sideways?turn:0;
+                const {width,depth,height}=fall?tiltedStructureSize({width:w,depth:d,height:h},tilt_x,tilt_z):{width:w,depth:d,height:h};
                 const neighbors=objects.filter(o=>o.properties.level===currentLevel&&o.properties.furniture_generation.room_id===room.id);
                 const table=neighbors.find(o=>o.type==='table');
                 const tablePose=table?structurePose(table):null;
                 const bed=neighbors.find(o=>o.type.startsWith('household_bed_'));
                 const bedPose=bed?structurePose(bed):null;
                 const score=p=>{
-                    let value=edgeDistance(p);
+                    let value=fall?Math.abs(edgeDistance(p)-.8):edgeDistance(p);
                     if(['chair','household_stool'].includes(asset.id)&&tablePose)value=Math.abs(distanceTo(p,tablePose)-.4)+value*.05;
                     if(asset.id==='household_nightstand'&&bedPose) {
                         value=Math.min(...[-1,1].map(side=>Math.hypot(p.x-bedPose.x-side*bedPose.axis.x*(bedPose.width+width)/2+bedPose.normal.x*(bedPose.depth/2-.3),
@@ -328,11 +362,11 @@ export function planBuildingFurniture(source,{buildingId,scope='floor',level=0,r
                     };
                     for(const quarter of (center.rotation!==undefined?[center.rotation/(Math.PI/2)]:[0,1,2,3].sort((a,b)=>orientationScore(a)-orientationScore(b)))) {
                         diagnostics.candidates++;
-                        const angle=quarter*Math.PI/2;
+                        const angle=quarter*Math.PI/2+fallBearing;
                         const p={...center,width,depth,height,axis:{x:Math.cos(angle),z:-Math.sin(angle)},normal:{x:Math.sin(angle),z:Math.cos(angle)}};
                         const footprint=furnitureFootprint(p),keys=footprint.map(c=>key(c.x,c.z));
                         if(keys.some(k=>reserved.has(k)||!roomKeys.has(k)))continue;
-                        if(poses.some(q=>intersects(p,q,.02))||protect.some(q=>intersects(p,q,.3)))continue;
+                        if(poses.some(q=>intersects(p,q,.02))||protect.some(q=>intersects(p,q,.3))||rubble.some(q=>intersects(p,q,.08)))continue;
                         if(windows.some(w=>height>w.sill-.05 && intersects(p,{...w,depth:w.depth+.18},.06)))continue;
                         if(asset.id==='household_toilet') {
                             const front={...p,x:p.x+p.normal.x*(depth/2+.38),z:p.z+p.normal.z*(depth/2+.38),width:.6,depth:.7};
@@ -357,7 +391,7 @@ export function planBuildingFurniture(source,{buildingId,scope='floor',level=0,r
                                     width:w,depth:d,height:h,axis:{x:Math.cos(rotation),z:-Math.sin(rotation)},normal:{x:Math.sin(rotation),z:Math.cos(rotation)},rotation,asset:seat};
                                 const cells=furnitureFootprint(chair);
                                 if(cells.some(c=>reserved.has(key(c.x,c.z))||!roomKeys.has(key(c.x,c.z)))
-                                    ||poses.some(q=>intersects(chair,q,.02))||protect.some(q=>intersects(chair,q,.3)))continue;
+                                    ||poses.some(q=>intersects(chair,q,.02))||protect.some(q=>intersects(chair,q,.3))||rubble.some(q=>intersects(chair,q,.08)))continue;
                                 if(neighbors.some(o=>o.type==='household_cooker'&&intersects(chair,structurePose(o),.8)))continue;
                                 if(![-1,1].every(x=>[-1,1].every(z=>areas.some(a=>Math.abs(a.surfaceHeight-support.surfaceHeight)<.01
                                     &&inside(a,chair.x+x*w/2*chair.axis.x+z*d/2*chair.normal.x,chair.z+x*w/2*chair.axis.z+z*d/2*chair.normal.z)))))continue;
@@ -372,7 +406,8 @@ export function planBuildingFurniture(source,{buildingId,scope='floor',level=0,r
                         const elevation=support.surfaceHeight-Number(groundHeight(tile_x,tile_y));
                         if(!Number.isFinite(elevation)||elevation<0||elevation>10)continue;
                         const object={type:asset.baseType||asset.id,name:asset.label,tile_x,tile_y,properties:{building_id:buildingId,level:currentLevel,
-                            dimensions:{width,depth,height},rotation:angle,offset_x:p.x-tile_x-.5,offset_z:p.z-tile_y-.5,elevation,
+                            dimensions:{width:w,depth:d,height:h},rotation:angle,offset_x:p.x-tile_x-.5,offset_z:p.z-tile_y-.5,elevation,
+                            ...(fall?{tilt_x,tilt_z}:{}),
                             color:asset.color,...(asset.passable?{passable:true,cover_enabled:false}:{}),...(asset.baseType?{visual_asset:asset.id}:{}),
                             ...(asset.container?{contents:[],interactions:['open_container']}:{}),
                             furniture_condition:roomCondition}};
@@ -428,7 +463,7 @@ export function planBuildingFurniture(source,{buildingId,scope='floor',level=0,r
                 ['household_shop_counter','household_cash_register'],['household_workbench','household_vise'],
                 ['household_kitchen_cabinet',roomRole==='dishwashing'?'household_dish_rack':'household_kitchen_set'],['household_cooker','household_pot']
             ]) {
-                const base=local.find(o=>o.type===supportType);
+                const base=local.find(o=>o.type===supportType&&!o.properties.tilt_x&&!o.properties.tilt_z);
                 if(base&&random(`${room.id}:${accessory}`)<keep){const p=structurePose(base);
                     addAccessory(accessory,{...p,rotation:p.angle},Number(base.properties.elevation)+p.height+.012);}
             }

@@ -1,0 +1,25 @@
+{
+  "asset": "megascans_concrete_floor",
+  "sourceUrl": "https://www.fab.com/listings/f4b85cb0-9e15-42b5-997e-604cd09cbcd0",
+  "author": "Quixel Megascans",
+  "license": "Fab Standard License",
+  "metersPerTile": 2,
+  "resolution": "1k",
+  "normalFormat": "OpenGL",
+  "finish": "grey",
+  "sourceNormalFormat": "OpenGL",
+  "maps": {
+    "color": {
+      "file": "color.jpg",
+      "sha256": "a5984734ae84bc981a93ffdc58e37f53cdff4046a359cecaaf667e53cb0230a6"
+    },
+    "normal": {
+      "file": "normal.jpg",
+      "sha256": "17509e2c570bd91f6c03b4593722c59b96affbf8cd956f336c8061bbcd58b899"
+    },
+    "arm": {
+      "file": "arm.jpg",
+      "sha256": "9e2dd0f0d4002abc47dee01621b7825cacdd9b4bc72bf3f3ee42ce6829849f2e"
+    }
+  }
+}

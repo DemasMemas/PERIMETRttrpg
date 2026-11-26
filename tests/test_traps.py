@@ -534,7 +534,8 @@ def test_mine_waits_until_victims_turn_end(trap_game,monkeypatch):
     from app.services.combat import CombatService
     from app.services.traps import trigger
     pair=trap_game;actor=pair['actor_location']
-    CombatService.start_combat(pair['location'].id,pair['lobby'].gm_id,[actor.id],actor.id)
+    CombatService.start_combat(pair['location'].id,pair['lobby'].gm_id,
+        [actor.id, pair['target_location'].id],actor.id)
     state=LocationCombatState.query.filter_by(location_id=actor.location_id).one()
     trap=LocationTrap(location_id=actor.location_id,x=4,y=4,recipe_id='recipe-m7',data={},known_users=[])
     db.session.add(trap);db.session.flush();hits=[]

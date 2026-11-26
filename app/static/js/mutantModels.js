@@ -2,12 +2,25 @@ import * as THREE from 'three';
 import { mountLocationModel } from './locationModelAssets.js';
 
 const BOAR_ASSET={dimensions:[1.05,2.12,1.1],visual:{renderMode:'glb',modelPath:'/static/models/mutants/boar/wild-boar-light.glb'}};
+const ZHMURKA_ASSET = {
+    dimensions: [1.20, 1.89, 1.08],
+    visual: { renderMode: 'glb', modelPath: '/static/models/mutants/zhmurka/zhmurka.glb?v=8', authoredHeight: 1.08 },
+};
+const MATURE_ZHMURKA_TINT = new THREE.Color(.78, .70, .64);
+const mutantAnimations = new WeakMap();
+const MUTANT_ACTIONS = new Set(['paw_strike', 'bite', 'roar', 'pounce_attack', 'finisher', 'hit_reaction']);
 
-function importedBoar(outputColorSpace){
-    const group=new THREE.Group(),placeholder=quadruped('Кабан');
-    group.userData={isCharacter:true,mutantModel:true,labelHeight:1.4};
+function importedMutant(asset, fallbackType, outputColorSpace, { animated = false, mature = false } = {}) {
+    const group = new THREE.Group(), placeholder = quadruped(fallbackType);
+    group.userData = { isCharacter: true, mutantModel: true, labelHeight: 1.4 };
+    if (animated) {
+        group.userData.animatedMutant = true;
+        group.userData.shadowPoseRevision = 0;
+        mutantAnimations.set(group, { collapsed: false, immediate: false, pending: null, idleFade: 0 });
+    }
     group.add(placeholder);
-    mountLocationModel(group,BOAR_ASSET,{width:1.05,depth:2.12,height:1.1},model=>{
+    const [width, depth, height] = asset.dimensions;
+    mountLocationModel(group, asset, { width, depth, height }, model => {
         group.remove(placeholder);
         placeholder.traverse(child=>{child.geometry?.dispose();if(child.material)child.material.dispose();});
         model.traverse(child=>{
@@ -19,12 +32,92 @@ function importedBoar(outputColorSpace){
                 if(material?.map && material.map.colorSpace!==outputColorSpace){
                     material.map.colorSpace=outputColorSpace;material.map.needsUpdate=true;material.needsUpdate=true;
                 }
+                if (mature && material?.isMeshStandardMaterial) {
+                    material.color.multiply(MATURE_ZHMURKA_TINT);
+                    material.normalScale.multiplyScalar(1.38);
+                    material.roughness = Math.min(1, material.roughness * 1.16);
+                }
             }
         });
-        group.add(model);group.userData.importedModelReady=true;
+        group.add(model);
+        if (animated) {
+            const state = mutantAnimations.get(group);
+            state.mixer = new THREE.AnimationMixer(model);
+            state.clips = new Map(model.animations.map(clip => [clip.name, clip]));
+            state.mixer.addEventListener('finished', ({ action }) => {
+                if (action === state.action) state.pending = null;
+            });
+            updateMutantAnimation(group, 0);
+        }
+        group.userData.importedModelReady=true;
         group.dispatchEvent({type:'model-ready'});
     },error=>{group.userData.importedModelError=error.message;});
     return group;
+}
+
+function selectMutantClip(state, name, loop, fade = .10) {
+    const clip = state.clips.get(name);
+    if (!clip) return null;
+    const next = state.mixer.clipAction(clip);
+    if (next === state.action) return next;
+    const previous = state.action;
+    next.reset().setEffectiveWeight(1).setEffectiveTimeScale(1);
+    next.setLoop(loop ? THREE.LoopRepeat : THREE.LoopOnce, loop ? Infinity : 1);
+    next.clampWhenFinished = !loop;
+    next.play();
+    if (previous) {
+        if (fade > 0) next.crossFadeFrom(previous, fade, false);
+        else previous.stop();
+    }
+    state.action = next;
+    return next;
+}
+
+export function setMutantCollapsed(group, collapsed, immediate = false) {
+    const state = mutantAnimations.get(group);
+    if (!state || state.collapsed === collapsed) return;
+    state.collapsed = collapsed;
+    state.immediate = immediate;
+    state.pending = null;
+    if (immediate) updateMutantAnimation(group, 0);
+}
+
+export function playMutantAction(group, name) {
+    const state = mutantAnimations.get(group);
+    if (!state || state.collapsed || !MUTANT_ACTIONS.has(name)) return;
+    if (name === 'hit_reaction' && state.pending && state.pending !== name) return;
+    if (state.action?.getClip().name === name) state.action.reset();
+    state.pending = name;
+}
+
+export function updateMutantAnimation(group, delta, movement = null, jumpProgress = null, nearby = true) {
+    const state = mutantAnimations.get(group);
+    if (!state?.mixer) return;
+    const name = state.collapsed ? 'death'
+        : jumpProgress !== null ? 'jump' : state.pending || movement?.gait || 'idle';
+    const changed = state.action?.getClip().name !== name;
+    if (!changed && name === 'death' && state.action.paused) return;
+    if (name === 'idle' && !changed && state.idleFade <= 0 && !nearby) return;
+    const loop = ['idle', 'walk', 'run'].includes(name);
+    const fade = state.immediate || name === 'jump' ? 0 : .10;
+    if (changed) {
+        state.idleFade = name === 'idle' && state.action ? fade : 0;
+        if (name === 'jump') state.pending = null;
+    }
+    const action = changed ? selectMutantClip(state, name, loop, fade) : state.action;
+    if (!action) return;
+    if (name === 'jump' || state.immediate && state.collapsed) {
+        action.time = action.getClip().duration * (name === 'jump' ? jumpProgress : 1);
+        action.paused = true;
+    } else if (movement?.gait === name) {
+        const stride = name === 'run' ? 1.38 : .76;
+        action.setEffectiveTimeScale(THREE.MathUtils.clamp(movement.speed * action.getClip().duration / stride, .5, 2.75));
+    }
+    state.immediate = false;
+    state.mixer.update(delta);
+    // Дыхание на месте почти не меняет силуэт. Тень обновляется при смене позы.
+    if (changed || name !== 'idle' || state.idleFade > 0) group.userData.shadowPoseRevision++;
+    state.idleFade = Math.max(0, state.idleFade - delta);
 }
 
 export const ALL_MUTANT_TYPES = [
@@ -35,7 +128,7 @@ export const ALL_MUTANT_TYPES = [
 
 export const MODELED_MUTANT_TYPES = [
     'Слепыш', 'Собака', 'Лжепёс', 'Кот', 'Кабан', 'Туша',
-    'Электроворона', 'Одичалый', 'Кровопийца', 'Зомбированный',
+    'Электроворона', 'Одичалый', 'Кровопийца', 'Жмурка', 'Зомбированный',
 ];
 
 function addPart(group, geometry, color, position, scale = null, rotation = null) {
@@ -167,9 +260,13 @@ function humanoid(type) {
     return mergeParts(group);
 }
 
-export function createMutantModel(type, outputColorSpace = THREE.LinearSRGBColorSpace) {
+export function createMutantModel(type, outputColorSpace = THREE.LinearSRGBColorSpace, variant = '') {
+    if (type === 'Жмурка' || type === 'Матерая Жмурка') {
+        const mature = type === 'Матерая Жмурка' || variant === 'Матерая Жмурка';
+        return importedMutant(ZHMURKA_ASSET, 'Кот', outputColorSpace, { animated: true, mature });
+    }
     if (!MODELED_MUTANT_TYPES.includes(type)) return null;
-    if(type==='Кабан')return importedBoar(outputColorSpace);
+    if (type === 'Кабан') return importedMutant(BOAR_ASSET, type, outputColorSpace);
     if (type === 'Электроворона') return crow();
     if (['Кровопийца', 'Зомбированный', 'Одичалый'].includes(type)) return humanoid(type);
     return quadruped(type);

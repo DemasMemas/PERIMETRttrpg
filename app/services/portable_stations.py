@@ -30,6 +30,31 @@ TOOL_WORDS = {
     'recipe-m45':'паяльные инструменты',
 }
 
+STATION_REACH = 3.0
+WORKBENCH_TYPES = {'workbench', 'household_workbench', 'household_sauna_stove'}
+WORKBENCH_NAMES = {'самогонный аппарат', 'печь', 'станок оружейника', 'станок бронника',
+                   'смесительный станок', 'станок электрика'}
+
+
+def station_name(obj):
+    from app.services.crafting import normalized
+    props = obj.properties or {}
+    portable = props.get('portable_station')
+    if portable in PROFILES:
+        return normalized(PROFILES[portable][2])
+    if obj.type in WORKBENCH_TYPES:
+        name = normalized(props.get('craft_workbench') or obj.name)
+        return name if name in WORKBENCH_NAMES else ''
+    return ''
+
+
+def can_reach(actor, obj, max_distance=STATION_REACH):
+    from app.services.location_navigation import level_of, pose
+    if (obj.properties or {}).get('gm_hidden') or level_of(obj) != (actor.floor_level or 0):
+        return False
+    x, y, *_ = pose(obj)
+    return math.hypot(x - actor.pos_x - .5, y - actor.pos_y - .5) <= max_distance + 1e-7
+
 
 def ready(obj):
     from app.services.general_consumable import _available_uses
@@ -38,13 +63,11 @@ def ready(obj):
 
 
 def nearby(character, *, placement=None):
-    from app.services.location_navigation import level_of,pose
     actor=placement or LocationCharacter.query.filter_by(character_id=character.id).order_by(
         LocationCharacter.last_action.desc().nullslast(),LocationCharacter.id.desc()).first()
     if not actor:return []
     return [obj for obj in LocationObject.query.filter_by(location_id=actor.location_id).all()
-        if not (obj.properties or {}).get('gm_hidden') and level_of(obj)==(actor.floor_level or 0)
-        and math.hypot(pose(obj)[0]-actor.pos_x-.5,pose(obj)[1]-actor.pos_y-.5)<=1.5]
+        if can_reach(actor, obj, STATION_REACH if station_name(obj) or (obj.properties or {}).get('portable_station') else 1.5)]
 
 
 def selected(character,recipe,option=0,*,preferred_id=None):
@@ -102,8 +125,12 @@ def consume_for_job(obj, *, can_save_tool_charge=False):
     if key not in {'recipe-m34','recipe-m41'}:
         tool=next((item for item in props.get('station_tools') or [] if _available_uses(item)>0),None)
         if not tool:raise ConflictError('В станке закончились заряды инструмента')
-        if can_save_tool_charge and random.randint(1, 100) <= 50:
-            return {**usage, 'tool_use_saved': True}
+        if can_save_tool_charge:
+            usage['tool_charge_check'] = {'label': 'Сохранение заряда инструмента (успех при 1–50)',
+                'roll': random.randint(1, 100)}
+            usage['tool_charge_check']['success'] = usage['tool_charge_check']['roll'] <= 50
+            if usage['tool_charge_check']['success']:
+                return {**usage, 'tool_use_saved': True}
         tool['uses']=_available_uses(tool)-1
         tool.setdefault('attributes',{})['uses_remaining']=tool['uses']
         obj.properties=props
@@ -143,19 +170,19 @@ def _overlap(left,right):
     return True
 
 
-def _position(location,actor,profile,payload,exclude_id=None):
+def _position(location,actor,dimensions,payload,exclude_id=None):
     from app.services.combat import CombatService
     from app.services.location_navigation import surface,level_of
     from app.services.movement_geometry import WallBox
     x,y,rotation=(payload.get(k) for k in ('x','y','rotation'))
     if any(type(v) not in (int,float) or not math.isfinite(v) for v in (x,y,rotation)):
         raise ValidationError('Выберите точку и угол размещения')
-    if math.hypot(x-actor.pos_x,y-actor.pos_y)>1.5+1e-7:
-        raise ValidationError('Место должно быть рядом с персонажем')
+    if math.hypot(x-actor.pos_x,y-actor.pos_y)>STATION_REACH+1e-7:
+        raise ValidationError('Устройство можно разместить в пределах 3 м от персонажа')
     level=actor.floor_level or 0
     requested_level=payload.get('floor_level',level)
     if type(requested_level) is not int or requested_level!=level:raise ValidationError('Размещать устройство можно только на своём этаже')
-    rotation=rotation%(2*math.pi);w,d,h=profile[3]
+    rotation=rotation%(2*math.pi);w,d=dimensions
     box=WallBox(x+.5,y+.5,w,d,rotation,level)
     objects=[o for o in LocationObject.query.filter_by(location_id=location.id).all() if o.id!=exclude_id]
     for wx,wy in _corners(box):
@@ -182,7 +209,6 @@ def operate(lobby_id,location_id,user_id,payload):
     from app.services.crafting import entries
     from app.services.item_template_lookup import resolve_item_template
     from app.services.magazine import inventory_slot
-    from app.services.location_navigation import level_of,pose
     if not isinstance(payload,dict):raise ValidationError('Неверное действие устройства')
     operation=payload.get('operation');operation_id=payload.get('operation_id')
     if operation not in {'place','move','load','unload'} or not isinstance(operation_id,str) or not 1<=len(operation_id)<=100:
@@ -219,14 +245,14 @@ def operate(lobby_id,location_id,user_id,payload):
         if type(quantity) is not int or quantity<1 or item.get('contents'):raise ValidationError('Нельзя разместить этот экземпляр')
         snapshot=deepcopy(item);snapshot['quantity']=1
         if quantity>1:snapshot['id']=str(uuid4())
-        profile=PROFILES[key];tx,ty,position=_position(location,actor,profile,payload)
+        profile=PROFILES[key];tx,ty,position=_position(location,actor,profile[3][:2],payload)
         parent,index=inventory_slot(data,path)
         if quantity==1:parent.pop(index)
         else:parent[index]['quantity']-=1
         obj=LocationObject(location_id=location_id,name=profile[0],type='station_aeration' if key=='recipe-m34' else 'household_sauna_stove' if key=='recipe-m41' else 'household_workbench',
             tile_x=tx,tile_y=ty,properties={**position,'portable_station':key,'station_item':snapshot,
                 'visual_asset':profile[1],'dimensions':dict(zip(('width','depth','height'),profile[3])),
-                'craft_workbench':profile[2],'aeration_unit':key=='recipe-m34','traversal_category':'blocked',
+                'craft_workbench':profile[2],'aeration_unit':key=='recipe-m34',
                 'interactions':['move']})
         if legacy_distillery:
             obj.name=item['name']
@@ -234,18 +260,22 @@ def operate(lobby_id,location_id,user_id,payload):
         db.session.add(obj)
     else:
         obj=LocationObject.query.filter_by(id=payload.get('object_id'),location_id=location_id).with_for_update().first()
-        key=(obj.properties or {}).get('portable_station') if obj else None
-        if key not in PROFILES or (obj.properties or {}).get('gm_hidden'):raise NotFoundError('Устройство недоступно')
+        if not obj or (obj.properties or {}).get('gm_hidden'):
+            raise NotFoundError('Устройство недоступно')
+        key=(obj.properties or {}).get('portable_station')
+        if key not in PROFILES and (operation!='move' or not station_name(obj)):
+            raise NotFoundError('Устройство недоступно')
         if type(payload.get('object_revision')) is not int or payload['object_revision']!=obj.revision:
             raise ConflictError('Устройство уже переместили')
-        cx,cy,*_=pose(obj)
-        if level_of(obj)!=(actor.floor_level or 0) or math.hypot(cx-actor.pos_x-.5,cy-actor.pos_y-.5)>1.5:
-            raise ValidationError('Подойдите вплотную к устройству на том же этаже')
+        if not can_reach(actor, obj):
+            raise ValidationError('Подойдите к устройству на том же этаже, в пределах 3 м')
         if operation=='move':
-            from app.services.distillery import STATION,occupied
-            if key==STATION and occupied(lobby_id,obj.id):raise ConflictError('Сначала завершите или отмените работу в аппарате')
-            tx,ty,position=_position(location,actor,PROFILES[key],payload,exclude_id=obj.id)
-            obj.tile_x,obj.tile_y=tx,ty;obj.properties={**obj.properties,**position}
+            from app.services.combat import CombatService
+            from app.services.distillery import is_distillery,occupied
+            if is_distillery(obj) and occupied(lobby_id,obj.id):raise ConflictError('Сначала завершите или отмените работу в аппарате')
+            dimensions=CombatService._object_dimensions(obj,axis_aligned=False)
+            tx,ty,position=_position(location,actor,dimensions,payload,exclude_id=obj.id)
+            obj.tile_x,obj.tile_y=tx,ty;obj.properties={**(obj.properties or {}),**position}
         else:
             if key not in TOOL_WORDS:raise ValidationError('Это устройство не требует заправки инструментами')
             props=deepcopy(obj.properties);tools=props.setdefault('station_tools',[])

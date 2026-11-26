@@ -78,7 +78,7 @@ def shotgun_effects(attacker,target,weapon,profile,zone,before,damage):
     if key and damage>0 and before>0 and current.get('current',1)<=0 and trait_count(data,'Чернобыльский пыточник') and C._weapon_class(weapon)=='shotgun' and C._character_condition(target_data)['state'] not in {'dead','critical'}:
         heard=[]
         for other in C._unique_location_characters(LocationCharacter.query.filter_by(location_id=target.location_id).all()):
-            if other.id==attacker.id or not other.character:continue
+            if other.id==attacker.id or not other.character or not C._participates_in_combat_context(other):continue
             listener=other.character.data or {}
             if C._character_condition(listener)['state'] in {'dead','critical'} or facial_profile(listener)['ears']==2 or C._deafness_level(listener)>=90:continue
             check=C._narrative_skill_check(listener,'skills.physical.will')

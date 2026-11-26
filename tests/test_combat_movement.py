@@ -174,6 +174,37 @@ def test_cover_resolves_visible_parts_of_each_zone(vertical_game, kind, width, d
         assert None in analysis['shot_cover']['chest']
 
 
+def test_aim_preview_uses_current_cover_and_does_not_expose_concealed_targets(vertical_game, client, auth_headers):
+    from app.extensions import db
+    from app.models import LocationObject
+
+    pair = vertical_game
+    actor, target = pair['actor_location'], pair['target_location']
+    actor.pos_x, actor.pos_y = 5, 9.2
+    target.pos_x, target.pos_y = 11, 9
+    cover = LocationObject(location_id=actor.location_id, type='wall', tile_x=8, tile_y=10,
+                           properties={'dimensions':{'width':.3, 'depth':2.2, 'height':1.5}})
+    db.session.add(cover)
+    db.session.commit()
+    url = (f"/lobbies/{pair['lobby'].id}/locations/{actor.location_id}/combat/cover/"
+           f"{actor.id}/{target.character_id}")
+    headers = auth_headers(pair['actor_user'])
+
+    preview = client.get(url, headers=headers)
+    assert preview.status_code == 200, preview.json
+    assert preview.json['targetable'] and 'chest' in preview.json['blocked_zones']
+    assert 'head' not in preview.json['blocked_zones']
+    assert client.get(url, headers=auth_headers(pair['target_user'])).status_code == 403
+
+    cover.properties = {'dimensions':{'width':.3, 'depth':2.2, 'height':3}}
+    db.session.commit()
+    assert client.get(url, headers=headers).json['targetable'] is False
+
+    target.stealth = {'total':12, 'enhanced':False, 'revealed':[], 'sound':{}}
+    db.session.commit()
+    assert client.get(url, headers=headers).status_code == 404
+
+
 @pytest.mark.parametrize('mode,cost,penalty', [('drag',2,2), ('rope',1,1), ('shoulder',2,0)])
 def test_body_transport_follows_real_route_and_preserves_body(vertical_game, mode, cost, penalty):
     from app.extensions import db
@@ -188,6 +219,8 @@ def test_body_transport_follows_real_route_and_preserves_body(vertical_game, mod
     change(pair['location'].id, pair['actor_user']['id'], actor.id, target.character_id, mode)
     assert actor.action_points_current == 5 - cost
     assert CombatService._movement_penalty_breakdown(actor.character.data,actor)['body_transport'] == penalty
+    assert actor.character.data_snapshot()['_body_transport'] == {'mode': mode, 'penalty': penalty}
+    assert '_body_transport' not in actor.character.data
     # Повтор того же запроса не списывает цену ещё раз и не создаёт копии тела.
     change(pair['location'].id, pair['actor_user']['id'], actor.id, target.character_id, mode)
     assert actor.action_points_current == 5 - cost
@@ -201,8 +234,37 @@ def test_body_transport_follows_real_route_and_preserves_body(vertical_game, mod
     change(pair['location'].id,pair['actor_user']['id'],actor.id,target.character_id,'stop')
     assert actor.action_points_current == before - (1 if mode == 'rope' else 0)
     assert not state(actor)
+    assert actor.character.data_snapshot()['_body_transport'] is None
     assert not target.character.data['health']['combatMeta'].get('transportedBy')
     assert (target.pos_x,target.pos_y) != (actor.pos_x,actor.pos_y)
+
+
+def test_carried_body_weight_updates_carrier_sheet_over_socket(vertical_game, monkeypatch):
+    from app.extensions import db, socketio
+    from app.services.body_transport import change
+    from app.services.character_events import emit_character_update
+    from app.services.character_merge import clean_snapshot
+    pair = vertical_game
+    actor, target = pair['actor_location'], pair['target_location']
+    target.pos_x, target.pos_y = 1, 3
+    target.character.data = {**target.character.data, 'health': {'current':80,'max':100,
+        'effects':[{'type':'unconsciousness','tick':'manual','source':'test'}]}}
+    db.session.commit()
+    change(pair['location'].id, pair['actor_user']['id'], actor.id, target.character_id, 'drag')
+    initial = actor.character.data_snapshot()['_body_transport']['penalty']
+    target.character.data = {**target.character.data, 'inventory': {'pockets': [
+        {'name':'Тестовый груз','weight':15,'quantity':1}]}}
+    db.session.commit()
+    expected = CombatService._movement_penalty_breakdown(actor.character.data, actor)['body_transport']
+    assert expected > initial
+    events = []
+    monkeypatch.setattr(socketio, 'emit', lambda event, value, **kwargs: events.append((event, value, kwargs)))
+    emit_character_update({'character_id':target.character_id,'updates':{'data':None},'source':'inventory_test'})
+    updates = [value for event, value, _ in events if event == 'character_data_updated']
+    carrier = next(value for value in updates if value['character_id'] == actor.character_id)
+    assert carrier['updates']['data']['_body_transport']['penalty'] == expected
+    assert len(updates) == 2
+    assert '_body_transport' not in clean_snapshot(carrier['updates']['data'])
 
 
 def test_body_transport_rejects_conscious_target_and_forged_save(vertical_game):
@@ -1586,19 +1648,22 @@ def test_cover_class_profiles(cover_class, max_hp, protection):
     assert profile["physical_protection"] == protection
 
 
-def test_damaged_cover_loses_physical_protection_proportionally():
+@pytest.mark.parametrize(('saved', 'expected'), [({}, 40), ({'cover_physical_protection': 65}, 65),
+    ({'cover_base_physical_protection': 80, 'cover_physical_protection': 20}, 80)])
+def test_damaged_cover_uses_configured_protection(saved, expected):
     cover = SimpleNamespace(properties={
         "cover_class": "strong",
         "cover_max_hp": 200,
         "cover_hp": 50,
+        **saved,
     })
 
     profile = CombatService._cover_profile(cover)
 
-    assert profile["physical_protection"] == 10
+    assert profile["physical_protection"] == expected
 
 
-def test_bullet_damage_reduces_cover_hp_and_protection_without_deleting_cover(monkeypatch):
+def test_repeated_bullet_damage_reduces_only_cover_hp(monkeypatch):
     monkeypatch.setattr("app.services.combat.flag_modified", lambda *args: None)
     cover = SimpleNamespace(properties={
         "cover_class": "strong",
@@ -1608,13 +1673,11 @@ def test_bullet_damage_reduces_cover_hp_and_protection_without_deleting_cover(mo
         "cover_physical_protection": 40,
     })
 
-    result = CombatService.apply_cover_damage(cover, 15, "bullet")
-
-    assert result["destroyed"] is False
-    assert result["hp"] == 185
-    assert result["physical_protection"] == 37
-    assert cover.properties["cover_hp"] == 185
-    assert cover.properties["cover_physical_protection"] == 37
+    for hp in (185, 170):
+        result = CombatService.apply_cover_damage(cover, 15, "bullet")
+        assert result["destroyed"] is False
+        assert result["hp"] == cover.properties["cover_hp"] == hp
+        assert result["physical_protection"] == cover.properties["cover_physical_protection"] == 40
 
 
 def test_bullet_damage_leaves_zero_hp_cover_on_map(monkeypatch):
@@ -2308,13 +2371,13 @@ def test_rotated_wall_sweep_uses_local_axes_instead_of_its_aabb(angle):
     assert wall.intersects_sweep(world(0, -1), world(0, 1))
 
 
-@pytest.mark.parametrize('width, allowed', [(.5, False), (.6, True), (.9, True)])
-def test_open_door_uses_actual_circle_clearance_and_same_building(width, allowed):
+@pytest.mark.parametrize('width, has_door, allowed', [(.5, False, False), (.6, False, True), (.6, True, False), (.9, True, True)])
+def test_open_door_uses_actual_circle_clearance_and_same_building(width, has_door, allowed):
     wall = SimpleNamespace(type='wall', tile_x=2, tile_y=2, properties={
         'building_id': 'A', 'dimensions': {'width': 5, 'depth': .2, 'height': 2.4},
     })
     door = SimpleNamespace(type='door', tile_x=2, tile_y=2, properties={
-        'building_id': 'A', 'is_open': True,
+        'building_id': 'A', 'is_open': True, 'has_door': has_door,
         'dimensions': {'width': width, 'depth': .18, 'height': 2},
     })
     location = SimpleNamespace(tiles_data=[])
@@ -2325,6 +2388,34 @@ def test_open_door_uses_actual_circle_clearance_and_same_building(width, allowed
     assert not geometry.can_traverse((2, 1, 0), (2, 3, 0))
     door.properties.update(building_id='A', is_open=False)
     assert not CombatService._movement_wall_geometry(location, [wall, door]).can_traverse((2, 1, 0), (2, 3, 0))
+
+
+def test_open_door_leaf_blocks_sideways_motion_and_provides_cover(monkeypatch):
+    from app.services.cover_geometry import parts, ray_entry
+    location = SimpleNamespace(grid_width=10,grid_height=10,tiles_data=[])
+    door = SimpleNamespace(id=10, type='door', tile_x=4, tile_y=4, properties={
+        'is_open': True, 'dimensions': {'width': 1, 'depth': .18, 'height': 2},
+    })
+    wall = SimpleNamespace(id=11, type='wall', tile_x=4, tile_y=4, properties={
+        'dimensions': {'width': 4, 'depth': .2, 'height': 2.4},
+    })
+    geometry = CombatService._movement_wall_geometry(location, [wall, door])
+    assert geometry.can_traverse((4, 3, 0), (4, 5, 0))
+    assert not geometry.can_traverse((3, 4.5, 0), (5, 4.5, 0))
+    with monkeypatch.context() as patch:
+        patch.setattr(CombatService, '_movement_wall_geometry', staticmethod(lambda *_: geometry))
+        patch.setattr(CombatService, '_build_movement_map', staticmethod(lambda *args, **kw: (set(), {})))
+        route = CombatService._find_movement_path(location, 3, 4.5, 5, 4.5)
+    assert route['distance'] > 2
+    assert all(geometry.can_traverse((*a, 0), (*b, 0)) for a, b in zip(route['path'], route['path'][1:]))
+    leaf, = parts(door, 1, .18, 2, 0, door_host=wall)
+    assert CombatService._is_cover_object(door)
+    assert ray_entry(leaf, (3.5, 1.5, 5), (5.5, 1.5, 5)) is not None
+    assert ray_entry(leaf, (4.5, 1.5, 3.5), (4.5, 1.5, 5.5)) is None
+    door.properties['has_door'] = False
+    assert not CombatService._is_cover_object(door)
+    assert not parts(door, 1, .18, 2, 0, door_host=wall)
+    assert CombatService._movement_wall_geometry(location, [wall, door]).can_traverse((3,4.5,0),(5,4.5,0))
 
 
 def test_embedded_walls_and_climbable_objects_keep_distinct_movement_rules():
@@ -2361,7 +2452,10 @@ def test_pripyat_saved_wall_no_longer_blocks_its_whole_edge_cell(monkeypatch):
     monkeypatch.setattr(CombatService, '_build_movement_map', staticmethod(lambda *args, **kwargs: (geometry.blocked_cells(0, 72, 72), {})))
     route = CombatService._find_movement_path(location, 5, 5, 5, 6)
     assert route and route['cost'] == 1
-    across = CombatService._find_movement_path(location, 5, 5, 6, 5)
+    # Центр (6, 5) занят полотном открытой двери. Соседняя дробная точка за стеной доступна в обход.
+    assert (6, 5) in geometry.blocked_cells(0, 72, 72)
+    assert CombatService._find_movement_path(location, 5, 5, 6, 5) is None
+    across = CombatService._find_movement_path(location, 5, 5, 6.5, 5.5)
     assert across and across['cost'] > 1
     assert all(geometry.can_traverse((*a, 0), (*b, 0)) for a, b in zip(across['path'], across['path'][1:]))
 

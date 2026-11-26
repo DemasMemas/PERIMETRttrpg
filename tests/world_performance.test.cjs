@@ -446,6 +446,12 @@ test('camera drag defers expensive world picking without blocking brush movement
     handlers.pointermove({ clientX: 11, clientY: 20, buttons: 1, altKey: true, shiftKey: false });
     assert.deepEqual(calls, ['raycast', 'brush', 'raycast']);
     assert.equal(context.cameraDragActive, false);
+    calls.length = 0;
+    context.brushActive = false;
+    context.hoverRaycastPending = false;
+    handlers.pointermove({ clientX: 12, clientY: 20, buttons: 0, altKey: false, shiftKey: false });
+    assert.deepEqual(calls,[],'пассивные pointermove объединяются до кадра');
+    assert.equal(context.hoverRaycastPending,true);
 });
 
 test('world distance is horizontal and keeps terrain beyond smaller detail ranges', () => {

@@ -28,11 +28,19 @@ def is_dosimeter(item):
         or str(item.get('name') or '').strip().casefold()=='дозиметр')
 
 
+def battery_duration(item):
+    value=(item.get('attributes') or {}).get('battery_duration_seconds',DOSIMETER_SECONDS)
+    return float(value) if type(value) in {int,float} and math.isfinite(value) and value>0 else DOSIMETER_SECONDS
+
+
 def state(item):
     saved=item.get('deviceState') or {}
-    remaining=saved.get('remaining_seconds',DOSIMETER_SECONDS)
+    duration=battery_duration(item)
+    charge=(item.get('attributes') or {}).get('power',100)
+    if type(charge) not in {int,float} or not math.isfinite(charge):charge=0
+    remaining=saved.get('remaining_seconds',duration*max(0,min(100,charge))/100)
     if type(remaining) not in {int,float} or not math.isfinite(remaining):remaining=0
-    return {'on':saved.get('on') is True,'remaining_seconds':max(0,min(DOSIMETER_SECONDS,remaining))}
+    return {'on':saved.get('on') is True,'remaining_seconds':max(0,min(duration,remaining))}
 
 
 def active(data, *, jammed_by=None):
@@ -65,7 +73,7 @@ def preserve(current,incoming):
         saved=old.get(identity(path,item))
         if saved is None:item.pop('electronicsState',None)
         else:item['electronicsState']=deepcopy(saved)
-        if is_dosimeter(item):item['deviceState']=deepcopy(previous.get(item.get('id'),state({})))
+        if is_dosimeter(item):item['deviceState']=deepcopy(previous.get(item.get('id'),state(item)))
         if (item.get('attributes') or {}).get('isActive'):
             from app.services.artifact_effects import device_block_reason
             if device_block_reason(incoming,item):item['attributes']['isActive']=False

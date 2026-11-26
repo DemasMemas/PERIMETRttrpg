@@ -78,20 +78,23 @@ test('луч, прямой свет и камера тени использую�
     assert.equal(light.decay,-1);
     assert.equal(light.angle, Math.atan(2.5/35));
     assert.equal(renderer.count,1,'Активен один источник');
-    assert.equal(scene.children.filter(node=>node.isSpotLight).length,4,'Места подготовлены заранее');
+    assert.equal(scene.children.filter(node=>node.isSpotLight).length,14,'Места подготовлены заранее');
     const version=material.version;
     renderer.update([],new Map());assert.equal(renderer.count,0);
-    assert.equal(scene.children.filter(node=>node.isSpotLight).length,4,'Выключение не меняет число графических мест');
+    assert.equal(scene.children.filter(node=>node.isSpotLight).length,14,'Выключение не меняет число графических мест');
     assert.equal(material.version,version,'Выключение не пересобирает материал');
     const prepared=[];
     const compile = root => prepared.push(root.children.filter(node=>node.isSpotLight&&node.visible).length);
     await renderer.warm({capabilities:{maxTextures:32},compile},null);
     assert.deepEqual(prepared,[0],'Прогрев не компилирует неиспользуемый прожектор');
     prepared.length=0;
-    const modern = {capabilities:{maxTextures:16},async compileAsync(root){compile(root);}};
+    const uploads = [];
+    const upload = (location, data) => uploads.push({location, first: data[0]});
+    const gl = {uniform2fv: upload, uniform4fv: upload};
+    const modern = {capabilities:{maxTextures:16}, getContext: () => gl, async compileAsync(root){compile(root);}};
     await renderer.warm(modern,null);
     assert.deepEqual(prepared,[4],'Прогревается тот же набор прожекторов, который получит рендерер');
-    assert.ok(scene.children.filter(node=>node.isSpotLight).every(node=>node.visible&&node.intensity===0
+    assert.ok(scene.children.filter(node=>node.isSpotLight).every(node=>node.intensity===0
         &&!node.shadow.autoUpdate&&!node.shadow.needsUpdate),'Выключенные прожекторы не светят и не обновляют тени');
     assert.ok(!scene.children.some(node=>node.userData.portableEmitter&&node.visible));
     renderer.update([{character_id:1,posture:'standing',facing_x:0,facing_y:1,
@@ -109,9 +112,6 @@ test('луч, прямой свет и камера тени использую�
         'Место для тени сохраняется у ХИСа рядом с фонарём');
     renderer.update(actors,models);
     assert.equal(scene.children.filter(node=>node.isSpotLight&&node.visible).length,4);
-    renderer.useSeasonalTerrain();
-    assert.equal(scene.children.filter(node=>node.isSpotLight&&node.visible).length,1,
-        'В зимней сцене 16 текстурных слотов используются только активными фонарями');
     models.get(1).posture='prone';
     model.position.set(4,2,6);
     renderer.updatePositions();
@@ -139,14 +139,49 @@ test('луч, прямой свет и камера тени использую�
     const patrol=Array.from({length:15},(_,i)=>({character_id:i+10,posture:'standing',facing_x:0,facing_y:1,
         portable_lights:[{id:'patrol-'+i,mount:'head',range:20,end_width:5}]}));
     for(const actor of patrol)models.set(actor.character_id,{model});
+    renderer.update(patrol,models);
+    assert.equal(scene.children.filter(node=>node.isSpotLight&&node.intensity>0&&node.castShadow).length,8);
     renderer.update(patrol,models,[{id:'stick',radial:true,range:5,x:1,y:1,z:1},{id:'his',radial:true,range:8,x:2,y:1,z:2}]);
-    assert.deepEqual({...renderer.diagnostics},{lights:17,spots:15,radial:2,overflow:11,shadows:4});
-    assert.equal(shader.uniforms.portableExtraCount.value,11);
+    assert.deepEqual({...renderer.diagnostics},{lights:17,spots:15,radial:2,overflow:9,shadows:8});
+    assert.equal(scene.children.filter(node=>node.isSpotLight&&node.intensity>0&&node.castShadow).length,6);
+    assert.equal(scene.children.filter(node=>node.isPointLight&&node.castShadow).length,2);
+    assert.equal(shader.uniforms.portableExtraCount.value,9);
+    for (const key of ['Position','Direction','Color','Cone']) {
+        assert.equal(shader.uniforms['portableExtra'+key].needsUpdate,true);
+    }
     assert.match(shader.fragmentShader,/extraIndex<portableExtraCount/);
     scene.onBeforeRender(null,scene,camera);
-    assert.equal(shader.uniforms.portableExtraPosition.value[10].w,20);
-    assert.equal(shader.uniforms.portableExtraCone.value[10].x, Math.cos(Math.atan(2.5/20)));
+    const positions = shader.uniforms.portableExtraPosition.value;
+    const cone = shader.uniforms.portableExtraCone.value;
+    assert.equal(positions[8 * 4 + 3], 20);
+    assert.equal(cone[8 * 2], Math.fround(Math.cos(Math.atan(2.5 / 20))));
+    const positionLocation = {}, otherProgram = {}, coneLocation = {};
+    gl.uniform4fv(positionLocation, positions);
+    gl.uniform4fv(positionLocation, positions);
+    gl.uniform4fv(otherProgram, positions);
+    gl.uniform2fv(coneLocation, cone);
+    assert.equal(uploads.length, 3);
+    camera.position.x = 2;
+    camera.updateMatrixWorld();
+    scene.onBeforeRender(null, scene, camera);
+    gl.uniform4fv(positionLocation, positions);
+    gl.uniform4fv(positionLocation, positions);
+    gl.uniform2fv(coneLocation, cone);
+    assert.equal(uploads.length, 4);
+    assert.equal(uploads[3].first, uploads[0].first - 2);
+    gl.uniform4fv(positionLocation, new Float32Array(positions.length));
+    gl.uniform4fv(positionLocation, positions);
+    assert.equal(uploads.length, 6);
     assert.equal(light.intensity,11.5);
+    renderer.useSeasonalTerrain();
+    assert.equal(renderer.diagnostics.shadows,6,'Снег оставляет место для своих текстур');
+    renderer.update(actors,models);
+    assert.equal(shader.uniforms.portableExtraCount.value,0);
+    for (const key of ['Position','Direction','Color','Cone']) {
+        assert.equal(shader.uniforms['portableExtra'+key].needsUpdate,false);
+    }
+    assert.equal(scene.children.filter(node=>node.isSpotLight&&node.visible).length,1,
+        'В зимней сцене 16 текстурных слотов используются только активными фонарями');
 
     const glows = [0, 2, 4, 6, 12.4].map(x=>({id:`glow-${x}`,radial:true,range:1.5,x,y:1,z:1}));
     const focus = new T.Vector3(0, 1, 1);
@@ -164,6 +199,8 @@ test('луч, прямой свет и камера тени использую�
     assert.deepEqual(shadowed(),[2,4,6,12.4],'Перенос тени происходит сразу даже при малом движении камеры');
     assert.equal(scene.children.find(node=>node.isPointLight&&node.position.x===12.4).shadow.needsUpdate,true);
     renderer.dispose();
+    assert.equal(gl.uniform4fv, upload);
+    assert.equal(gl.uniform2fv, upload);
     assert.equal(material.onBeforeCompile,previous);assert.equal(renderer.count,0);
 });
 

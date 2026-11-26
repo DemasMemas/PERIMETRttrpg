@@ -48,6 +48,27 @@ def pay(client, case, auth_headers):
     return response.json
 
 
+def test_stealth_roll_in_combat_uses_posture_bonus(client, case, auth_headers, monkeypatch):
+    actor = db.session.get(LocationCharacter, case['actor'])
+    actor.posture = 'prone'
+    data = deepcopy(actor.character.data)
+    data['skills'].setdefault('other', {})['stealth'] = {'base': 10}
+    actor.character.data = data
+    db.session.commit()
+    monkeypatch.setattr('app.services.combat.random.randint', lambda *_: 10)
+
+    result = action(client, case, auth_headers, {
+        'location_character_id': actor.id, 'action_key': 'narrative_action',
+        'action_points': 1, 'narrative_action_name': 'Затаиться',
+        'narrative_roll_required': True, 'narrative_skill_path': 'skills.other.stealth',
+        'narrative_difficulty': 13,
+    })
+    assert result.status_code == 200, result.json
+    check = result.json['narrative_action']['check']
+    assert check['posture_modifier'] == 4
+    assert check['total'] == 14 and check['success'] is True
+
+
 def resume(client, case, auth_headers, *, other=False, **extra):
     return action(client, case, auth_headers, {
         'location_character_id': case['actor'], 'action_key': 'narrative_action',
@@ -180,6 +201,42 @@ def test_unauthorized_resume_and_cancel_cannot_claim_paid_action(client, case, a
                            json={'location_character_id': case['actor'], 'action_id': 'durable-test'})
     assert response.status_code == 403
     assert db.session.get(DeferredCombatAction, 'durable-test').status == 'ready'
+
+
+def test_filter_recharge_spends_twenty_four_points_before_using_either_tablet(client, case, auth_headers):
+    character = db.session.get(LobbyCharacter, case['actor_sheet'])
+    data = deepcopy(character.data)
+    data.setdefault('combat', {})['free_actions'] = 0
+    data.setdefault('skills', {}).setdefault('other', {})['engineering'] = {'base': 11}
+    spent_filter = {'id': 'spent', 'name': 'Фильтр для противогаза', 'category': 'gas_mask_module',
+                    'subcategory': 'filter', 'durability': 0, 'maxDurability': 20}
+    tablets = {'id': 'tablets', 'name': 'Активированный уголь (Таблетка)', 'category': 'consumable', 'quantity': 2}
+    data.setdefault('inventory', {}).update(pockets=[tablets], backpack=[spent_filter])
+    character.data = data
+    db.session.commit()
+    response = action(client, case, auth_headers, {
+        'location_character_id': case['actor'], 'action_key': 'filter_recharge',
+        'item_path': ['inventory', 'backpack', 0], 'attribute_choice': {'id': 'spent'},
+        'pending_action_id': 'durable-test',
+    })
+    assert response.status_code == 200, response.json
+    assert response.json['pending_action_total_points'] == 24
+    for remaining in (22, 17, 12, 7, 2):
+        assert db.session.get(DeferredCombatAction, 'durable-test').remaining_action_points == remaining
+        assert character.data['inventory']['pockets'][0]['quantity'] == 2
+        assert character.data['inventory']['backpack'][0]['durability'] == 0
+        assert resume(client, case, auth_headers).status_code == 409
+        state = pay(client, case, auth_headers)
+    assert state['current_character']['action_points_current'] == 3
+    response = resume(client, case, auth_headers)
+    assert response.status_code == 200, response.json
+    assert response.json['action'] == 'filter_recharge'
+    assert response.json['narrative_action']['charges'] == 20
+    assert character.data['inventory']['pockets'] == []
+    assert character.data['inventory']['backpack'][0]['durability'] == 20
+    entry = next(e for e in character.data['health']['combatMeta']['actionJournal'] if e['id'] == 'durable-test')
+    assert (entry['status'], entry['action_points']) == ('completed', 24)
+    assert resume(client, case, auth_headers).status_code == 409
 
 
 def test_cancel_during_payment_does_not_refund_or_charge_next_turn(client, case, auth_headers):

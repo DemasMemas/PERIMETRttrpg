@@ -27,11 +27,13 @@ test('new and existing storage objects expose container actions even in old save
     const interactionsStart = source.indexOf('const objectInteractions = {');
     const interactionsEnd = source.indexOf('\n};', interactionsStart);
     assert.ok(start >= 0 && end > start && interactionsStart >= 0 && interactionsEnd > interactionsStart);
+    const architecture=fs.readFileSync(path.join(__dirname,'../app/static/js/locationArchitecture.js'),'utf8');
     const context = vm.createContext({ isFireObject: () => false, findLocationAsset });
     vm.runInContext(source.slice(interactionsStart, interactionsEnd + 3), context);
     const stashStart = source.indexOf('const stashHosts =');
     const stashEnd = source.indexOf('function canReachLocationGenerator(', stashStart);
     assert.ok(stashStart >= 0 && stashEnd > stashStart);
+    vm.runInContext(architecture.replaceAll('export ',''),context);
     vm.runInContext(source.slice(stashStart, stashEnd) + source.slice(start, end), context);
     for (const type of ['box', 'military_crate', 'shelf', 'chest',
         ...['nightstand','wardrobe','dresser','wall_shelf','storage_rack','refrigerator','cooker',

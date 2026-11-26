@@ -154,12 +154,21 @@ def apply(actor, data, name):
 
 
 def publish_moves(location_id, moves):
-    from app.extensions import socketio
+    from app.services.combat import CombatService
+    from app.services.location_visibility import emit_location_actor_event, emit_location_combat_state
     from app.services.traps import publish as publish_traps
+    room = f'location_{location_id}'
+    changed = False
     for moved in moves:
         publish_traps(location_id, moved.pop('trap_ids', []))
+        protect_path = moved.pop('stealth_path', False)
+        changed |= moved.pop('stealth_changed', False)
         if not moved.pop('gm_hidden'):
-            socketio.emit('character_moved', {'location_id':location_id, **moved}, room=f'location_{location_id}')
+            emit_location_actor_event('character_moved', {'location_id':location_id, **moved},
+                                      room=room, protect_path=protect_path)
+    if changed:
+        location = CombatService._get_location(location_id)
+        emit_location_combat_state(CombatService.get_state(location_id, location.lobby.gm_id), room=room)
 
 
 def publish(result):

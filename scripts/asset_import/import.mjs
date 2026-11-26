@@ -417,7 +417,7 @@ async function main() {
             icon: { box: '▣', barrel: '◉', fence: '╫' }[asset.baseType],
             color: { box: '#8b6b4f', barrel: '#8a6444', fence: '#8b7458' }[asset.baseType],
             dimensions: asset.dimensions,
-            visual: { renderMode: 'glb', modelPath: meta.output,
+            visual: { renderMode: 'glb', modelPath: meta.output, encodeSRGBOutput: true,
                 ...(asset.shadowExcludedMaterials ? { shadowExcludedMaterials: asset.shadowExcludedMaterials } : {}),
                 pivot: meta.pivot, orientation: meta.orientation, groundClearance: meta.groundClearance,
                 source: meta.sourceUrl, license: meta.license } }));

@@ -24,24 +24,84 @@ test('Рваный профиль остаётся в физических ра�
     assert.equal(D.damagedWall({type:'wall',properties:{dimensions:{height:.8}}}),false);
     assert.equal(D.damagedOpening({type:'floor_opening',properties:{dimensions:{width:.9,depth:3.6},building_generation:{condition:'damaged'}}}),false);
 });
-test('Завалы привязаны к разрушенным стенам, падают на настоящий пол и сохраняются обычными объектами',async()=>{
-    const {H,A}=await modules(),options={minX:2,minZ:2,width:12,depth:12,storeys:3,basements:1,buildingId:'damage',seed:'damage',wealth:'ordinary'};
+
+test('Каждый кусок профнастила и бетона касается пола',async()=>{
+    const D=await load(), T=await import('../app/static/vendor/three-0.162.0/build/three.module.min.js');
+    const source=fs.readFileSync(path.join(__dirname,'../app/static/js/locationSimpleModels.js'),'utf8');
+    const {createCorrugatedPanelGeometry}=await import('data:text/javascript;base64,'+Buffer.from(source).toString('base64'));
+    for(const material of ['metal','masonry']) {
+        const pile=D.createCollapseDebris(T,{width:1.55,depth:.85,height:.4},new T.MeshStandardMaterial(),
+            {material,seed:'grounded'},createCorrugatedPanelGeometry);
+        assert.ok(pile.children.length>=3);
+        for(const piece of pile.children) {
+            piece.geometry.computeBoundingBox();
+            assert.ok(Math.abs(piece.position.y+piece.geometry.boundingBox.min.y)<1e-6);
+            assert.ok(piece.geometry.boundingBox.max.y>.012);
+        }
+    }
+});
+test('Обломки стен, пола и крыши опираются на уцелевшие перекрытия',async()=>{
+    const {H,A}=await modules(),options={minX:2,minZ:2,width:14,depth:14,storeys:3,
+        roofType:'gable',buildingId:'damage',seed:'damage',wealth:'ordinary'};
     for(const condition of ['intact','worn','damaged','ruins']){
         const plan=H.planBuildingShell({...options,condition});assert.equal(plan.error,undefined);
+        assert.ok(plan.objects.filter(o=>o.type==='window').every(o=>typeof o.properties.has_glass==='boolean'));
         const debris=plan.objects.filter(o=>o.properties.structural_debris);
-        if(['intact','worn'].includes(condition)){assert.equal(debris.length,0);continue;}
+        if (['intact','worn'].includes(condition)) {
+            assert.equal(debris.length,0);
+            assert.equal(plan.objects.filter(o => o.type==='floor_opening').length,0);
+            assert.equal(plan.objects.filter(o => o.type==='roof').length,
+                H.planBuildingShell(options).objects.filter(o => o.type==='roof').length);
+            continue;
+        }
         assert.ok(debris.length>0&&debris.length<=48);
+        for (const type of ['wall','floor','roof']) assert.ok(debris.some(o=>o.properties.structural_debris.source===type),type);
+        assert.ok(debris.some(o=>o.properties.structural_debris.source==='floor'
+            && o.properties.level===o.properties.structural_debris.source_level));
+        if (condition==='damaged') assert.ok(plan.objects.some(o=>o.properties.roof_section?.fragment));
         for(const o of debris){
             assert.equal(o.type,'household_rubble');assert.equal(o.properties.passable,true);
+            assert.equal(o.properties.cover_enabled,false);assert.equal(o.properties.blocks_vision,false);
             const p=A.structurePose(o),level=A.structureLevel(o),source=o.properties.structural_debris;
+            assert.equal(source.profile,'collapse');
+            assert.ok(!/megascans|fab|low/i.test(o.name));
+            if (source.source==='roof') assert.equal(source.material,'metal');
             assert.ok(level<=source.source_level);
-            assert.ok(Math.hypot(p.x-source.source_x,p.z-source.source_z)<.5);
+            const distance=Math.hypot(p.x-source.source_x,p.z-source.source_z);
+            if (source.source==='wall') assert.ok(distance<.92);
+            else if (source.source==='roof' || level<source.source_level) assert.ok(distance<1e-8);
+            else assert.ok(distance>1 && distance<1.5);
             const supported=plan.objects.filter(f=>f.type==='floor'&&A.structureLevel(f)===level).some(f=>{
                 const q=A.floorVisualPose(f,plan.objects),dx=p.x-q.x,dz=p.z-q.z;
-                return A.floorSlabParts(f,plan.objects).some(r=>Math.abs(dx-r.x)<=r.width/2&&Math.abs(dz-r.z)<=r.depth/2);
+                return A.floorSlabParts(f,plan.objects).some(r=>A.floorPartContains(r,dx,dz));
             });assert.ok(supported,'Завал не висит над проёмом');
         }
+        assert.ok(plan.objects.filter(o=>o.type==='floor').every(o=>o.properties.surface_state!=='chipped'));
         assert.deepEqual(plan,H.planBuildingShell({...options,condition}));
+        for (const opening of plan.objects.filter(o=>o.properties.follows_slab_breach)) {
+            const p = A.structurePose(opening);
+            const floor = plan.objects.find(o=>o.type==='floor' && o.properties.level===opening.properties.level
+                && o.properties.surface_state==='breached' && A.structurePose(o).x===p.x && A.structurePose(o).z===p.z);
+            assert.ok(floor, 'Спуск расположен в центре рваного пролома');
+            const parts = A.floorSlabParts(floor,plan.objects);
+            assert.ok(parts.some(r=>A.floorPartContains(r,.92,0)) && !parts.some(r=>A.floorPartContains(r,0,0)));
+        }
+    }
+});
+
+test('Стены, перегородки, полы и крыша принимают раздельные материалы',async()=>{
+    const {H,I}=await modules();
+    const materials={wall:'megascans_concrete_industrial',partition:'megascans_worn_wooden_planks',
+        floor:'megascans_concrete_floor',roof:'megascans_corrugated_metal'};
+    const plan=H.planBuildingShell({minX:2,minZ:2,width:12,depth:12,storeys:2,roofType:'gable',
+        buildingId:'finishes',condition:'worn',materials});
+    const layout=I.planBuildingInterior(plan.objects,{buildingId:'finishes',level:0});
+    assert.ok(layout.objects.some(o=>o.type==='wall'));
+    for(const o of [...plan.objects,...layout.objects]) {
+        const type = o.properties.stairwell || o.type==='wall' && o.properties.layout_generation ? 'partition' : o.type;
+        if (!materials[type]) continue;
+        assert.equal(o.properties.surface_material,materials[type]);
+        assert.equal(o.properties.surface_state,'worn');
     }
 });
 

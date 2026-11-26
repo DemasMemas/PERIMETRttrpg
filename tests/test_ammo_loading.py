@@ -6,7 +6,34 @@ from app.extensions import db
 from app.models import DeferredCombatAction, LocationCombatState
 from app.services.ammo_loading import load_ammunition, loading_bindings
 from app.services.exceptions import ValidationError
-from test_magazine_installation import case, pay
+from test_magazine_installation import case, end_target_turn
+
+
+def test_legacy_shooting_knife_loads_one_sp4_and_keeps_a_separate_melee_profile(app):
+    from app.services.combat import CombatService
+    from app.services.magazine import _attributes
+
+    knife = {'name': 'Нож стреляющий', 'category': 'melee_weapon', 'attributes': {'damage': 50, 'allowed_attacks': []}}
+    data = {'weapons': [knife], 'inventory': {'pockets': [
+        {'id': 'rounds', 'name': 'СП-4', 'category': 'ammo', 'quantity': 3, 'attributes': {'caliber': 'СП-4'}},
+    ]}}
+    assert _attributes(knife)['magazine_size'] == 1
+    assert CombatService._weapon_damage_profile(knife)['damage'] == 95
+    assert CombatService._weapon_damage_profile(knife, 'Колющий')['damage'] == 62.5
+    payload = {'weapon_index': 0, 'source_path': ['inventory', 'pockets', 0], 'quantity': 1}
+    result = load_ammunition(data, payload, combat=False)
+    assert result['ammo'] == 1
+    assert len(knife['fixedAmmo']) == 1 and data['inventory']['pockets'][0]['quantity'] == 2
+
+
+def test_fixed_launcher_accepts_canonical_underbarrel_projectile_from_inventory(app):
+    launcher = {'name': 'Шпиц-6', 'attributes': {'fixedMagazine': True, 'magazine_size': 6, 'caliber': 'ВОГ-25'}}
+    projectile = {'name': 'Подствольная граната Вог-25', 'category': 'grenade', 'quantity': 2}
+    data = {'weapons': [launcher], 'inventory': {'pockets': [projectile]}}
+    result = load_ammunition(data, {'weapon_index': 0, 'source_path': ['inventory', 'pockets', 0], 'quantity': 1}, combat=False)
+    assert result['ammo'] == 1
+    assert launcher['fixedAmmo'][0]['name'] == projectile['name']
+    assert projectile['quantity'] == 1
 
 
 @pytest.mark.parametrize('level,extra,quantity,allowed',[
@@ -70,12 +97,19 @@ def target(data, case):
 
 def test_deferred_ammo_survives_reconnect_and_is_consumed_once(client, loading_case, auth_headers):
     case = loading_case
-    assert start(client, case, auth_headers).status_code == 200
+    started = start(client, case, auth_headers)
+    assert started.status_code == 200, started.json
+    assert started.json['pending_action'] is True
+    assert started.json['state']['current_character']['location_character_id'] == case['target_location'].id
     assert case['actor_character'].data['inventory']['pockets'][0]['quantity'] == 12
     assert case['actor_location'].free_actions_current == 0
-    state = pay(client, case, auth_headers)
+    state = end_target_turn(client, case, auth_headers)
     assert state['current_character']['deferred_action']['server_executable']
     free_actions = case['actor_location'].free_actions_current
+    data = deepcopy(case['actor_character'].data)
+    data['inventory']['pockets'][0]['weight'] = 0.1
+    case['actor_character'].data = data
+    db.session.commit()
     db.session.expire_all()
     response = resume(client, case, auth_headers)
     assert response.status_code == 200, response.json
@@ -90,11 +124,36 @@ def test_deferred_ammo_survives_reconnect_and_is_consumed_once(client, loading_c
     assert db.session.get(DeferredCombatAction, 'ammo-loading').status == 'completed'
 
 
+@pytest.mark.parametrize('remaining_actions,remaining_movement', [(1, 0), (0, 0.5)])
+def test_deferred_ammo_keeps_turn_with_free_action_or_movement(
+    client, loading_case, auth_headers, remaining_actions, remaining_movement,
+):
+    case = loading_case
+    actor = case['actor_location']
+    actor.free_actions_current = 1 + remaining_actions
+    actor.movement_points_current = remaining_movement
+    db.session.commit()
+
+    selection = loading_bindings(case['actor_character'].data, request(case))
+    selection['source_path']['weight'] = 0.1
+    response = start(client, case, auth_headers, selection=selection)
+
+    assert response.status_code == 200, response.json
+    assert response.json['pending_action'] is True
+    current = response.json['state']['current_character']
+    assert current['location_character_id'] == actor.id
+    assert current['action_points_current'] == 0
+    assert current['free_actions_current'] == remaining_actions
+    assert current['movement_points_current'] == remaining_movement
+    assert db.session.get(DeferredCombatAction, 'ammo-loading').status == 'paying'
+    assert case['actor_character'].data['inventory']['pockets'][0]['quantity'] == 12
+
+
 @pytest.mark.parametrize('change', ['source', 'target', 'quantity', 'caliber'])
 def test_changed_loading_selection_cancels_paid_action_without_inventory_loss(client, loading_case, auth_headers, change):
     case = loading_case
     assert start(client, case, auth_headers).status_code == 200
-    pay(client, case, auth_headers)
+    end_target_turn(client, case, auth_headers)
     data = deepcopy(case['actor_character'].data)
     if change == 'source':
         data['inventory']['pockets'][0]['id'] = 'replacement'
@@ -321,7 +380,7 @@ def test_missing_feeder_after_payment_cannot_finish(client, loading_case, auth_h
     case['actor_character'].data = data
     db.session.commit()
     assert start(client, case, auth_headers, quantity=10, feeder_path=['inventory', 'pockets', 1]).status_code == 200
-    pay(client, case, auth_headers)
+    end_target_turn(client, case, auth_headers)
     data = deepcopy(case['actor_character'].data)
     data['inventory']['pockets'].pop()
     case['actor_character'].data = data
@@ -339,7 +398,7 @@ def test_other_player_cannot_charge_or_resume(client, loading_case, auth_headers
     })
     assert response.status_code == 403
     assert start(client, case, auth_headers).status_code == 200
-    pay(client, case, auth_headers)
+    end_target_turn(client, case, auth_headers)
     response = client.post(url, headers=auth_headers(case['target_user']), json={
         'location_character_id': case['actor_location'].id, 'action_key': 'load_ammunition',
         'resume_pending_action_id': 'ammo-loading',

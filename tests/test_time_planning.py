@@ -49,6 +49,42 @@ def test_gm_request_creates_independent_plans_and_owner_sees_only_theirs(client,
         'window_minutes':60}).status_code==403
 
 
+def test_gm_deletes_only_selected_plan_notifies_owner_and_keeps_request(client, plans, auth_headers, monkeypatch):
+    from app.models import TimePlan, TimePlanRequest
+
+    created = create(client, plans, auth_headers).json
+    first, second = created['plans']
+    before_data = deepcopy(plans['target_character'].data)
+    before_time = (plans['lobby'].game_day, plans['lobby'].game_time_minutes)
+    notices = []
+    monkeypatch.setattr('app.services.time_planning.socketio.emit',
+        lambda event, payload, **kwargs: notices.append((event, payload, kwargs)))
+    response = api(client, plans, auth_headers, 'actor_user', 'delete', f"/{first['id']}", {'revision': first['revision']})
+    assert response.status_code == 200, response.json
+    assert response.json == {'deleted': first['id']}
+    assert db.session.get(TimePlan, first['id']) is None
+    assert db.session.get(TimePlan, second['id']) is not None
+    assert db.session.get(TimePlanRequest, created['request_id']) is not None
+    assert plans['target_character'].data == before_data
+    assert (plans['lobby'].game_day, plans['lobby'].game_time_minutes) == before_time
+    assert {entry[2]['room'] for entry in notices} == {
+        f"user_{plans['actor_user']['id']}", f"user_{plans['target_user']['id']}"}
+    assert all(entry[1]['deleted'] is True for entry in notices)
+    assert [entry['id'] for entry in api(client, plans, auth_headers, 'target_user', 'get', '').json['plans']] == [second['id']]
+    assert [entry['id'] for entry in create(client, plans, auth_headers).json['plans']] == [second['id']]
+
+
+def test_delete_plan_checks_gm_and_revision_before_removing(client, plans, auth_headers):
+    from app.models import TimePlan
+
+    first = create(client, plans, auth_headers).json['plans'][0]
+    suffix = f"/{first['id']}"
+    assert api(client, plans, auth_headers, 'target_user', 'delete', suffix, {'revision': first['revision']}).status_code == 403
+    assert api(client, plans, auth_headers, 'actor_user', 'delete', suffix, {'revision': first['revision'] + 1}).status_code == 409
+    assert api(client, plans, auth_headers, 'actor_user', 'delete', suffix, {'revision': True}).status_code == 400
+    assert db.session.get(TimePlan, first['id']) is not None
+
+
 def test_owners_cannot_read_each_others_plans(client,plans,auth_headers,create_user,monkeypatch):
     third=create_user('third-time-owner')
     db.session.add(LobbyParticipant(lobby_id=plans['lobby'].id,user_id=third['id']))

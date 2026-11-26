@@ -16,6 +16,7 @@ export const IMPORTED_LOCATION_ASSETS = Object.freeze([
         "visual": {
             "renderMode": "glb",
             "modelPath": "/static/models/art/art_rusty_barrel.glb",
+            "encodeSRGBOutput": true,
             "pivot": "bottom-center",
             "orientation": 0,
             "groundClearance": 0.008,
@@ -40,6 +41,7 @@ export const IMPORTED_LOCATION_ASSETS = Object.freeze([
         "visual": {
             "renderMode": "glb",
             "modelPath": "/static/models/art/art_wooden_crate.glb",
+            "encodeSRGBOutput": true,
             "pivot": "bottom-center",
             "orientation": 0,
             "groundClearance": 0.008,
@@ -63,6 +65,7 @@ export const IMPORTED_LOCATION_ASSETS = Object.freeze([
         "visual": {
             "renderMode": "glb",
             "modelPath": "/static/models/art/art_chainlink_fence.glb",
+            "encodeSRGBOutput": true,
             "shadowExcludedMaterials": [
                 "modular_chainlink_fence_wire"
             ],

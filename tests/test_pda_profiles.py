@@ -65,7 +65,8 @@ def test_new_holder_cannot_switch_second_profile_or_move_files(account_game):
     path=['inventory','backpack',0]
     selection={'item_path':path,'item_id':'first-pda'}
     snapshot=account_status(target.id,user,selection)
-    assert snapshot['profile']=='decoy' and snapshot['account']['id']==decoy['id']
+    assert snapshot['profile']=='decoy' and snapshot['account'] is None
+    assert snapshot['heartbeat']['status'] == 'detached'
     assert 'profiles' not in snapshot and 'can_bind_profile_owner' not in snapshot
     for operation,payload in [('switch_profile',{'profile':'main'}),
                               ('move_file',{'file_id':'single-book','profile':'decoy'}),

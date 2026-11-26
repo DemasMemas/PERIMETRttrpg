@@ -1145,6 +1145,38 @@ def test_full_restoration_kit_rejects_expired_organ_window(client, pair, auth_he
     assert pair['actor_character'].data['inventory']['backpack'][0]['quantity'] == 1
 
 
+def test_necrosis_surgery_removes_the_status_and_creates_a_standard_amputation(
+        client, pair, auth_headers, monkeypatch):
+    necrosis = {'id': 'necrosis-1', 'type': 'necrosis', 'area': 'leftArm', 'remaining_seconds': 1}
+    effects = [
+        necrosis,
+        {'type': 'tourniquet', 'area': 'leftArm', 'applied_seconds': 4000},
+        {'type': 'necrosis', 'area': 'rightLeg', 'remaining_seconds': 86400},
+    ]
+    _, _, item = install_item(
+        pair, 'Кустарный набор «Айболит»',
+        'Восстанавливает часть тела. Она имеет 1 здоровье. Время использования - 6 ОД.',
+        quantity=2, zones={'leftArm': {'current': 20, 'max': 50}}, effects=effects,
+    )
+    monkeypatch.setattr('app.services.medical_procedure.random.randint', lambda low, high: 4 if high == 6 else high)
+    application = {
+        'kind': 'injury', 'effect': necrosis, 'treatmentMode': 'amputate_necrotic_limb',
+        'actionPoints': 6,
+    }
+    result = apply(client, pair, auth_headers, payload(pair, item, application))
+    assert result.status_code == 200, result.json
+    health = result.json['actor_data']['health']
+    assert health['zones']['leftArm']['current'] == 0
+    assert not any(e['type'] in {'necrosis', 'tourniquet'} and e['area'] == 'leftArm' for e in health['effects'])
+    assert any(e['type'] == 'necrosis' and e['area'] == 'rightLeg' for e in health['effects'])
+    loss = next(e for e in health['effects'] if e['type'] == 'amputation')
+    assert (loss['area'], loss['loss_roll'], loss['loss_extent']) == ('leftArm', 4, 'elbow_or_knee')
+    assert result.json['actor_data']['inventory']['backpack'][0]['quantity'] == 1
+    from app.services.effects import advance_timed_effects
+    advance_timed_effects(health, health['effects'], 1)
+    assert not any(e['type'] == 'death' for e in health['effects'])
+
+
 def test_aybolit_restores_only_knocked_out_limb_to_one(client, pair, auth_headers, monkeypatch):
     zones = {
         'leftArm': {'current': 0, 'max': 50}, 'rightArm': {'current': 20, 'max': 50},

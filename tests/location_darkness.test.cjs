@@ -25,6 +25,17 @@ test('prepared sight rays preserve wall openings and ignore walls on another sto
     assert.equal(lightPathOpen(a,b,[],{walls:[record],fromHeight:3.2,toHeight:3.2}),false);
 });
 
+test('Открытая дверь закрывает обзор сбоку, пустой проём остаётся прозрачным', async () => {
+    const {lightPathOpen}=await import(darknessUrl);
+    const {openDoorLeafPose}=await import(architectureUrl);
+    const opened={...door,properties:{...door.properties,is_open:true}};
+    const pose=openDoorLeafPose(opened,[wall]);
+    const sight={walls:[],doorLeaves:[{pose,bottom:0,top:pose.height}],fromHeight:1.6,toHeight:1.6};
+    assert.equal(lightPathOpen({x:1,z:2.82},{x:4,z:2.82},[],sight),false);
+    assert.equal(lightPathOpen({x:2.5,z:1.5},{x:2.5,z:3.5},[],sight),true);
+    assert.equal(openDoorLeafPose({...opened,properties:{...opened.properties,has_door:false}},[wall]),null);
+});
+
 test('dark cells stay dim until a lamp has a clear path through the wall', async () => {
     const { computeDarknessFactors, lightPathOpen } = await import(darknessUrl);
     const cells = [{ x: 2, z: 3 }];
