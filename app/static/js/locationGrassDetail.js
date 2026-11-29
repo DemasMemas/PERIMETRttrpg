@@ -1,3 +1,57 @@
+const GRASS_REACH = .6;
+const COVER_CHUNK_SIZE = 12;
+
+export function grassFootprintBounds(p) {
+    const reach = p.grassClearance ?? GRASS_REACH;
+    return {
+        rx: (Math.abs(p.axis.x) * p.width + Math.abs(p.normal.x) * p.depth) / 2 + reach,
+        rz: (Math.abs(p.axis.z) * p.width + Math.abs(p.normal.z) * p.depth) / 2 + reach,
+    };
+}
+
+export function grassFootprintDistance(p, x, z) {
+    const dx = x - p.x, dz = z - p.z;
+    const along = Math.abs(dx * p.axis.x + dz * p.axis.z) - p.width / 2;
+    const across = Math.abs(dx * p.normal.x + dz * p.normal.z) - p.depth / 2;
+    return Math.hypot(Math.max(0, along), Math.max(0, across));
+}
+
+export function createGrassCoverQuery(footprints) {
+    const chunks = new Map();
+    const chunk = value => Math.floor(value / COVER_CHUNK_SIZE);
+    function change(p, remove = false) {
+        if (!p) return;
+        const {rx, rz} = grassFootprintBounds(p);
+        for (let z = chunk(p.z - rz); z <= chunk(p.z + rz); z++) {
+            for (let x = chunk(p.x - rx); x <= chunk(p.x + rx); x++) {
+                const key = `${x}:${z}`;
+                let bucket = chunks.get(key);
+                if (remove) {
+                    bucket?.delete(p);
+                    if (bucket?.size === 0) chunks.delete(key);
+                } else {
+                    if (!bucket) chunks.set(key,bucket = new Set());
+                    bucket.add(p);
+                }
+            }
+        }
+    }
+    for (const p of footprints) change(p);
+    function covered(x,z,radius=0) {
+        const bucket = chunks.get(`${chunk(x)}:${chunk(z)}`);
+        if (!bucket) return false;
+        for (const p of bucket) {
+            if (grassFootprintDistance(p,x,z) <= Math.min(radius,p.grassClearance ?? radius)) return true;
+        }
+        return false;
+    }
+    covered.replace = (previous,next) => {
+        change(previous,true);
+        change(next);
+    };
+    return covered;
+}
+
 function hash(x, z, salt = 0) {
     let value = Math.imul(x + 137 + salt, 374761393) ^ Math.imul(z + 211, 668265263);
     value = Math.imul(value ^ (value >>> 13), 1274126177);
@@ -74,7 +128,7 @@ export function grassPlacements(tiles, isCovered = () => false, includeGrass = t
                 if (hash(x, z, 120 + cell) > grassDensity(px, pz)
                     * (understory ? (tiles[z][x].grass_subtype === 'forest' ? 0.45 : 0.9) : 1)) continue;
                 if (understory && tiles[Math.floor(pz)]?.[Math.floor(px)]?.terrain !== 'grass') continue;
-                if (!isCovered(px, pz) && acceptsDetail(tiles, 'grass', px, pz, 180 + cell)) tufts.push({ x: px, z: pz,
+                if (!isCovered(px, pz, understory ? .24 : .32) && acceptsDetail(tiles, 'grass', px, pz, 180 + cell)) tufts.push({ x: px, z: pz,
                     size: understory ? 0.52 + hash(x, z, 220 + cell) * 0.2
                         : 0.58 + hash(x, z, 220 + cell) * 0.24,
                     width: 0.78 + hash(x, z, 260 + cell) * 0.5,
@@ -90,7 +144,7 @@ export function grassPlacements(tiles, isCovered = () => false, includeGrass = t
                 for (let flower = 0; flower < 3; flower++) {
                     const px = centerX + (hash(x, z, 130 + flower) - 0.5) * 0.22;
                     const pz = centerZ + (hash(x, z, 140 + flower) - 0.5) * 0.22;
-                    if (!isCovered(px, pz) && acceptsDetail(tiles, 'grass', px, pz, 190 + flower)) flowers.push({ x: px, z: pz,
+                    if (!isCovered(px, pz, .10) && acceptsDetail(tiles, 'grass', px, pz, 190 + flower)) flowers.push({ x: px, z: pz,
                         size: 0.55 + hash(x, z, 150 + flower) * 0.28,
                         turn: hash(x, z, 160 + flower) * Math.PI * 2 });
                 }
@@ -483,27 +537,35 @@ export function createGrassDetailGroup(THREE, tiles, getHeight, isCovered, useNa
     }
     const settledPebbles = settlePebbles(pebbles, getHeight);
     if (settledPebbles.length) {
-        const mesh = new THREE.InstancedMesh(new THREE.IcosahedronGeometry(0.5, 0),
-            new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 1, flatShading: true }),
-            settledPebbles.length);
-        for (let index = 0; index < settledPebbles.length; index++) {
-            const item = settledPebbles[index];
-            const width = 0.07 + item.size * 0.09;
-            const pebbleHeight = 0.045 + item.size * 0.04;
-            dummy.position.set(item.x, item.groundHeight + pebbleHeight * 0.2, item.z);
-            dummy.rotation.set(0, item.turn, 0);
-            dummy.scale.set(width, pebbleHeight, width * (0.62 + item.size * 0.35));
-            dummy.updateMatrix();
-            mesh.setMatrixAt(index, dummy.matrix);
-            mesh.setColorAt(index, new THREE.Color().setHSL(0.11, 0.08, 0.43 + item.size * 0.12));
+        const geometry = new THREE.IcosahedronGeometry(0.5, 0);
+        const material = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 1, flatShading: true });
+        const chunks = new Map();
+        for (const item of settledPebbles) {
+            const key = `${Math.floor(item.x / 24)},${Math.floor(item.z / 24)}`;
+            if (!chunks.has(key)) chunks.set(key, []);
+            chunks.get(key).push(item);
         }
-        mesh.instanceMatrix.needsUpdate = true;
-        mesh.instanceColor.needsUpdate = true;
-        mesh.frustumCulled = false;
-        mesh.castShadow = false;
-        mesh.receiveShadow = false;
-        mesh.raycast = () => {};
-        group.add(mesh);
+        const color = new THREE.Color();
+        for (const items of chunks.values()) {
+            const mesh = new THREE.InstancedMesh(geometry, material, items.length);
+            for (let index = 0; index < items.length; index++) {
+                const item = items[index];
+                const width = 0.07 + item.size * 0.09;
+                const pebbleHeight = 0.045 + item.size * 0.04;
+                dummy.position.set(item.x, item.groundHeight + pebbleHeight * 0.2, item.z);
+                dummy.rotation.set(0, item.turn, 0);
+                dummy.scale.set(width, pebbleHeight, width * (0.62 + item.size * 0.35));
+                dummy.updateMatrix();
+                mesh.setMatrixAt(index, dummy.matrix);
+                mesh.setColorAt(index, color.setHSL(0.11, 0.08, 0.43 + item.size * 0.12));
+            }
+            mesh.instanceMatrix.needsUpdate = true;
+            mesh.instanceColor.needsUpdate = true;
+            mesh.computeBoundingSphere();
+            mesh.userData.cacheInstanceBindings = true;
+            mesh.raycast = () => {};
+            group.add(mesh);
+        }
     }
     const understoryCount = tufts.filter(tuft => tuft.understory).length;
     group.userData.detailCounts = { tufts: tufts.length,

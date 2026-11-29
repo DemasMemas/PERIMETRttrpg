@@ -223,8 +223,10 @@ export function applyDirectionalLightFieldMaterial(material, texture, field, lev
     }
     const previousCompile = material.onBeforeCompile;
     const previousKey = material.customProgramCacheKey;
+    const fieldLayer = field.levels.findIndex(item => Number(item.id) === Number(level));
+    const fieldBaseY = Number(field.levels[fieldLayer].y);
     material.userData.directionalLightFieldPrototype = { previousCompile, previousKey,
-        batchKey: `${texture.id}:${field.levels.findIndex(item => Number(item.id) === Number(level))}` };
+        batchKey: `${texture.id}:${fieldLayer}`, atlasKey: `${texture.id}`, fieldLayer, fieldBaseY };
     material.customProgramCacheKey = () => `${previousKey ? previousKey.call(material) : ''}:directional-field-v3`;
     material.onBeforeCompile = shader => {
         previousCompile?.(shader);
@@ -238,14 +240,21 @@ export function applyDirectionalLightFieldMaterial(material, texture, field, lev
         shader.uniforms.directionalFieldGrid = { value: [field.columns, field.rows] };
         shader.uniforms.directionalFieldSize = { value: [field.width, field.height] };
         shader.uniforms.directionalFieldSamplesPerMeter = { value: field.samplesPerMeter };
-        shader.uniforms.directionalFieldLevel = { value: field.levels.findIndex(item => Number(item.id) === Number(level)) };
-        shader.uniforms.directionalFieldBaseY = { value: Number(field.levels.find(item => Number(item.id) === Number(level)).y) };
+        shader.uniforms.directionalFieldLevel = { value: fieldLayer };
+        shader.uniforms.directionalFieldBaseY = { value: fieldBaseY };
         shader.uniforms.directionalFieldAtlasColumns = { value: field.atlasColumns };
         shader.uniforms.directionalFieldAtlasRows = { value: field.atlasRows };
         shader.vertexShader = shader.vertexShader
             .replace('#include <common>', `#include <common>
+                #ifdef LOCATION_BATCHED_DIRECTIONAL_FIELD
+                    attribute vec2 locationDirectionalFieldLayer;
+                    varying vec2 vDirectionalFieldLayer;
+                #endif
                 varying vec3 vDirectionalFieldWorldPosition;`)
             .replace(vertexMarker, `
+                #ifdef LOCATION_BATCHED_DIRECTIONAL_FIELD
+                    vDirectionalFieldLayer = locationDirectionalFieldLayer;
+                #endif
                 vec4 directionalFieldPosition = vec4(transformed, 1.0);
                 #ifdef USE_INSTANCING
                     directionalFieldPosition = instanceMatrix * directionalFieldPosition;
@@ -259,13 +268,21 @@ export function applyDirectionalLightFieldMaterial(material, texture, field, lev
                 uniform vec2 directionalFieldGrid;
                 uniform vec2 directionalFieldSize;
                 uniform float directionalFieldSamplesPerMeter;
-                uniform float directionalFieldLevel;
-                uniform float directionalFieldBaseY;
+                #ifdef LOCATION_BATCHED_DIRECTIONAL_FIELD
+                    varying vec2 vDirectionalFieldLayer;
+                    #define DIRECTIONAL_FIELD_LEVEL floor(vDirectionalFieldLayer.x + 0.5)
+                    #define DIRECTIONAL_FIELD_BASE_Y vDirectionalFieldLayer.y
+                #else
+                    uniform float directionalFieldLevel;
+                    uniform float directionalFieldBaseY;
+                    #define DIRECTIONAL_FIELD_LEVEL directionalFieldLevel
+                    #define DIRECTIONAL_FIELD_BASE_Y directionalFieldBaseY
+                #endif
                 uniform float directionalFieldAtlasColumns;
                 uniform float directionalFieldAtlasRows;
                 varying vec3 vDirectionalFieldWorldPosition;
                 vec3 directionalFieldRead(vec2 cell, float heightSlice, float direction) {
-                    float plane = (directionalFieldLevel * ${DIRECTIONAL_FIELD_HEIGHTS.length.toFixed(1)}
+                    float plane = (DIRECTIONAL_FIELD_LEVEL * ${DIRECTIONAL_FIELD_HEIGHTS.length.toFixed(1)}
                         + heightSlice) * 6.0 + direction;
                     vec2 tile = vec2(mod(plane, directionalFieldAtlasColumns),
                         floor(plane / directionalFieldAtlasColumns));
@@ -282,7 +299,7 @@ export function applyDirectionalLightFieldMaterial(material, texture, field, lev
                         vec2(0.0), directionalFieldSize - vec2(0.0001));
                     vec2 cell = clamp(position * directionalFieldSamplesPerMeter - vec2(0.5),
                         vec2(0.0), directionalFieldGrid - vec2(1.0));
-                    float relativeY = vDirectionalFieldWorldPosition.y - directionalFieldBaseY;
+                    float relativeY = vDirectionalFieldWorldPosition.y - DIRECTIONAL_FIELD_BASE_Y;
                     float lower = clamp(floor(relativeY / 1.4), 0.0, 1.0);
                     float blend = clamp((relativeY - lower * 1.4) / 1.4, 0.0, 1.0);
                     vec3 fieldIrradiance = vec3(0.0);

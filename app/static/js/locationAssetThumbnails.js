@@ -38,7 +38,7 @@ const ids = [
     'nature_birch_dead', 'nature_pine_green', 'nature_pine_dry', 'nature_pine_dead', 'nature_tall_grass_green',
     'nature_tall_grass_dry', 'nature_tall_grass_dead', 'nature_bush_green', 'nature_bush_dry', 'nature_bush_dead',
     'ruin_wall_low', 'ruin_wall_high', 'ruin_partition_low', 'ruin_partition_high', 'ruin_masonry_debris',
-    'ruin_wood_debris', 'ruin_wood_opening', 'ruin_masonry_opening', 'art_rusty_barrel', 'art_wooden_crate',
+    'ruin_wood_debris', 'ruin_wood_opening', 'ruin_masonry_opening', 'art_rusty_barrel', null,
     'art_chainlink_fence', 'art_rusty_metal', 'art_aged_wood', 'art_worn_plaster', 'art_dirty_earth',
     'swamp_fern_02_1', 'swamp_fern_02_2', 'swamp_fern_02_3', 'swamp_fern_02_4', 'swamp_dead_tree_trunk_02_1',
     'swamp_tree_stump_02_1', 'swamp_dry_branches_medium_01_1', 'swamp_dry_branches_medium_01_2', 'swamp_dry_branches_medium_01_3', 'swamp_pine_roots_1',
@@ -47,7 +47,7 @@ const ids = [
     'swamp_dead_tree_1', 'swamp_dead_pine_1', 'swamp_water_snag', 'swamp_water_broken_tree', 'art_crow',
     'art_corrugated_iron_wall', 'art_concrete_wall', 'art_concrete_floor', 'art_cracked_concrete_wall', 'art_cracked_concrete_floor',
 ];
-const indices = new Map(ids.map((id, index) => [id, index]));
+const indices = new Map(ids.flatMap((id, index) => id ? [[id, index]] : []));
 
 export function locationAssetThumbnail(id) {
     const index = indices.get(id);

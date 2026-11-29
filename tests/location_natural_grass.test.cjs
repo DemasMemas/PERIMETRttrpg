@@ -157,6 +157,7 @@ test('optimized grass adds one shared instanced model at ground height', async (
             this.instanceMatrix.array.set([sx,0,0,0, 0,sy,0,0, 0,0,sz,0, x,y,z,1], index * 16);
         }
         setColorAt(index, color) { this.color = color.rgb; }
+        updateMatrix() {}
     }
     class Color { setRGB(...rgb) { this.rgb = rgb; } }
     const THREE = { Object3D, InstancedMesh, Color, Sphere: class {}, Vector3: class {} };

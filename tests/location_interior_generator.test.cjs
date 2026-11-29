@@ -88,3 +88,28 @@ test('Новые комнаты отгорожены на всей длине с
     }
     assert.ok(displacedWindows>0);
 });
+
+test('окно у примыкания сдвигается по фасаду вместе со своим рядом',async()=>{
+    const {I,A}=await modules();
+    const make=(type,level,width,depth,height,extra={})=>({type,tile_x:8,tile_y:5,
+        properties:{building_id:'b',level,dimensions:{width,depth,height},...extra}});
+    const walls=[0,1].map(level=>make('wall',level,8,.2,2.4,{exterior_wall:true}));
+    const windows=[0,1].map(level=>make('window',level,1,.14,1,{elevation:1,building_generation:{version:1}}));
+    const branch=make('wall',0,2,.16,2.4,{rotation:Math.PI/2,offset_z:1});
+    assert.ok(I.partitionMeetsWindow(branch,windows[0]));
+    const plan=I.fitGeneratedWindows([...walls,...windows,branch],[windows[0]]);
+    const moved=plan.filter(o=>o.type==='window');
+    assert.equal(moved.length,2);
+    assert.equal(A.structurePose(moved[0]).x,A.structurePose(moved[1]).x);
+    assert.ok(!I.partitionMeetsWindow(branch,moved[0]));
+    assert.ok(moved.every((window,index)=>A.doorOnWall(window,walls[index])));
+});
+
+test('прямой коридор одноэтажного дома доходит до задней стены без узкого закутка',async()=>{
+    const {I,H}=await modules();
+    const source=H.planBuildingShell({minX:2,minZ:2,width:12,depth:8,buildingId:'b',seed:'0'}).objects;
+    const {rooms}=I.planBuildingInterior(source,{buildingId:'b',seed:'0',adjustGeneratedWindows:true});
+    const hall=rooms.find(room=>room.name==='Прихожая и коридор');
+    const rear=hall.cells.filter(cell=>cell.z===9);
+    assert.ok(rear.some(cell=>rear.some(other=>other.x===cell.x+1)));
+});

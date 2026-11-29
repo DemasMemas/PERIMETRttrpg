@@ -25,31 +25,6 @@ export const IMPORTED_LOCATION_ASSETS = Object.freeze([
         }
     },
     {
-        "id": "art_wooden_crate",
-        "label": "Старый деревянный ящик",
-        "baseType": "box",
-        "kind": "structure",
-        "group": "Предметы и ограждения",
-        "artStatus": "reference-only",
-        "icon": "▣",
-        "color": "#8b6b4f",
-        "dimensions": [
-            0.8,
-            0.8,
-            0.7
-        ],
-        "visual": {
-            "renderMode": "glb",
-            "modelPath": "/static/models/art/art_wooden_crate.glb",
-            "encodeSRGBOutput": true,
-            "pivot": "bottom-center",
-            "orientation": 0,
-            "groundClearance": 0.008,
-            "source": "https://polyhaven.com/a/wooden_crate_02",
-            "license": "CC0"
-        }
-    },
-    {
         "id": "art_chainlink_fence",
         "label": "Сетчатый забор",
         "baseType": "fence",

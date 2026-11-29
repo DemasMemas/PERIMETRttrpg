@@ -1403,6 +1403,9 @@ class $87431ee93b037844$export$2489f9981ab0fa82 extends (0, $5Whe3$Pass1) {
                 format: $5Whe3$RGBAFormat
             });
             this.transparencyRenderTargetDWTrue.depthTexture = new $5Whe3$DepthTexture(this.width, this.height, $5Whe3$UnsignedIntType);
+            if (this.reuseTransparencyDepth) {
+                this.transparencyRenderTargetDWFalse.depthTexture = this.transparencyRenderTargetDWTrue.depthTexture;
+            }
             this.depthCopyPass = new (0, $e4ca8dcb0218f846$export$dcd670d73db751f5)(new $5Whe3$ShaderMaterial({
                 uniforms: {
                     depthTexture: {
@@ -1494,11 +1497,13 @@ class $87431ee93b037844$export$2489f9981ab0fa82 extends (0, $5Whe3$Pass1) {
         const passMaterials = this.transparencyPassMaterials ??= new Map();
         let count = 0;
         let nonempty = 0;
+        let firstMaskWritesDepth = false;
         this.scene.traverseVisible((obj)=>{
             if (!obj.material) return;
             const transparent = obj.material.transparent && !obj.userData.treatAsOpaque;
             const withoutDepth = (transparent && !obj.material.depthWrite) || obj.userData.cannotReceiveAO;
             const withDepth = transparent && obj.material.depthWrite;
+            if (withoutDepth && obj.material.depthWrite !== false) firstMaskWritesDepth = true;
             const mask = (withoutDepth ? 1 : 0) | (withDepth ? 2 : 0);
             meshes[count] = obj;
             originals[count] = obj.material;
@@ -1513,11 +1518,19 @@ class $87431ee93b037844$export$2489f9981ab0fa82 extends (0, $5Whe3$Pass1) {
         renderer.setClearColor(new $5Whe3$Color(0, 0, 0), 0);
         this.depthCopyPass.material.uniforms.depthTexture.value = this.depthTexture;
         this.depthCopyPass.material.uniforms.reverseDepthBuffer.value = this.configuration.depthBufferType === (0, $05f6997e4b65da14$export$ed4ee5d1e55474a5).Reverse;
+        const sharedDepth = this.transparencyRenderTargetDWTrue?.depthTexture;
+        const reuseDepth = this.reuseTransparencyDepth && sharedDepth
+            && this.transparencyRenderTargetDWFalse.depthTexture === sharedDepth && !firstMaskWritesDepth;
+        this.transparencyDepthCopies = 0;
         try {
             for (const bit of [1, 2]) {
                 renderer.setRenderTarget(bit === 1 ? this.transparencyRenderTargetDWFalse : this.transparencyRenderTargetDWTrue);
-                renderer.clear(true, true, true);
-                this.depthCopyPass.render(renderer);
+                const copyDepth = bit === 1 || !reuseDepth;
+                renderer.clear(true, copyDepth, true);
+                if (copyDepth) {
+                    this.depthCopyPass.render(renderer);
+                    this.transparencyDepthCopies++;
+                }
                 if (!(nonempty & bit)) continue;
                 // Между подготовкой объектов одного прохода отрисовки нет.
                 // Общий материал стекла или эффекта достаточно синхронизировать один раз.

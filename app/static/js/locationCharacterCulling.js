@@ -1,18 +1,24 @@
 // Только проход основной камеры: игровая/FOV-видимость и тени остаются исходными.
-export function createLocationCharacterCulling(THREE, getEntries) {
+export function createLocationCharacterCulling(THREE, getEntries, {includeMutants = true} = {}) {
     const frustum = new THREE.Frustum();
     const viewProjection = new THREE.Matrix4();
     const sphere = new THREE.Sphere(new THREE.Vector3(), 3.5);
     const hidden = [], visibility = [];
     let drawing = false, originalsDepth = 0, disposed = false, culled = 0;
 
-    function cull(entry) {
+    function intersects(entry, view) {
         const root = entry.model;
-        if (!entry.humanAppearanceModel || !root?.visible) return;
+        const mutant = includeMutants && root?.userData.mutantModel;
+        if (!root || !entry.humanAppearanceModel && !mutant) return true;
         // Запас включает лежачие позы, рюкзаки и вынос оружия/рук за корпус.
         sphere.center.set(0, .9, 0).applyMatrix4(root.matrixWorld);
-        sphere.radius = 3.5 * root.matrixWorld.getMaxScaleOnAxis();
-        if (frustum.intersectsSphere(sphere)) return;
+        sphere.radius = (mutant ? 5 : 3.5) * root.matrixWorld.getMaxScaleOnAxis();
+        return view.intersectsSphere(sphere);
+    }
+
+    function cull(entry) {
+        const root = entry.model;
+        if (!root?.visible || intersects(entry,frustum)) return;
         const index = hidden.length;
         hidden[index] = root;
         visibility[index] = root.visible;
@@ -25,6 +31,11 @@ export function createLocationCharacterCulling(THREE, getEntries) {
     }
 
     return {
+        intersectsShadowPatch(root, view) {
+            const id = root.userData.characterId;
+            const entry = id == null ? null : getEntries()?.get(id);
+            return entry?.model !== root || intersects(entry,view);
+        },
         draw(camera, render) {
             if (disposed || drawing || !camera?.projectionMatrix || !camera.matrixWorldInverse) return render();
             drawing = true;

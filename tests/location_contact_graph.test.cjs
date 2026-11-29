@@ -150,6 +150,35 @@ test('маска берёт прозрачные детали из цветно�
     release();
 });
 
+test('маски используют видимые источники света и исключения AO из цветового прохода', async () => {
+    const {scene,renderer,pass,glass,smoke,exempt,light,snapshots,
+        installContactShadowMaskGraph,assertRestored} = await setup();
+    const lights = [light];
+    const list = {opaque:[{object:exempt}],transparent:[{object:smoke},{object:glass}],transmissive:[]};
+    const release = installContactShadowMaskGraph(pass,() => list,() => lights);
+    const inputTraversal = scene.traverseVisible;
+    let traversals = 0;
+    scene.traverseVisible = function (visit) {
+        traversals++;
+        return inputTraversal.call(this,visit);
+    };
+    renderer.onRender = () => {
+        lights.length = 0;
+        list.opaque.length = list.transparent.length = 0;
+    };
+    try {
+        pass.renderTransparency(renderer);
+        assert.equal(traversals,1,'обход выполняет только проход N8AO');
+        assert.ok(snapshots[0].meshes.some(([name]) => name === exempt.name));
+        assert.ok(snapshots[1].meshes.some(([name]) => name === glass.name));
+        assert.deepEqual(snapshots.map(frame => frame.lights),[['visible light'],['visible light']]);
+        assertRestored();
+    } finally {
+        scene.traverseVisible = inputTraversal;
+        release();
+    }
+});
+
 test('исключение восстанавливает граф и сохраняет новый запрос обновления тени',async()=>{
     const {renderer,pass,installContactShadowMaskGraph,assertRestored}=await setup();
     const original=pass.renderTransparency,release=installContactShadowMaskGraph(pass);

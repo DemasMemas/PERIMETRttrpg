@@ -86,3 +86,49 @@ test('аномалия сохраняет модель и фигурный ма�
     assert.equal(effect.children[0], effect.userData.anomalyVisual);
     assert.ok(effect.children[1].userData.anomalyMarkerSpeed);
 });
+
+test('общий меш аномалий сохраняет геометрию, альфу и невидимые оригиналы', async () => {
+    const THREE = await import('../app/static/js/threeRuntime.js');
+    const context = vm.createContext({ THREE, Math, Float32Array, Uint16Array, Uint32Array });
+    vm.runInContext(source.replace(/^import[^\n]*\n/,'').replaceAll('export ',''),context);
+    const scene = new THREE.Scene();
+    const acid = context.createAnomalyEffect('acid'), other = context.createAnomalyEffect('void', '#145bff');
+    const ghost = context.createAnomalyEffect('fire');
+    ghost.userData.gmHiddenGhost = true;
+    acid.position.set(2,0,2);
+    other.position.set(4,1,4);
+    scene.add(acid,other,ghost);
+    scene.updateMatrixWorld(true);
+    const batches = context.createAnomalyRenderBatches(scene);
+    try {
+        batches.prepare([acid,other,ghost]);
+        const batch = scene.children.find(child=>child.userData.locationAnomalyBatch);
+        const sourceParts = acid.userData.anomalyVisual.children;
+        assert.ok(sourceParts.every(part=>!part.visible));
+        assert.ok(ghost.userData.anomalyVisual.children.every(part=>part.visible));
+        const {position,anomalyPart} = batch.geometry.attributes;
+        const shader = {uniforms:{},vertexShader:'#include <common>\n#include <begin_vertex>',
+            fragmentShader:'#include <common>\n#include <color_fragment>'};
+        batch.material.onBeforeCompile(shader);
+        assert.match(shader.vertexShader,/texelFetch\(anomalyParts/);
+        const rows = shader.uniforms.anomalyParts.value.image.data;
+        const expected = new THREE.Vector3().fromBufferAttribute(sourceParts[0].geometry.attributes.position,0)
+            .applyMatrix4(sourceParts[0].matrixWorld);
+        const actual = new THREE.Vector3().fromBufferAttribute(position,0)
+            .applyMatrix4(new THREE.Matrix4().fromArray(rows,anomalyPart.getX(0)*20));
+        assert.ok(actual.distanceTo(expected)<1e-6);
+        const slot = sourceParts.reduce((n,part)=>n+(part.isInstancedMesh?part.count:1),0);
+        const bubble = other.userData.anomalyVisual.children[0];
+        assert.ok(Math.abs(rows[slot*20+19]-bubble.material.opacity)<1e-6);
+        batches.restore();
+        context.animateAnomalyEffects([acid,other],1300);
+        scene.updateMatrixWorld(true);
+        batches.prepare([acid,other,ghost]);
+        assert.ok(Math.abs(rows[slot*20+19]-bubble.material.opacity)<1e-6);
+        assert.equal(scene.children.filter(child=>child.userData.locationAnomalyBatch).length,1);
+    } finally {
+        batches.dispose();
+        assert.ok(acid.userData.anomalyVisual.children.every(part=>part.visible));
+        assert.ok(!scene.children.some(child=>child.userData.locationAnomalyBatch));
+    }
+});

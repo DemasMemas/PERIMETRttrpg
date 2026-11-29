@@ -89,6 +89,14 @@ export function createBrokenWallGeometry(THREE,width,height,depth,seed,profile) 
     return extruded(THREE,brokenWallOutline(width,height,seed,profile),depth).translate(0,0,-depth/2);
 }
 
+export function createChippedWallCornerGeometry(THREE,width,height,depth,left,right) {
+    const x=width/2,y=height/2;
+    const w=Math.min(.17,width*.18),h=Math.min(.16,height*.19);
+    const points=[[-x,-y],[x,-y],...(right?[[x,y-h],[x-w*.36,y-h*.64],[x-w*.69,y-h*.27],[x-w,y]]:[[x,y]]),
+        ...(left?[[-x+w,y],[-x+w*.58,y-h*.2],[-x+w*.35,y-h*.61],[-x,y-h*1.12]]:[[-x,y]])];
+    return extruded(THREE,points,depth).translate(0,0,-depth/2);
+}
+
 export function createBreachWallParts(THREE, polygons, depth, material) {
     return polygons.map(points=>{
         const geometry=extruded(THREE,points,depth).translate(0,0,-depth/2);

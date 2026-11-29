@@ -11,6 +11,15 @@ SLAB_FRACTURE = (
     (.12, -.34, .19), (.21, -.22, .27), (.29, -.25, .18),
     (.35, -.12, .09), (.38, .015, .015),
 )
+SLAB_FRACTURES = (
+    SLAB_FRACTURE,
+    ((-.43,-.02,-.02),(-.34,-.17,.10),(-.20,-.15,.21),(-.06,-.22,.13),(.04,-.18,.20),
+     (.17,-.14,.11),(.29,-.18,.08),(.42,-.05,-.05)),
+    ((-.28,.09,.09),(-.24,-.24,.21),(-.20,-.35,.32),(-.08,-.31,.41),(.01,-.27,.34),
+     (.15,-.19,.28),(.26,-.13,.16),(.34,-.05,-.05)),
+    ((-.41,-.14,-.14),(-.36,-.31,.02),(-.24,-.36,.08),(-.19,-.25,.19),(-.03,-.32,.20),
+     (.08,-.20,.30),(.15,-.24,.23),(.28,-.08,.30),(.36,.15,.15)),
+)
 WALL_FRACTURE = (
     (0, -.20, .27), (.11, -.23, .23), (.21, -.22, .28),
     (.29, -.29, .25), (.42, -.27, .34), (.51, -.36, .32),
@@ -127,11 +136,13 @@ def opening_has_infill(item):
 
 def slab_breach_contains(item, x, z):
     variant = breach_variant(item)
+    props = value(item, 'properties', {}) or {}
+    outline = SLAB_FRACTURES[abs(int(number(props.get('surface_breach_variant'), 0))) // 4 % len(SLAB_FRACTURES)]
     if variant >= 2:
         x = -x
     if variant % 2:
         z = -z
-    for (a, low, high), (b, next_low, next_high) in zip(SLAB_FRACTURE, SLAB_FRACTURE[1:]):
+    for (a, low, high), (b, next_low, next_high) in zip(outline, outline[1:]):
         if a <= x <= b:
             fraction = (x - a) / (b - a)
             return low + (next_low - low) * fraction < z < high + (next_high - high) * fraction

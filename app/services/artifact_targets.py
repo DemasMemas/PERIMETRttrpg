@@ -39,12 +39,15 @@ def select_electric_target(actor, data, target_id, radius, *, shared_sight=False
     objects = LocationObject.query.filter_by(location_id=actor.location_id).all()
     if distance(actor.location, objects, actor.pos_x, actor.pos_y, actor.floor_level or 0, target) >= radius:
         raise ValidationError(f'Цель должна быть ближе {radius} м')
-    x, y = math.floor(target.pos_x), math.floor(target.pos_y)
+    x, y = math.floor(target.pos_x + .5), math.floor(target.pos_y + .5)
+    level = target.floor_level or 0
     dark_tiles = (actor.location.lighting or {}).get('dark_tiles') or []
     from app.services.artifact_special import has_daylight_vision
     from app.services.portable_lights import illumination
-    in_darkness = (any(tile.get('x') == x and tile.get('z') == y for tile in dark_tiles)
-                   and CombatService._is_dark_at_position(actor.location, x, y, objects=objects)
+    in_darkness = ((level < 0 or any(
+                       tile.get('x') == x and tile.get('z') == y and tile.get('level', 0) == level
+                       for tile in dark_tiles))
+                   and CombatService._is_dark_at_position(actor.location, x, y, level=level, objects=objects)
                    and not illumination(target, objects=objects)['lit'])
 
     def visible_from(observer, observer_data):

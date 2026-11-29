@@ -50,27 +50,47 @@ function bounds(points) {
     return result;
 }
 
-function visitCells(rect, visit) {
+function* cellsIn(rect) {
     const minX = Math.max(0, Math.floor(rect.minX)), maxX = Math.min(columns - 1, Math.floor(rect.maxX));
     const minY = Math.max(0, Math.floor(rect.minY)), maxY = Math.min(rows - 1, Math.floor(rect.maxY));
     for (let y = minY; y <= maxY; y++) {
-        for (let x = minX; x <= maxX; x++) visit(y * columns + x);
+        for (let x = minX; x <= maxX; x++) yield y * columns + x;
     }
 }
 
 function opaque(material) {
     return material?.visible && !material.transparent && material.opacity === 1 && material.depthTest && material.depthWrite
         && material.colorWrite && !material.alphaTest && !material.alphaHash && !material.alphaMap && !material.displacementMap
+        && !material.alphaToCoverage
         && !material.wireframe && !material.clippingPlanes?.length && !material.polygonOffset;
 }
 
-export function createLocationPropOcclusion(THREE, budgetMs = 1.25) {
+export function createLocationPropOcclusion(THREE, budgetMs = 1.25, {sliceGeometry = true, now = () => performance.now()} = {}) {
     const empty = new Set();
     let hidden = empty;
     const cameraWorld = new THREE.Matrix4(), projection = new THREE.Matrix4();
     const viewProjection = new THREE.Matrix4(), meshProjection = new THREE.Matrix4();
     const projected = new THREE.Vector4(), frustum = new THREE.Frustum();
-    let geometryVersion, assetVersion, roofState, cameraLayers, work;
+    const cachedBounds = new WeakMap(), transientBounds = new THREE.Box3();
+    let geometryVersion, assetVersion, roofState, cameraLayers, work, complete = false;
+
+    function getPropBounds(root) {
+        const revision = root.userData.solidTransformRevision;
+        if (!root.userData.cacheRenderInputs || !Number.isFinite(revision)) return transientBounds.setFromObject(root);
+        let saved = cachedBounds.get(root);
+        if (!saved) {
+            saved = {box:new THREE.Box3()};
+            cachedBounds.set(root,saved);
+        }
+        // Поворот камеры меняет экранную проекцию, мировые границы остаются прежними.
+        if (saved.revision !== revision || saved.geometry !== geometryVersion || saved.assets !== assetVersion) {
+            saved.box.setFromObject(root);
+            saved.revision = revision;
+            saved.geometry = geometryVersion;
+            saved.assets = assetVersion;
+        }
+        return saved.box;
+    }
 
     function project(x, y, z, matrix) {
         projected.set(x, y, z, 1).applyMatrix4(matrix);
@@ -96,10 +116,15 @@ export function createLocationPropOcclusion(THREE, budgetMs = 1.25) {
             || winding > 0 && side === THREE.BackSide) return;
         if (winding < 0) points.reverse();
         const face = { points, ...bounds(points) };
-        visitCells(face, index => { (cells[index] ||= []).push(face); });
+        // Горячий путь при проекции граней не требует возобновляемого обхода.
+        const minX = Math.max(0, Math.floor(face.minX)), maxX = Math.min(columns - 1, Math.floor(face.maxX));
+        const minY = Math.max(0, Math.floor(face.minY)), maxY = Math.min(rows - 1, Math.floor(face.maxY));
+        for (let y = minY; y <= maxY; y++) for (let x = minX; x <= maxX; x++) {
+            (cells[y * columns + x] ||= []).push(face);
+        }
     }
 
-    function addCover(root, camera, cells) {
+    function* addCover(root, camera, cells) {
         if (!root.visible) return;
         const boxes = root.userData.occlusionSolidParts;
         if (boxes) {
@@ -111,16 +136,23 @@ export function createLocationPropOcclusion(THREE, budgetMs = 1.25) {
             for (const box of boxes) {
                 const corners = projectBox(box, meshProjection);
                 if (corners) for (const face of boxFaces) addFace(face.map(index => corners[index]), material.side, cells);
+                if (sliceGeometry) yield;
             }
             return;
         }
-        root.traverseVisible(mesh => {
+        const stack = [root];
+        while (stack.length) {
+            const mesh = stack.pop();
+            if (sliceGeometry) yield;
+            if (!mesh.visible) continue;
+            for (let i = mesh.children.length - 1; i >= 0; i--) stack.push(mesh.children[i]);
             if (!mesh.isMesh || !opaque(mesh.material) || !mesh.layers.test(camera.layers)
-                || mesh.matrixWorld.determinant() <= 0 || !frustum.intersectsObject(mesh)) return;
+                || mesh.matrixWorld.determinant() <= 0 || !frustum.intersectsObject(mesh)) continue;
             const geometry = mesh.geometry, positions = geometry.attributes.position, index = geometry.index;
+            if (geometry.attributes.roofWaveOffset) continue;
             const length = index?.count ?? positions?.count ?? 0;
             const start = geometry.drawRange.start, end = Math.min(length, start + geometry.drawRange.count);
-            if (end - start > maxCoverTriangles * 3) return;
+            if (end - start > maxCoverTriangles * 3) continue;
             meshProjection.multiplyMatrices(viewProjection, mesh.matrixWorld);
             const points = new Array(positions?.count ?? 0);
             const vertex = i => {
@@ -131,13 +163,14 @@ export function createLocationPropOcclusion(THREE, budgetMs = 1.25) {
             for (let i = start; i + 2 < end; i += 3) {
                 const a = vertex(i), b = vertex(i + 1), c = vertex(i + 2);
                 if (a && b && c) addFace([a, b, c], mesh.material.side, cells);
+                if (sliceGeometry && (i-start) % 24 === 21) yield;
             }
-        });
+        }
     }
 
-    function isCovered(root, cells) {
+    function* isCovered(root, cells) {
         if (!root.visible) return false;
-        const box = new THREE.Box3().setFromObject(root);
+        const box = getPropBounds(root);
         if (box.isEmpty() || !frustum.intersectsBox(box)) return false;
         const corners = projectBox(box, viewProjection);
         if (!corners) return false;
@@ -147,14 +180,17 @@ export function createLocationPropOcclusion(THREE, budgetMs = 1.25) {
         rect.minY = Math.max(0, rect.minY - padding); rect.maxY = Math.min(rows, rect.maxY + padding);
         if (rect.minX >= rect.maxX || rect.minY >= rect.maxY) return false;
         const faces = new Set();
-        visitCells(rect, index => {
+        let inspected = 0;
+        for (const index of cellsIn(rect)) {
             for (const face of cells[index] || []) {
-                if (faces.size >= maxFacesPerProp) break;
+                if (sliceGeometry && ++inspected % 32 === 0) yield;
                 if (face.maxZ + 4e-6 >= rect.minZ || face.minX >= rect.maxX || face.maxX <= rect.minX
                     || face.minY >= rect.maxY || face.maxY <= rect.minY) continue;
                 faces.add(face);
+                if (faces.size >= maxFacesPerProp) break;
             }
-        });
+            if (faces.size >= maxFacesPerProp) break;
+        }
         let fragments = [[[rect.minX, rect.minY], [rect.maxX, rect.minY], [rect.maxX, rect.maxY], [rect.minX, rect.maxY]]];
         // Предмет пропускается только если всё его экранное окно перекрыто более близкими поверхностями.
         for (const {points} of faces) {
@@ -163,13 +199,42 @@ export function createLocationPropOcclusion(THREE, budgetMs = 1.25) {
             if (!remaining.length) return true;
             if (remaining.length > maxFragments) return false;
             fragments = remaining;
+            if (sliceGeometry) yield;
         }
         return false;
     }
 
     function invalidate() {
         work = null;
+        complete = false;
         hidden = empty;
+    }
+
+    function* collect(camera, roots, roofs, fadedRoots) {
+        const props = [], cover = [], result = new Set(), cells = new Array(columns * rows);
+        for (let i = 0; i < roots.length; i++) {
+            const root = roots[i];
+            if (root.userData.occlusionProp && root.visible) props.push(root);
+            if (sliceGeometry && i % 128 === 127) yield;
+        }
+        if (!props.length) return empty;
+        for (const roof of roofs) if (!fadedRoots?.has(roof)) cover.push(roof);
+        for (let i = 0; i < roots.length; i++) {
+            const root = roots[i], type = root.userData.locationObject?.type;
+            if ((root.userData.occlusionSolidParts || type === 'roof' || type === 'ceiling' || type === 'floor')
+                && !fadedRoots?.has(root)) cover.push(root);
+            if (sliceGeometry && i % 128 === 127) yield;
+        }
+        for (const root of cover) {
+            yield* addCover(root, camera, cells);
+            yield;
+        }
+        for (const root of props) {
+            if (yield* isCovered(root, cells)) result.add(root);
+            yield;
+        }
+        // Частичный расчёт никогда не используется для изменения видимости.
+        return result.size ? result : empty;
     }
 
     return {
@@ -188,29 +253,20 @@ export function createLocationPropOcclusion(THREE, budgetMs = 1.25) {
                 // При повороте показываем полную сцену. Пересчёт начинается после остановки камеры.
                 return hidden;
             }
-            if (work?.done) return hidden;
+            if (complete) return hidden;
+            const deadline = now() + budgetMs;
             if (!work) {
-                const props = roots.filter(root => root.userData.occlusionProp && root.visible);
-                const cover = props.length ? [...roofs, ...roots.filter(root => root.userData.occlusionSolidParts
-                    || ['roof', 'ceiling'].includes(root.userData.locationObject?.type))]
-                    .filter(root => !fadedRoots?.has(root)) : [];
-                work = {cover, props, cellFaces: new Array(columns * rows), coverIndex: 0, propIndex: 0, result: new Set()};
+                work = collect(camera, roots, roofs, fadedRoots);
                 viewProjection.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
                 frustum.setFromProjectionMatrix(viewProjection);
             }
-            const deadline = performance.now() + budgetMs;
-            while (work.coverIndex < work.cover.length && performance.now() < deadline) {
-                addCover(work.cover[work.coverIndex++], camera, work.cellFaces);
-            }
-            if (work.coverIndex === work.cover.length) {
-                while (work.propIndex < work.props.length && performance.now() < deadline) {
-                    const root = work.props[work.propIndex++];
-                    if (isCovered(root, work.cellFaces)) work.result.add(root);
-                }
-                if (work.propIndex === work.props.length) {
-                    hidden = work.result.size ? work.result : empty;
-                    work = {done: true};
-                }
+            while (now() < deadline) {
+                const step = work.next();
+                if (!step.done) continue;
+                hidden = step.value;
+                complete = true;
+                work = null;
+                break;
             }
             return hidden;
         },

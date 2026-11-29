@@ -2524,14 +2524,16 @@ class CombatService:
 
     @staticmethod
     def _is_dark_at_character(location, character, *, objects=None):
-        return CombatService._is_dark_at_position(location, character.pos_x, character.pos_y,objects=objects)
+        return CombatService._is_dark_at_position(location, character.pos_x, character.pos_y,
+                                                 level=getattr(character, 'floor_level', 0) or 0, objects=objects)
 
     @staticmethod
-    def _is_dark_at_position(location, x, y, *, objects=None):
+    def _is_dark_at_position(location, x, y, *, level=0, objects=None):
         return location_is_dark(
             location.lighting, x, y,
             location.lobby.game_time_minutes,
             objects if objects is not None else LocationObject.query.filter_by(location_id=location.id).all(),
+            level=level,
         )
 
     @staticmethod
@@ -15810,7 +15812,8 @@ class CombatService:
                 from app.services.equipment_passives import darkness_modifier
                 from app.services.artifact_jamming import for_actor
                 jammed_by=for_actor(character)
-                darkness = not has_daylight_vision(data) and CombatService._is_dark_at_position(location, impact_x, impact_y)
+                darkness = not has_daylight_vision(data) and CombatService._is_dark_at_position(
+                    location, impact_x, impact_y, level=target_floor_level)
                 if darkness:
                     difficulty -= darkness_modifier(data, 'accuracy_penalty',jammed_by=jammed_by)
                 difficulty += launcher_strength['accuracy_penalty']
@@ -17287,7 +17290,19 @@ class CombatService:
             if portable_profile['blinded']:
                 raise ValidationError('ПНВ ослеплён направленным на вас светом')
             daylight_vision = has_daylight_vision(data)
-            target_in_darkness = not daylight_vision and CombatService._is_dark_at_position(location, facing_target_x, facing_target_y)
+            light_check_level = character.floor_level or 0
+            if blind_position:
+                light_check_level = blind_position['level']
+            elif range_target:
+                light_check_level = range_target.floor_level or 0
+            elif target_object:
+                light_check_level = (target_object.properties or {}).get('level', 0)
+            elif fire_mode == 'area':
+                center_target = min(targets, key=lambda target: math.hypot(
+                    target.pos_x - facing_target_x, target.pos_y - facing_target_y))
+                light_check_level = center_target.floor_level or 0
+            target_in_darkness = facing_target_x is not None and not daylight_vision and CombatService._is_dark_at_position(
+                location, facing_target_x, facing_target_y, level=light_check_level)
             base_shooting_disadvantage = (
                 CombatService._has_roll_disadvantage(
                     data, 'skills.physical.shooting',

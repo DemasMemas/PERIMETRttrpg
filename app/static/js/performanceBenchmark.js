@@ -91,7 +91,7 @@ function addAssetComparison(key) {
     if (builtAssetGroups.has(key)) return;
     builtAssetGroups.add(key);
     const started = performance.now();
-    const artIds = ['art_rusty_barrel', 'art_wooden_crate', 'art_chainlink_fence'];
+    const artIds = ['art_rusty_barrel', 'art_chainlink_fence'];
     for (let index = 0; index < 24; index++) {
         const type = index % 3;
         const x = 15 + (index % 8) * 2.5;

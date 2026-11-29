@@ -65,7 +65,7 @@ import {
     setLocationAssetElevation, setLocationAssetRotation,
     setLocationAssetDimensions, getSelectedLocationEditorAsset, getLocationBuildingIds, getLocationBuildingLevels,
     canRestoreGeneratedLocationFloor, restoreGeneratedLocationFloor, generateLocationFloorInterior, generateLocationFurniture,
-    editLocationInteriorFinishes,
+    editLocationInteriorFinishes, editSelectedLocationWallFinish, editSelectedLocationFloorFinish, editSelectedLocationStairFinish,
     getSelectedLocationFloorFit, fitSelectedLocationFloorToBuilding,
     addFloorAboveSelectedLocationAsset, beginMoveSelectedLocationAsset,
     beginRotateSelectedLocationAsset, beginResizeSelectedLocationAsset, cancelLocationAssetResize,
@@ -853,6 +853,8 @@ window.enterLocation = async function(locationId, { scoutView = null } = {}) {
                     }[tool];
                     renderPlacementSettings();
                     if (tool !== 'select' && !getLocationEditMode()) setLocationEditMode(true);
+                    const hovered = getHoveredTileCoords();
+                    if (hovered) updateHighlightByCoords(hovered.x, hovered.z);
                     refreshLocationFloorMenu();
                 };
                 toolbar.addEventListener('click', event => {
@@ -909,13 +911,23 @@ window.enterLocation = async function(locationId, { scoutView = null } = {}) {
                 toolsRoot.appendChild(assetSection);
                 const buildingTools = document.createElement('div');
                 buildingTools.className = 'location-house-generator location-building-management';
-                buildingTools.innerHTML = '<strong>Изменить существующее здание</strong><p>Выберите здание на карте инструментом «Выбор» или в списке ниже. Затем выберите этаж и нужное действие. Для нового здания используйте кнопку «Нарисовать здание» выше.</p>';
+                buildingTools.innerHTML = '<header class="building-editor-header"><strong>Работа со зданием</strong><small>Выберите дом и этаж. Затем откройте то, что хотите изменить.</small></header>';
                 for (const id of ['loc-structure-building', 'loc-structure-level']) {
                     buildingTools.appendChild(document.getElementById(id).closest('label'));
                 }
-                for (const id of ['loc-generate-interior', 'loc-edit-interior-finishes', 'loc-generate-furniture', 'loc-restore-generated-floor']) {
-                    buildingTools.appendChild(document.getElementById(id));
+                const work=document.createElement('div');work.className='building-work-cards';
+                for (const [id,title,description] of [
+                    ['loc-generate-interior','Планировка','Перегородки, комнаты и проходы'],
+                    ['loc-edit-interior-finishes','Отделка','Стены и пол в комнатах и квартирах'],
+                    ['loc-generate-furniture','Обстановка','Мебель, техника и сантехника'],
+                    ['loc-restore-generated-floor','Восстановить пол','Вернуть изначальное перекрытие'],
+                ]) {
+                    const button=document.getElementById(id);
+                    button.innerHTML='<strong></strong><small></small>';
+                    button.firstElementChild.textContent=title;button.lastElementChild.textContent=description;
+                    work.append(button);
                 }
+                buildingTools.append(work);
                 assetSection.querySelector('.location-house-generator').after(buildingTools);
                 const anomalyControls=document.createElement('details');
                 anomalyControls.className='location-house-generator location-building-anomaly-controls';
@@ -923,8 +935,9 @@ window.enterLocation = async function(locationId, { scoutView = null } = {}) {
                 buildingTools.appendChild(anomalyControls);
                 const floorControls=document.createElement('div');
                 floorControls.id='loc-building-floor-controls';
-                floorControls.style.flexBasis='100%';
-                buildingTools.appendChild(floorControls);
+                const storeys=document.createElement('details');storeys.className='location-building-anomaly-controls';
+                storeys.innerHTML='<summary>Этажи и удаление</summary>';
+                storeys.append(floorControls);buildingTools.append(storeys);
                 assetSection.hidden = !['assets','building'].includes(window.locationEditorTool);
                 assetSection.querySelectorAll('.location-house-generator').forEach(node=>node.hidden=window.locationEditorTool!=='building');
                 const assetTabs = assetSection.querySelector('.location-asset-tabs');
@@ -1249,7 +1262,7 @@ window.enterLocation = async function(locationId, { scoutView = null } = {}) {
                     }
                     openRadiationFromList = false;
                     assetInspector.innerHTML = `
-                        <div class="location-asset-selection-heading"><strong data-asset-name></strong><span data-asset-position></span></div>
+                        <div class="location-asset-selection-heading building-editor-header"><strong data-asset-name></strong><span data-asset-position></span></div>
                         <div class="location-asset-height-control">
                             <label>Высота от земли, м
                                 <input class="form-control" type="number" data-asset-elevation min="0" max="10" step="any">
@@ -1266,9 +1279,9 @@ window.enterLocation = async function(locationId, { scoutView = null } = {}) {
                             <button type="button" data-asset-action="delete">Удалить</button>
                         </div>
                         <div class="location-asset-dimensions" data-selected-size>
-                            <label>Длина X, м <input class="form-control" type="number" data-selected-dimension="width" min="0.005" max="30" step="any"></label>
-                            <label>Ширина Z, м <input class="form-control" type="number" data-selected-dimension="depth" min="0.005" max="30" step="any"></label>
-                            <label>Высота модели, м <input class="form-control" type="number" data-selected-dimension="height" min="0.005" max="20" step="any"></label>
+                            <label>Ширина, м <input class="form-control" type="number" data-selected-dimension="width" min="0.005" max="30" step="any"></label>
+                            <label>Глубина, м <input class="form-control" type="number" data-selected-dimension="depth" min="0.005" max="30" step="any"></label>
+                            <label>Высота, м <input class="form-control" type="number" data-selected-dimension="height" min="0.005" max="20" step="any"></label>
                         </div>
                         <div data-selected-building-fields style="display:none;">
                             <span data-selected-building-label></span>
@@ -1280,16 +1293,30 @@ window.enterLocation = async function(locationId, { scoutView = null } = {}) {
                             <span data-fit-floor-reason hidden></span>
                         </div>
                         <label data-selected-roof-type-field style="display:none;">Крыша <select class="form-control" data-selected-roof-type><option value="gable">Двускатная</option><option value="flat">Плоская</option><option value="none">Без автоматической крыши</option></select></label>
-                        <section data-selected-surface hidden>
-                            <label>Материал поверхности <select class="form-control" data-surface-material></select></label>
+                        <section class="building-wall-action" data-wall-finish-action hidden>
+                            <button class="building-primary-action" type="button">Отделать сторону стены…</button>
+                            <small>Покрас и покрытие по участкам между углами и примыканиями.</small>
+                        </section>
+                        <section class="building-wall-action" data-slab-finish-action hidden>
+                            <button class="building-primary-action" type="button">Отделать участок пола…</button>
+                            <small>Выберите часть плиты на плане, даже если пол уложен вручную.</small>
+                        </section>
+                        <section class="building-wall-action" data-stair-finish-action hidden>
+                            <button class="building-primary-action" type="button">Отделка ступеней…</button>
+                        </section>
+                        <details class="building-inspector-group" data-selected-surface hidden>
+                            <summary>Материал и состояние конструкции</summary>
+                            <label>Основа <select class="form-control" data-surface-material></select></label>
                             <div data-surface-paint hidden>
                                 <label><input type="checkbox" data-surface-tint-enabled> Свой цвет отделки</label>
                                 <label>Цвет <input class="form-control" type="color" data-surface-tint></label>
                             </div>
                             <label>Разрушенность <select class="form-control" data-surface-state></select></label>
                             <small data-surface-breach hidden>Через пролом можно видеть и стрелять. В проломе пола нет опоры.</small>
-                            <div class="location-asset-actions"><button type="button" data-surface-save>Сохранить поверхность</button></div>
-                        </section>
+                            <div class="location-asset-actions">
+                                <button type="button" data-surface-save>Сохранить поверхность</button>
+                            </div>
+                        </details>
                         <details data-roof-section-fields hidden><summary>Параметры секции крыши</summary>
                             <label>Область<select class="form-control" data-roof-scope><option value="body">Корпус и его сопряжения</option><option value="section">Только эта секция</option></select></label>
                             <label>Тип<select class="form-control" data-roof-setting="type"><option value="flat">Плоская</option><option value="shed">Односкатная</option><option value="gable">Двускатная</option></select></label>
@@ -1621,11 +1648,29 @@ window.enterLocation = async function(locationId, { scoutView = null } = {}) {
                     roofTypeInput.parentElement.style.display = selection.selectedCount === 1 && selection.roofType !== undefined ? '' : 'none';
                     if (selection.roofType !== undefined) roofTypeInput.value = selection.roofType;
                     const surfaceFields = assetInspector.querySelector('[data-selected-surface]');
+                    const wallFinishAction=assetInspector.querySelector('[data-wall-finish-action]');
+                    wallFinishAction.hidden=selection.selectedCount!==1||selection.structureType!=='wall';
+                    wallFinishAction.querySelector('button').onclick=editSelectedLocationWallFinish;
+                    const slabFinishAction=assetInspector.querySelector('[data-slab-finish-action]');
+                    slabFinishAction.hidden=selection.selectedCount!==1||selection.structureType!=='floor';
+                    slabFinishAction.querySelector('button').onclick=editSelectedLocationFloorFinish;
+                    const stairFinishAction=assetInspector.querySelector('[data-stair-finish-action]');
+                    stairFinishAction.hidden=selection.selectedCount!==1||selection.structureType!=='stairs';
+                    stairFinishAction.querySelector('button').onclick=editSelectedLocationStairFinish;
+                    if (selection.selectedCount===1&&['wall','floor','stairs'].includes(selection.structureType)) {
+                        const placement=document.createElement('details');placement.className='building-inspector-group';
+                        placement.innerHTML='<summary>Размеры и высота</summary>';
+                        placement.append(assetInspector.querySelector('.location-asset-height-control'),assetInspector.querySelector('[data-selected-size]'));
+                        surfaceFields.before(placement);
+                    }
                     surfaceFields.hidden = selection.selectedCount !== 1 || !selection.surface;
                     if (!surfaceFields.hidden) {
                         const surface = selection.surface;
+                        const stair=selection.structureType==='stairs';
+                        if(stair)surfaceFields.querySelector('summary').textContent='Состояние лестницы';
                         const material = surfaceFields.querySelector('[data-surface-material]');
-                        material.add(new Option(`Исходный · ${surface.original}`, ''));
+                        material.parentElement.hidden=stair;
+                        material.add(new Option(surface.original, ''));
                         for (const {id, label} of surface.options) material.add(new Option(label, id));
                         material.value = surface.material;
                         const paint = surfaceFields.querySelector('[data-surface-paint]');
@@ -1634,7 +1679,7 @@ window.enterLocation = async function(locationId, { scoutView = null } = {}) {
                         const refreshPaint = () => {
                             const option = surface.options.find(entry => entry.id === material.value);
                             const color = option ? option.tintable && option.color : surface.originalTint;
-                            paint.hidden = !color;
+                            paint.hidden = stair||!color;
                             tint.disabled = !tintEnabled.checked;
                             if (!tintEnabled.checked && color) tint.value = color;
                         };
@@ -1653,11 +1698,12 @@ window.enterLocation = async function(locationId, { scoutView = null } = {}) {
                         condition.onchange = refreshBreachHint;
                         refreshBreachHint();
                         const save = surfaceFields.querySelector('[data-surface-save]');
+                        const setSurface = state => setSelectedLocationSurface(material.value, state,
+                            stair?undefined:paint.hidden || !tintEnabled.checked ? null : tint.value);
                         save.onclick = async () => {
                             save.disabled = true;
                             try {
-                                if (await setSelectedLocationSurface(material.value, condition.value,
-                                    paint.hidden || !tintEnabled.checked ? null : tint.value)) {
+                                if (await setSurface(condition.value)) {
                                     showNotification('Поверхность сохранена', 'success');
                                 }
                             } finally { if (save.isConnected) save.disabled = false; }
@@ -1984,7 +2030,7 @@ window.enterLocation = async function(locationId, { scoutView = null } = {}) {
                 };
                 mountEnvironmentEditor();
                 const updateDarknessCount = () => {
-                    environmentSection.querySelector('[data-darkness-count]').textContent = `Клеток: ${darkTilesDraft.length}`;
+                    environmentSection.querySelector('[data-darkness-count]').textContent = `Закрашено на всех этажах: ${darkTilesDraft.length}`;
                 };
                 updateDarknessCount();
                 const darknessRadiusInput = environmentSection.querySelector('[data-darkness-radius]');

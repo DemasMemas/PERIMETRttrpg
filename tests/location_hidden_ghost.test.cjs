@@ -45,7 +45,7 @@ test('hidden decor and structures show only to GM regardless of editor mode', ()
         objectMeshes: [decor], locationObjectMeshes: [structure],
         window: { isGM: true }, firstPersonView: null, editMode: false,
         scene: {}, currentLocationData: {}, pendingFacingSelection: null, characterModels: new Map(),
-        locationPropOcclusion: null, locationCreatureRoster: null, pendingGrenadeMeshes: new Map(),
+        locationPropOcclusion: null, locationRenderBatches: null, locationCreatureRoster: null, pendingGrenadeMeshes: new Map(),
         fogIsActive: () => false, loadFogMemory() {}, syncFogMemoryGhosts() {}, updateFogOverlay() {},
         isFogHiddenObject: () => false, locationObjectFloorVisible: () => true,
         decorDisplayLevel: () => 0, structureLevel: () => 0, structureBuildingId: () => null,

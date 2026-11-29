@@ -3025,6 +3025,33 @@ def get_location_detail(lobby_id, location_id, lobby, participant):
     }), 200
 
 
+@lobbies_bp.route('/<int:lobby_id>/locations/<int:location_id>/tile-light', methods=['GET'])
+@jwt_required()
+@requires_participant
+def get_location_tile_light(lobby_id, location_id, lobby, participant):
+    from app.services.lighting_rules import LIGHT_GEOMETRY_TYPES, LOCATION_DARKNESS_THRESHOLD, location_light_level
+    from app.services.location_lighting import valid_darkness_level
+
+    location = Location.query.get_or_404(location_id)
+    if location.lobby_id != lobby_id or participant.user_id != lobby.gm_id:
+        return jsonify({'error': 'Access denied'}), 403
+    x, z = request.args.get('x', type=int), request.args.get('z', type=int)
+    level = request.args.get('level', '0')
+    try:
+        level = int(level)
+    except ValueError:
+        level = None
+    if not valid_darkness_level(level):
+        return jsonify({'error': 'Некорректный этаж'}), 400
+    if x is None or z is None or not (0 <= x < location.grid_width and 0 <= z < location.grid_height):
+        return jsonify({'error': 'Клетка находится за границей локации'}), 400
+    objects = LocationObject.query.filter_by(location_id=location_id).filter(
+        LocationObject.type.in_(LIGHT_GEOMETRY_TYPES)
+    ).all()
+    light = location_light_level(location.lighting, x, z, lobby.game_time_minutes, objects, level=level)
+    return jsonify({'level': light, 'dark': light < LOCATION_DARKNESS_THRESHOLD})
+
+
 @lobbies_bp.route('/<int:lobby_id>/locations/<int:location_id>/movement-preview', methods=['POST'])
 @jwt_required()
 @requires_participant

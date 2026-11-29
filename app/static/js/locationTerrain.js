@@ -187,6 +187,171 @@ export function isSmoothTerrainTile(tiles, x, z) {
     return false;
 }
 
+export function prepareLocationTerrainShadowPatch(THREE, geometry) {
+    const positions = geometry.attributes.position.array;
+    const elements = geometry.index?.array;
+    const count = elements?.length ?? positions.length / 3;
+    if (count < 12000) return;
+
+    const blockSize = 384;
+    const bounds = new Float32Array(Math.ceil(count / blockSize) * 6);
+    for (let start = 0, block = 0; start < count; start += blockSize, block += 6) {
+        let minX = Infinity, minY = Infinity, minZ = Infinity;
+        let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+        for (let i = start; i < Math.min(count,start+blockSize); i++) {
+            const offset = (elements ? elements[i] : i) * 3;
+            const x = positions[offset], y = positions[offset+1], z = positions[offset+2];
+            minX = Math.min(minX,x); minY = Math.min(minY,y); minZ = Math.min(minZ,z);
+            maxX = Math.max(maxX,x); maxY = Math.max(maxY,y); maxZ = Math.max(maxZ,z);
+        }
+        bounds.set([minX,minY,minZ,maxX,maxY,maxZ],block);
+    }
+    const visibleBounds = new THREE.Box3();
+    const identity = new THREE.Matrix4();
+    const ranges = {starts:new Int32Array(128),counts:new Int32Array(128),count:0};
+    const stride = elements?.BYTES_PER_ELEMENT ?? 1;
+    let subset, index;
+    geometry.userData.drawSunPatch = (root,frustum,draw,multiDraw) => {
+        let used = 0;
+        const maxElements = Math.min(count,49152);
+        const transformed = !root.matrixWorld.equals(identity);
+        let runs = 0, previousEnd = -1;
+        for (let start = 0, block = 0; start < count; start += blockSize, block += 6) {
+            visibleBounds.min.fromArray(bounds,block);
+            visibleBounds.max.fromArray(bounds,block+3);
+            // Границы включают фактический микрорельеф каждой группы треугольников.
+            if (transformed) visibleBounds.applyMatrix4(root.matrixWorld);
+            visibleBounds.expandByScalar(.001);
+            if (!frustum.intersectsBox(visibleBounds)) continue;
+            const end = Math.min(count,start+blockSize);
+            if (start === previousEnd) ranges.counts[runs-1] += end-start;
+            else {
+                if (runs === ranges.starts.length) return draw();
+                ranges.starts[runs] = start*stride;
+                ranges.counts[runs++] = end-start;
+            }
+            previousEnd = end;
+            used += end-start;
+        }
+        if (!used) return;
+        if (multiDraw) {
+            geometry.userData.locationIndexRanges = ranges;
+            ranges.count = runs;
+            try { return draw(); }
+            finally {
+                delete geometry.userData.locationIndexRanges;
+                ranges.count = 0;
+            }
+        }
+        if (used > maxElements) return draw();
+        if (!subset) {
+            subset = new THREE.BufferGeometry();
+            for (const [name, attribute] of Object.entries(geometry.attributes)) subset.setAttribute(name,attribute);
+            index = new THREE.BufferAttribute(new Uint32Array(maxElements),1).setUsage(THREE.DynamicDrawUsage);
+            subset.setIndex(index);
+        }
+        let cursor = 0;
+        for (let run=0;run<runs;run++) {
+            const start = ranges.starts[run]/stride, length = ranges.counts[run];
+            if (elements) index.array.set(elements.subarray(start,start+length),cursor);
+            else for (let i=0;i<length;i++) index.array[cursor+i]=start+i;
+            cursor += length;
+        }
+        subset.boundingSphere = geometry.boundingSphere;
+        subset.setDrawRange(0,used);
+        index.clearUpdateRanges();
+        index.addUpdateRange(0,used);
+        index.needsUpdate = true;
+        root.geometry = subset;
+        try { return draw(); }
+        finally { root.geometry = geometry; }
+    };
+    geometry.addEventListener('dispose', () => {
+        if (!subset) return;
+        // Общие атрибуты остаются во владении основной геометрии.
+        for (const name of Object.keys(subset.attributes)) subset.deleteAttribute(name);
+        subset.dispose();
+        subset = null;
+    });
+}
+
+export function createLocationTerrainHull(THREE, scene, source, tiles) {
+    const width = tiles[0].length;
+    // BoxGeometry: верх рисует отдельная поверхность грунта, низ скрыт от камеры сверху.
+    const sides = [0, 1, 4, 5].flatMap(index => {
+        const {start, count} = source.geometry.groups[index];
+        return Array.from(source.geometry.index.array.subarray(start, start + count));
+    });
+    const geometry = source.geometry.clone();
+    geometry.clearGroups();
+    geometry.setIndex(sides);
+    const mesh = new THREE.InstancedMesh(geometry, source.material[0], source.instanceMatrix.count);
+    mesh.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(source.instanceMatrix.count * 3), 3);
+    mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    mesh.instanceColor.setUsage(THREE.DynamicDrawUsage);
+    mesh.receiveShadow = source.receiveShadow;
+    mesh.layers.mask = source.layers.mask;
+    mesh.matrixAutoUpdate = false;
+    mesh.visible = false;
+    mesh.raycast = () => {};
+    mesh.userData.skipSunShadowScan = true;
+    mesh.userData.locationTerrainSides = true;
+    scene.add(mesh);
+
+    let matrixVersion = -1, colorVersion = -1, drawing = false;
+    const exposed = [];
+
+    function sync() {
+        const matrixChanged = matrixVersion !== source.instanceMatrix.version;
+        if (matrixChanged) {
+            exposed.length = 0;
+            for (const {x, z} of source.userData.tileByInstance) {
+                // Наклонные клетки рисуются отдельно. Сохраняем стороны рядом
+                // с ними, водой и краем карты, где может открыться стенка тайла.
+                if (NEIGHBORS.some(([dx, dz]) => !landTile(tiles, x+dx, z+dz)
+                    || source.terrainTileSlots.get((z+dz)*width+x+dx) < 0)) {
+                    exposed.push(source.terrainTileSlots.get(z*width+x));
+                }
+            }
+            mesh.count = exposed.length;
+            mesh.boundingBox = mesh.boundingSphere = null;
+            matrixVersion = source.instanceMatrix.version;
+        }
+        if (matrixChanged || colorVersion !== source.instanceColor.version) {
+            const matrices = source.instanceMatrix.array, colors = source.instanceColor.array;
+            for (let i = 0; i < exposed.length; i++) {
+                const slot = exposed[i];
+                if (matrixChanged) mesh.instanceMatrix.array.set(matrices.subarray(slot*16, slot*16+16), i*16);
+                mesh.instanceColor.array.set(colors.subarray(slot*3, slot*3+3), i*3);
+            }
+            if (matrixChanged) mesh.instanceMatrix.needsUpdate = true;
+            mesh.instanceColor.needsUpdate = true;
+            colorVersion = source.instanceColor.version;
+        }
+    }
+
+    return {
+        draw(render) {
+            if (!source.visible || drawing) return render();
+            sync();
+            drawing = true;
+            source.visible = false;
+            mesh.visible = mesh.count > 0;
+            try { return render(); }
+            finally { mesh.visible = drawing = false; source.visible = true; }
+        },
+        withOriginals(render) {
+            if (!drawing) return render();
+            const visible = mesh.visible, sourceVisible = source.visible;
+            mesh.visible = false;
+            source.visible = true;
+            try { return render(); }
+            finally { source.visible = sourceVisible; mesh.visible = visible; }
+        },
+        dispose() { scene.remove(mesh); mesh.dispose(); geometry.dispose(); },
+    };
+}
+
 export function waterSurfaceAdjustments(tiles, affected = null) {
     const width = tiles[0]?.length || 0;
     const seen = new Set();
@@ -551,12 +716,14 @@ export function buildSmoothTerrainData(tiles, includeTile = () => true, foundati
 }
 
 // Shared cap builder for the merged surface and temporary local sculpt regions.
-export function buildTerrainSurfaceData(tiles, smoothData, bounds = { minX: 0, minZ: 0, maxX: tiles[0].length - 1, maxZ: tiles.length - 1 }, limitRelief) {
+export function buildTerrainSurfaceData(tiles, smoothData, bounds = { minX: 0, minZ: 0, maxX: tiles[0].length - 1, maxZ: tiles.length - 1 },
+    limitRelief, collectLod = false) {
     const width = tiles[0].length, height = tiles.length;
     const positions = [];
     const normals = [];
     const uvs = [];
     const indices = [];
+    const lodIndices = collectLod ? [] : null;
     const putVertex = (x, y, z, nx, ny, nz, relief) => {
         if (relief) {
             const { sampleHeight, normalStep: step } = relief;
@@ -576,7 +743,9 @@ export function buildTerrainSurfaceData(tiles, smoothData, bounds = { minX: 0, m
         for (let x = bounds.minX; x <= bounds.maxX; x++) {
             if (tiles[z][x].terrain === 'water' || isSmoothTerrainTile(tiles, x, z)) continue;
             const relief = localTerrainRelief(tiles, x, z, false);
-            const subdivisions = relief?.subdivisions ?? 4;
+            // На ровной поверхности те же высота, нормаль и UV получаются
+            // из двух треугольников. Частая сетка нужна только микрорельефу.
+            const subdivisions = relief?.subdivisions ?? 1;
             const first = positions.length / 3;
             // Non-smooth tiles have a constant surface; slopes are copied below.
             const flatHeight = tileHeight(tiles, x, z);
@@ -601,6 +770,19 @@ export function buildTerrainSurfaceData(tiles, smoothData, bounds = { minX: 0, m
                     indices.push(a, d, b, b, d, c);
                 }
             }
+            if (lodIndices) {
+                // Вершины и нормали берём из той же сетки. Границы клетки
+                // остаются на месте, а дальний вид рисует меньше треугольников.
+                const step = Math.max(1, Math.floor(subdivisions / 2));
+                for (let row = 0; row < subdivisions; row += step) {
+                    for (let column = 0; column < subdivisions; column += step) {
+                        const a = first + row * (subdivisions + 1) + column;
+                        const b = a + step;
+                        const d = a + step * (subdivisions + 1);
+                        lodIndices.push(a,d,b,b,d,d+step);
+                    }
+                }
+            }
         }
     }
     if (smoothData) {
@@ -618,6 +800,7 @@ export function buildTerrainSurfaceData(tiles, smoothData, bounds = { minX: 0, m
                 const [p, n] = [smoothData.positions, smoothData.normals];
                 putVertex(p[source], p[source + 1], p[source + 2], n[source], n[source + 1], n[source + 2], relief);
             }
+            lodIndices?.push(first, first + 1, first + 2);
             if (!relief || relief.subdivisions <= 4) indices.push(first, first + 1, first + 2);
             else {
                 const midpoint = (a, b) => {
@@ -632,5 +815,5 @@ export function buildTerrainSurfaceData(tiles, smoothData, bounds = { minX: 0, m
             }
         }
     }
-    return { positions, normals, uvs, indices };
+    return { positions, normals, uvs, indices, lodIndices };
 }

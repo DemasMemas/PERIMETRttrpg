@@ -9,7 +9,7 @@ function variation(index, salt) {
     return value - Math.floor(value);
 }
 
-function createTuft(THREE, kind, form, material) {
+function createTuft(THREE, kind, form, material, detail = 0) {
     const positions = [], colors = [], indices = [];
     const vertex = (x, y, z, color, shade) => {
         const index = positions.length / 3;
@@ -21,7 +21,8 @@ function createTuft(THREE, kind, form, material) {
     const roots = Array.from({ length: 8 }, (_, index) => [
         (variation(index, 1) - .5) * .31, (variation(index, 2) - .5) * .22,
     ]);
-    for (let i = 0; i < form.blades; i++) {
+    const stride = [1, 2, 4][detail];
+    for (let i = 0; i < form.blades; i += stride) {
         const [x, z] = roots[i % roots.length];
         const angle = variation(i, 3) * Math.PI * 2;
         const dx = Math.cos(angle), dz = Math.sin(angle);
@@ -37,11 +38,17 @@ function createTuft(THREE, kind, form, material) {
                 vertex(cx + dz * halfWidth, y, cz - dx * halfWidth, form.color, light * .96)];
         };
         const base = section(0, 0, width * .22, 0, shade * .62);
+        const tipY = height * (.56 + variation(i, 9) * .51);
+        if (detail) {
+            const bend = section(reach * .62, height, width * (detail === 2 ? .55 : .45), bow * .55, shade);
+            const tip = vertex(x + dx * reach - dz * bow, tipY, z + dz * reach + dx * bow, form.color, shade * 1.17);
+            indices.push(base[0], bend[0], bend[1], base[0], bend[1], base[1], bend[0], tip, bend[1]);
+            continue;
+        }
         const middle = section(reach * .30, height * .58, width * .5, bow * .22, shade);
         const bend = section(reach * .68, height, width * .27, bow * .60, shade * 1.05);
         const ridge = vertex(x + dx * reach * .30 - dz * bow * .22, height * .58 + width * .23,
             z + dz * reach * .30 + dx * bow * .22, form.color, shade);
-        const tipY = height * (.56 + variation(i, 9) * .51);
         const tip = vertex(x + dx * reach - dz * bow, tipY, z + dz * reach + dx * bow, form.color, shade * 1.17);
         indices.push(base[0], middle[0], ridge, base[0], ridge, base[1], base[1], ridge, middle[1],
             middle[0], bend[0], ridge, ridge, bend[0], bend[1], ridge, bend[1], middle[1], bend[0], tip, bend[1]);
@@ -82,7 +89,7 @@ function createTuft(THREE, kind, form, material) {
         const stemColor = kind === 'dry' ? [.40, .33, .25] : [.34, .34, .25];
         const leafColor = kind === 'dry' ? [.49, .40, .29] : [.39, .39, .28];
         const seedColor = kind === 'dry' ? [.52, .43, .32] : [.45, .34, .26];
-        for (let i = 0; i < stems; i++) {
+        for (let i = 0; i < stems; i += stride) {
             const [x, z] = roots[i];
             const angle = variation(i, 11) * Math.PI * 2;
             const dx = Math.cos(angle), dz = Math.sin(angle);
@@ -91,7 +98,7 @@ function createTuft(THREE, kind, form, material) {
             const point = t => [x + dx * reach * t * t, height * t, z + dz * reach * t * t];
             stalk(point(0), point(.54), .0055, stemColor);
             stalk(point(.54), point(1), .004, stemColor);
-            for (let level = 0; level < (kind === 'dry' ? 2 : 5); level++) {
+            for (let level = 0; level < (kind === 'dry' ? 2 : 5); level += stride) {
                 const t = .26 + level * .102;
                 const turn = angle + level * 2.399963;
                 const length = (.075 + .087 * variation(i + level * stems, 14)) * (1.05 - t * .47);
@@ -100,7 +107,7 @@ function createTuft(THREE, kind, form, material) {
                 leaf(point(t), turn, length, width,
                     .025 - .055 * variation(i + level * stems, 15), leafColor, broad);
             }
-            for (let seed = 0; seed < 3; seed++) {
+            for (let seed = 0; seed < 3; seed += stride) {
                 const t = .78 + seed * .064;
                 const turn = angle + seed * 2.399963;
                 const length = (kind === 'dry' ? .059 : .079) * (1.24 - t);
@@ -122,6 +129,9 @@ function createTuft(THREE, kind, form, material) {
 export function createNaturalGrassAssets(THREE) {
     const material = new THREE.MeshStandardMaterial({ vertexColors: true,
         side: THREE.DoubleSide, roughness: .96 });
-    return Object.fromEntries(Object.entries(forms).map(([kind, form]) =>
-        [kind, createTuft(THREE, kind, form, material)]));
+    return Object.fromEntries(Object.entries(forms).map(([kind, form]) => {
+        const full = createTuft(THREE, kind, form, material);
+        full.lod = [1, 2].map(detail => createTuft(THREE, kind, form, material, detail).geometry);
+        return [kind, full];
+    }));
 }

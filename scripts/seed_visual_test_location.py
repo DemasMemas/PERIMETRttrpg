@@ -196,8 +196,6 @@ def _structures(location, *, stress=False):
     # The base types keep storage, collision and interactions unchanged.
     add('Ржавая бочка', 'barrel', 23, 25, 0.65, 0.65, 0.9, '#8a6444',
         visual_asset='art_rusty_barrel', weight_kg=40)
-    add('Старый деревянный ящик', 'box', 25, 25, 0.8, 0.8, 0.7, '#8b6b4f',
-        visual_asset='art_wooden_crate', weight_kg=25, contents=[])
     add('Сетчатый забор', 'fence', 28, 25, 2, 0.15, 1.2, '#8b7458',
         visual_asset='art_chainlink_fence')
     if stress:
@@ -209,8 +207,7 @@ def _structures(location, *, stress=False):
         for index in range(18):
             x = 41 + (index % 6) * 3
             z = 12 + (index // 6) * 4
-            add('Старый деревянный ящик', 'box', x, z, 0.8, 0.8, 0.7, '#8b6b4f',
-                visual_asset='art_wooden_crate', contents=[])
+            add('Ящик', 'box', x, z, 0.8, 0.8, 0.7, '#8b6b4f', contents=[])
         for index in range(8):
             add('Ржавая бочка', 'barrel', 42 + index * 2, 26,
                 0.65, 0.65, 0.9, '#8a6444', visual_asset='art_rusty_barrel', weight_kg=40)

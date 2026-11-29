@@ -29,5 +29,5 @@ test('anomaly light feeds both three-dimensional lighting and darkness rules', (
     assert.match(scene, /anomalyRenderSources = getAnomalyLightSources\(currentLocationData\?\.tiles_data\)/);
     assert.match(scene, /Math\.min\(MAX_ANOMALY_RENDER_LIGHTS, anomalyRenderSources\.length\)/);
     assert.match(scene, /light\.castShadow = false;\s*anomalyRenderPool\.push\(light\)/);
-    assert.match(scene, /\.\.\.getLocationEmissiveSources\(\)\], daylight/);
+    assert.match(scene, /\.\.\.getLocationEmissiveSources\(\)\]\.filter\(light => \(light.level \?\? 0\) === level\), daylight/);
 });

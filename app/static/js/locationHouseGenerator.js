@@ -166,20 +166,17 @@ export function planBuildingShell({ minX, minZ, width, depth, shape = 'rectangle
                     || Math.abs(cz-entryZ)<unit&&cx>=Math.min(entryX,p.x)-unit/2&&cx<=Math.max(entryX,p.x)+unit/2
                     || Math.abs(cx-p.x)<unit&&cz>=Math.min(entryZ,p.z)-unit/2&&cz<=Math.max(entryZ,p.z)+unit/2);
             const collapse = level > -basements && !protectedCell
-                && random(`slab:${level}:${x}:${z}`) < (condition === 'ruins' ? .48 : condition === 'damaged' ? .2 : 0);
+                && random(`slab:${level}:${x}:${z}`) < (condition === 'ruins' ? .29 : condition === 'damaged' ? .15 : 0);
             if (!collapse) add('floor', level, minX + x * unit + unit/2, minZ + z * unit + unit/2, unit, unit, .12,
                 { roof_enabled: false, visual_asset: style.floor, color: '#776d5d', ...surface('floor', `chips:slab:${level}:${x}:${z}`) });
             else {
                 const slabSeed = `${seed}:slab:${level}:${x}:${z}`;
-                if (unit === 2) {
-                    // Оставляем плиту вокруг пролома. Отдельный небольшой проём в
-                    // середине даёт действие спуска, остальной контур задаёт плита.
-                    add('floor',level,cx,cz,unit,unit,.12,{roof_enabled:false,visual_asset:style.floor,color:'#776d5d',
-                        ...surface('floor',slabSeed,true),surface_state:'breached',
-                        surface_breach_variant:Math.floor(random(`profile:${slabSeed}`)*4)});
-                    add('floor_opening',level,cx,cz,.88,.68,.05,{follows_slab_breach:true});
-                } else add('floor_opening', level, cx, cz, unit, unit, .05,
-                    { structural_damage: { version: 1, material: slabMaterial, seed: slabSeed } });
+                // Проём для действия спуска лежит внутри физического контура пролома.
+                add('floor',level,cx,cz,unit,unit,.12,{roof_enabled:false,visual_asset:style.floor,color:'#776d5d',
+                    ...surface('floor',slabSeed,true),surface_state:'breached',
+                    surface_breach_scale:.76+random(`span:${slabSeed}`)*.24,
+                    surface_breach_variant:Math.floor(random(`profile:${slabSeed}`)*4)+4*((x+2*z+level+basements)%4)});
+                add('floor_opening',level,cx,cz,unit*.22,unit*.14,.05,{follows_slab_breach:true});
                 slabDebris.push({ x: cx, z: cz, level, seed: slabSeed });
             }
             if(!collapse)surviving.add(`${x}:${z}`);
@@ -225,9 +222,15 @@ export function planBuildingShell({ minX, minZ, width, depth, shape = 'rectangle
                 if (entrance && level === 0) {
                     add('door', level, wx, wz, Math.min(unit*.9,wealth === 'rich' ? 1.3 : 1), .18, 2,
                         { rotation, is_open: !apartments,
-                            ...(apartments ? {entrance_number:entrancePoints.findIndex(p=>p.x===cx)+1,color:'#3f5049'} : {}),
+                            ...(apartments ? {entrance_number:entrancePoints.findIndex(p=>p.x===cx)+1,
+                                visual_asset:'door_entrance',color:'#59695e'} : {}),
                             ...(condition === 'ruins' ? { has_door: false } : {}) },apartments?'Вход в подъезд':undefined);
+                } else if (apartments && level >= 0 && !broken && z === entry.z && dz === -1
+                    && entrancePoints.some(p => p.x + unit === cx)) {
+                    add('window', level, wx, wz, style.window, .14, 1,
+                        { rotation, elevation: 1, has_glass: !['damaged','ruins'].includes(condition) });
                 } else if (level >= 0 && !broken && !entrance && !nearStairs
+                    && !(apartments&&dx&&[depth>=14?11:10,depth>=14?8:7].includes(cz-minZ))
                     && (x + z) % (wealth === 'poor' ? 3 : 2) === 1
                     && occupied(x + (dz ? -1 : 0), z + (dx ? -1 : 0), level)
                     && occupied(x + (dz ? 1 : 0), z + (dx ? 1 : 0), level)) {
@@ -243,17 +246,14 @@ export function planBuildingShell({ minX, minZ, width, depth, shape = 'rectangle
                 add('ladder',level,p.x,p.z,.9,.9,2.4,{elevation:.035});
                 add('hatch',level+1,p.x,p.z,1,1,.08,{elevation:.035,is_open:false});
             } else for(const dx of entranceOffsets) {
-                const p=flightPoint(level%2?2.5:1.5,span/2);
+                const width=apartments?1.18:1.04, wallMargin=width/2+.14;
+                const p=flightPoint(level%2?4-wallMargin:wallMargin,span/2);
                 const rotation=(service.alongX?Math.PI/2:0)+(level%2?Math.PI:0);
                 const broken=!apartments&&condition==='ruins'&&level===highestStorey-2;
-                if(!broken)add('stairs',level,p.x+dx,p.z,.9,flightDepth,2.4,{rotation,elevation:.035});
-                else add('floor_opening',level+1,p.x+dx,p.z,.9,flightDepth,.05,{rotation});
+                if(!broken)add('stairs',level,p.x+dx,p.z,width,flightDepth,2.4,
+                    {rotation,elevation:.035,stair_style:apartments||buildingType!=='residential'?'concrete':'wood'});
+                else add('floor_opening',level+1,p.x+dx,p.z,width,flightDepth,.05,{rotation});
             }
-        }
-        if(level>=0&&highestStorey>1)for(const dx of entranceOffsets)for(const lane of [.9,3.1]) {
-            const p=flightPoint(lane,span/2);
-            add('wall',level,p.x+dx,p.z,Math.ceil(flightDepth),.14,2.4,{rotation:service.alongX?0:Math.PI/2,
-                visual_asset:'inner_wall',stairwell:true,...surface('partition', `chips:stairs:${level}:${lane}`)},'Перегородка лестницы');
         }
     }
     // Compact only compatible rectangles. Openings remain separate editable objects;
@@ -308,6 +308,8 @@ export function planBuildingShell({ minX, minZ, width, depth, shape = 'rectangle
         const { level, x, z, seed: mark } = source;
         const rotation = random(`turn:${mark}`) * Math.PI;
         const landing = landingLevel(level - 1, x, z);
+        const collapsedWall = wallDebris.find(w=>w.level===level&&w.severity>=.7&&Math.hypot(x-w.x,z-w.z)<unit*.65);
+        if (collapsedWall) source.severity=1.35;
         if (!addDebris('floor', source, slabMaterial, landing, x, z, rotation)) {
             addDebris('floor', source, slabMaterial, landing, x, z, rotation, true);
         }
@@ -352,7 +354,7 @@ export function planBuildingShell({ minX, minZ, width, depth, shape = 'rectangle
             return [{o,x,z,order:random(`surface-chip:${x}:${z}`)}];
         }).sort((a,b)=>a.order-b.order);
         for(const {o,order} of chips.slice(0,condition==='ruins'?3:2)) Object.assign(o.properties,{
-            surface_state:'breached',surface_breach_scale:.38+order*.22,surface_breach_variant:Math.floor(order*17)%4,
+            surface_state:'breached',surface_breach_scale:.38+order*.22,surface_breach_variant:Math.floor(order*17)%16,
         });
     }
     compactShellObjects(objects, condition, ['floor']);

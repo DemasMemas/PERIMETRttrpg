@@ -161,8 +161,9 @@ test('12.345 degree bearing survives conversion and repeated inspection', async 
 
 test('an older object echo cannot roll back a newer exact edit', () => {
     const scene = source('locationScene.js');
-    const start = scene.indexOf('export function updateLocationObject(object)');
+    const start = scene.indexOf('export function updateLocationObject(');
     const end = scene.indexOf('\nwindow.updateLocationObject', start);
+    assert.ok(start >= 0 && end > start);
     const context = vm.createContext({
         currentLocationData: { objects: [{ id: 1, revision: 3, properties: { rotation: -12.345 * Math.PI / 180 } }] },
         replaceLocationObjectMesh() { throw new Error('stale echo must not rebuild the object'); },

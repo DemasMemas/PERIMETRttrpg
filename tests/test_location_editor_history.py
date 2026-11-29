@@ -164,6 +164,17 @@ def test_darkness_cells_preserve_disjoint_foreign_paint_and_conflict_atomically(
     assert client.get(url, headers=headers).get_json()['lighting']['dark_tiles'] == [{'x': 2, 'z': 2}]
 
 
+def test_darkness_stroke_and_undo_keep_other_storeys(editor):
+    client, headers, url, _ = editor
+    xz = {'x': 2, 'z': 3}
+    def apply(*changes):
+        return client.post(url + '/object-edits', headers=headers, json={'darkness': changes})
+    before_after = {'before': False, 'after': True}
+    assert apply({**xz, **before_after}, {**xz, 'level': -1, **before_after}).status_code == 200
+    assert apply({**xz, 'level': -1, 'before': True, 'after': False}).status_code == 200
+    assert client.get(url, headers=headers).get_json()['lighting']['dark_tiles'] == [xz]
+
+
 def test_environment_history_preserves_lamps_and_rejects_stale_preview(editor):
     client, headers, url, _ = editor
     initial = client.get(url, headers=headers).get_json()['lighting']

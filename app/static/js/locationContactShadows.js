@@ -1,7 +1,8 @@
-import { DoubleSide, NormalBlending } from 'three';
+import { DoubleSide, MeshBasicMaterial, NormalBlending } from 'three';
 import { installContactShadowMaskGraph } from './locationContactShadowGraph.js';
 
-export function createLocationContactShadows({ container, renderer, scene, camera, withSceneState = draw=>draw() }) {
+export function createLocationContactShadows({ container, renderer, scene, camera, withSceneState = draw=>draw(),
+    sharedMasks = false, sharedMaskDepth = true, reuseColorLights = true, measureGpuPass = null }) {
     if (!renderer.capabilities?.isWebGL2 || !renderer.extensions.has('EXT_color_buffer_float')) return null;
 
     const button = document.createElement('button');
@@ -34,7 +35,8 @@ export function createLocationContactShadows({ container, renderer, scene, camer
             if(typeof owner?.[method]!=='function')continue;
             const original=owner[method];
             traceHooks.push([owner,original,method]);
-            owner[method]=function(){const start=performance.now();try{return original.apply(this,arguments);}
+            owner[method]=function(){const start=performance.now();try{
+                return measureGpuPass ? measureGpuPass(key, () => original.apply(this,arguments)) : original.apply(this,arguments);}
                 finally{timings[key]+=performance.now()-start;}};
         }
     }
@@ -80,9 +82,10 @@ export function createLocationContactShadows({ container, renderer, scene, camer
                 nextComposer = new EffectComposer(renderer, { multisampling: Math.min(4, gl.getParameter(gl.SAMPLES)) });
                 nextComposer.addPass(new RenderPass(scene, camera));
                 shadows = new N8AOPostPass(scene, camera, 1, 1);
-                const releaseMaskMaterials = installContactShadowMaterialCache(shadows);
+                const releaseMaskMaterials = installContactShadowMaterialCache(shadows,sharedMasks ? MeshBasicMaterial : null);
                 const releaseMaskGraph = installContactShadowMaskGraph(shadows,
-                    () => renderer.renderLists?.get(scene, 0));
+                    () => renderer.renderLists?.get(scene, 0),
+                    reuseColorLights ? () => renderer.getSceneRenderLights?.(scene) : null);
                 let passDisposed = false;
                 const disposePass = shadows.dispose.bind(shadows);
                 shadows.dispose = () => {
@@ -100,7 +103,12 @@ export function createLocationContactShadows({ container, renderer, scene, camer
                 // В сцене есть прозрачные материалы дождя, стекла и эффектов.
                 shadows.autoDetectTransparency = false;
                 shadows.directScreenComposition = true;
+                shadows.reuseTransparencyDepth = sharedMaskDepth;
                 shadows.configuration.transparencyAware = true;
+                // Конструктор мог создать маски раньше, если в сцене уже есть стекло.
+                if (sharedMaskDepth && shadows.transparencyRenderTargetDWFalse) {
+                    shadows.transparencyRenderTargetDWFalse.depthTexture = shadows.transparencyRenderTargetDWTrue.depthTexture;
+                }
                 nextComposer.addPass(shadows);
                 shadows.setQualityMode('Low');
                 Object.assign(shadows.configuration, {
@@ -178,6 +186,7 @@ export function createLocationContactShadows({ container, renderer, scene, camer
     return {
         get enabled() { return enabled; },
         get accumulationFrames() { return enabled ? Number(aoPass?.frame) || 0 : 0; },
+        get depthCopies() { return enabled ? aoPass.transparencyDepthCopies || 0 : 0; },
         get timings(){return timings;},
         prepare,
         render(revision, geometryChanged = false, cacheAllowed = false, profile = false) {
@@ -213,10 +222,11 @@ export function createLocationContactShadows({ container, renderer, scene, camer
     };
 }
 
-function installContactShadowMaterialCache(pass) {
+function installContactShadowMaterialCache(pass, BasicMask = null) {
     const original = pass.transparencyMaskMaterial;
     if (typeof original !== 'function') return () => {};
     const entries = pass.transparencyMaskMaterials ??= new Map();
+    const plain = new Map();
     const ignored = new Set(['id', 'uuid', 'version', '_listeners', '_alphaTest', 'userData', 'defines', 'clippingPlanes']);
     const programFields = new Set(['side', 'vertexColors', 'alphaHash', 'alphaToCoverage', 'premultipliedAlpha',
         'dithering', 'toneMapped', 'precision', 'fog', 'flatShading', 'wireframe', 'normalMapType',
@@ -304,6 +314,24 @@ function installContactShadowMaterialCache(pass) {
         // Глубина и трафарет при этом должны оставаться прежними.
         const singlePass = material.side === DoubleSide && !material.forceSinglePass
             && !material.depthWrite && !material.stencilWrite && material.blending === NormalBlending;
+        // Стекло без карты альфы использует одинаковую прозрачность по всей
+        // поверхности. Свет и цвет не участвуют в маске, а состояние глубины сохраняем.
+        if (BasicMask && material.isMeshStandardMaterial && material.depthWrite && material.colorWrite
+            && !material.map && !material.alphaMap && !material.alphaTest && !material.alphaHash
+            && !material.vertexColors && !material.displacementMap && !material.clippingPlanes?.length
+            && !material.userData.surfacePattern && !material.alphaToCoverage && !material.stencilWrite
+            && !material.polygonOffset && !material.wireframe && !material.premultipliedAlpha
+            && material.blending === NormalBlending && Number.isFinite(material.opacity)) {
+            const key = [material.opacity,material.side,+material.forceSinglePass,+material.depthTest,material.depthFunc].join(':');
+            let mask = plain.get(key);
+            if (!mask && plain.size < 32) {
+                mask = new BasicMask({color:0x000000,fog:false,toneMapped:false,transparent:true,
+                    opacity:material.opacity,side:material.side,forceSinglePass:material.forceSinglePass,
+                    depthTest:material.depthTest,depthFunc:material.depthFunc});
+                plain.set(key,mask);
+            }
+            if (mask) return mask;
+        }
         // Штатный Basic-шейдер после проверки прозрачности меняет лишь RGB.
         // Маска читает альфу, поэтому можно использовать уже подготовленный цветной материал.
         if (material.isMeshBasicMaterial && material.onBeforeCompile === baseCompile && !singlePass) {
@@ -338,5 +366,7 @@ function installContactShadowMaterialCache(pass) {
         if (pass.transparencyMaskMaterial === cachedMask) pass.transparencyMaskMaterial = original;
         for (const [material, entry] of entries) release(material, entry);
         entries.clear();
+        for (const mask of plain.values()) mask.dispose();
+        plain.clear();
     };
 }

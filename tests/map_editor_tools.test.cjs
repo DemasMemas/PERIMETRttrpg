@@ -24,6 +24,7 @@ test('world editor tool selection keeps eraser and toolbar state in sync', () =>
         document: { getElementById(id) { return { 'gm-only-controls': root, 'eraser-checkbox': eraser, 'world-editor-hint': hint, 'world-sculpt-mode': { value: 'exact' }, 'world-exact-height-controls': {}, 'world-sculpt-controls': {}, 'world-sculpt-strength-label': {} }[id]; } },
         AppState: state, window: {}, roadLinkActive: false,
         getHoveredTile() { return null; }, updateWorldObjectPreview() {}, removePreviewObject() {},
+        updateWorldSculptHighlight() {},
         expandMapToolsPanelOnToolChange(previous, next) { expansions.push([previous, next]); },
     });
     vm.runInContext(source.slice(start, end).replace('export function', 'function'), context);

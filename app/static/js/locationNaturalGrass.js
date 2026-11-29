@@ -1,6 +1,7 @@
 import { acceptsDetail, edgePosition } from './locationGrassDetail.js';
 
 const CHUNK_SIZE = 12;
+const DRAW_SECTOR_SIZE = CHUNK_SIZE * 4;
 export const NATURAL_GRASS_ROOT_EMBED = 0.018;
 let assetPromise = null;
 
@@ -160,7 +161,33 @@ function expandGrassBounds(bounds, box, matrix, offset) {
     }
 }
 
-export function addNaturalGrassInstances(THREE, group, placements, assets, getHeight) {
+function grassInstanceCapacity(count) {
+    return count + Math.min(32,Math.max(2,Math.ceil(count / 10)));
+}
+
+function uploadGrassRange(attribute, first, end) {
+    if (first >= end) return;
+    // До первого рендера могут прийти несколько сетевых изменений.
+    // Храним один диапазон до отправки, включая изменения прежних кадров.
+    for (const range of attribute.updateRanges || []) {
+        first = Math.min(first,range.start);
+        end = Math.max(end,range.start+range.count);
+    }
+    attribute.clearUpdateRanges?.();
+    attribute.addUpdateRange?.(first,end-first);
+    attribute.needsUpdate = true;
+}
+
+function grassMatrixChanged(values, matrices, offset) {
+    for (let component=0;component<16;component++) {
+        if (Math.fround(values[component])!==matrices[offset+component]) return true;
+    }
+    return false;
+}
+
+export function addNaturalGrassInstances(THREE, group, placements, assets, getHeight, preserveDrawBatches = false,
+    reusableChunks = null) {
+    if (!preserveDrawBatches) disposeGrassDrawBatches(group);
     const dummy = new THREE.Object3D();
     const color = new THREE.Color();
     const state = group.userData.naturalGrassChunks ??= new Map();
@@ -190,13 +217,24 @@ export function addNaturalGrassInstances(THREE, group, placements, assets, getHe
         }
         if (!chunks.size) continue;
         if (!resources[kind]) {
-            resources[kind] = { geometry: source.geometry.clone(), material: source.material.clone() };
+            resources[kind] = { geometry: source.geometry.clone(), material: source.material.clone(),
+                lod: source.lod?.map(geometry => geometry.clone()) };
         }
         const { geometry, material } = resources[kind];
+        const bound = source.lod?.length ? source.geometry.boundingBox.clone() : source.geometry.boundingBox;
+        for (const variant of source.lod ?? []) bound.union(variant.boundingBox);
         for (const [key, { cx, cz, plants: chunkPlants }] of chunks) {
-            const mesh = new THREE.InstancedMesh(geometry, material, chunkPlants.length);
+            const old = reusableChunks?.get(key)?.get(kind);
+            const reuse = old?.instanceMatrix.count >= chunkPlants.length;
+            const mesh = reuse ? old : new THREE.InstancedMesh(geometry,material,grassInstanceCapacity(chunkPlants.length));
+            mesh.count = chunkPlants.length;
+            if (reuse) reusableChunks.get(key).delete(kind);
+            else mesh.instanceMatrix.setUsage?.(THREE.DynamicDrawUsage);
             mesh.position.set(cx * CHUNK_SIZE, 0, cz * CHUNK_SIZE);
+            mesh.updateMatrix();
+            mesh.matrixAutoUpdate = false;
             const bounds = [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity];
+            let firstMatrix = Infinity, endMatrix = 0, firstColor = Infinity, endColor = 0;
             for (let index = 0; index < chunkPlants.length; index++) {
                 const plant = chunkPlants[index];
                 const slope = slopes.get(plant);
@@ -207,14 +245,28 @@ export function addNaturalGrassInstances(THREE, group, placements, assets, getHe
                     source.scale * plant.size,
                     source.spread * plant.size * plant.depth);
                 dummy.updateMatrix();
-                mesh.setMatrixAt(index, dummy.matrix);
-                expandGrassBounds(bounds, source.geometry.boundingBox, mesh.instanceMatrix.array, index * 16);
+                const matrixOffset = index*16;
+                const values = dummy.matrix.elements ?? dummy.matrix;
+                if (!reuse || grassMatrixChanged(values,mesh.instanceMatrix.array,matrixOffset)) {
+                    mesh.setMatrixAt(index,dummy.matrix);
+                    firstMatrix = Math.min(firstMatrix,matrixOffset);
+                    endMatrix = matrixOffset+16;
+                }
+                expandGrassBounds(bounds,bound,mesh.instanceMatrix.array,matrixOffset);
                 const tone = .78 + plant.tone * .34;
                 color.setRGB(tone, tone * (1.05 - plant.tone * .12), tone * .97);
-                mesh.setColorAt(index, color);
+                const colorOffset = index*3;
+                const colors = mesh.instanceColor?.array;
+                if (!reuse || Math.fround(color.r)!==colors[colorOffset] || Math.fround(color.g)!==colors[colorOffset+1]
+                    || Math.fround(color.b)!==colors[colorOffset+2]) {
+                    mesh.setColorAt(index,color);
+                    firstColor = Math.min(firstColor,colorOffset);
+                    endColor = colorOffset+3;
+                }
             }
-            mesh.instanceMatrix.needsUpdate = true;
-            mesh.instanceColor.needsUpdate = true;
+            if (!reuse) mesh.instanceColor.setUsage?.(THREE.DynamicDrawUsage);
+            uploadGrassRange(mesh.instanceMatrix,firstMatrix,endMatrix);
+            uploadGrassRange(mesh.instanceColor,firstColor,endColor);
             // Сфера участка уже учитывает матрицы травинок. Общая геометрия
             // остаётся в своих координатах, иначе Three применит матрицы дважды.
             mesh.boundingSphere = new THREE.Sphere(new THREE.Vector3(
@@ -228,7 +280,7 @@ export function addNaturalGrassInstances(THREE, group, placements, assets, getHe
             mesh.castShadow = false;
             mesh.receiveShadow = false;
             mesh.raycast = () => {};
-            group.add(mesh);
+            if (!reuse) group.add(mesh);
             state.get(key).meshes.push(mesh);
         }
     }
@@ -245,6 +297,148 @@ export function updateNaturalGrassDistance(group, focus, distance) {
         // Полоса в три метра удерживает участок при мелких колебаниях камеры.
         const limit = distance + radius + (mesh.visible ? 3 : 0);
         mesh.visible = distance === 0 || x * x + z * z <= limit * limit;
+    }
+}
+
+export function updateNaturalGrassLod(group, camera, viewportHeight, enabled) {
+    if (!group?.userData.naturalGrassResources || !camera) return;
+    const projection = Math.abs(camera.projectionMatrix.elements[5]) * viewportHeight * .24;
+    for (const mesh of group.children) {
+        const resources = group.userData.naturalGrassResources[mesh.userData.naturalGrassKind];
+        if (!resources?.lod || !mesh.visible) continue;
+        const {center, radius} = mesh.boundingSphere;
+        const distance = Math.hypot(mesh.position.x + center.x + group.position.x - camera.position.x,
+            mesh.position.y + center.y + group.position.y - camera.position.y,
+            mesh.position.z + center.z + group.position.z - camera.position.z);
+        const size = projection / Math.max(1, distance - radius);
+        const previous = mesh.userData.naturalGrassLod || 0;
+        const level = !enabled || size >= (previous > 0 ? 19 : 16) ? 0
+            : size >= (previous > 1 ? 9 : 7.5) ? 1 : 2;
+        mesh.userData.naturalGrassLod = level;
+        mesh.geometry = level ? resources.lod[level - 1] : resources.geometry;
+    }
+}
+
+function disposeGrassDrawBatches(group) {
+    const batches = group.userData.naturalGrassDrawBatches;
+    if (!batches) return;
+    for (const {mesh} of batches.sectors) {
+        if (!mesh) continue;
+        group.remove(mesh);
+        mesh.dispose();
+    }
+    delete group.userData.naturalGrassDrawBatches;
+}
+
+function grassSectorKey(mesh) {
+    return [mesh.userData.naturalGrassKind,Math.floor(mesh.position.x/DRAW_SECTOR_SIZE),
+        Math.floor(mesh.position.z/DRAW_SECTOR_SIZE)].join(':');
+}
+
+function grassDrawSectors(THREE, group, cache = null, changed = new Set(), reuseBuffers = false) {
+    const sectors = new Map();
+    const previous = new Map(cache?.sectors.map(sector=>[sector.key,sector]));
+    for (const mesh of group.children) {
+        const kind = mesh.userData.naturalGrassKind;
+        if (!kind) continue;
+        const key = grassSectorKey(mesh);
+        if (!sectors.has(key)) sectors.set(key,{key,kind,sources:[]});
+        sectors.get(key).sources.push(mesh);
+    }
+    for (const [key,sector] of previous) {
+        const next = sectors.get(key);
+        if (!changed.has(key) && next?.sources.length > 1) {
+            sectors.set(key,sector);
+        } else if (reuseBuffers && sector.mesh && next?.sources.length > 1
+            && sector.mesh.instanceMatrix.count >= next.sources.reduce((sum,source)=>sum+source.count,0)) {
+            next.mesh = sector.mesh;
+            writeGrassDrawBatch(THREE,next);
+        } else if (sector.mesh) {
+            group.remove(sector.mesh);
+            sector.mesh.dispose();
+        }
+    }
+    cache ??= {viewProjection:new THREE.Matrix4(),frustum:new THREE.Frustum(),sphere:new THREE.Sphere()};
+    cache.sectors = [...sectors.values()].filter(({sources})=>sources.length>1);
+    return cache;
+}
+
+function buildGrassDrawBatch(THREE, group, {kind,sources}) {
+    const first = sources[0], count = sources.reduce((sum,mesh)=>sum+mesh.count,0);
+    const capacity = grassInstanceCapacity(count);
+    const mesh = new THREE.InstancedMesh(first.geometry,first.material,capacity);
+    mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    mesh.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(capacity*3),3).setUsage(THREE.DynamicDrawUsage);
+    mesh.userData.naturalGrassDrawKind = kind;
+    mesh.userData.cacheInstanceBindings = true;
+    mesh.layers.mask = first.layers.mask;
+    mesh.matrixAutoUpdate = false;
+    mesh.visible = false;
+    mesh.raycast = () => {};
+    writeGrassDrawBatch(THREE,{mesh,sources});
+    group.add(mesh);
+    mesh.updateMatrixWorld(true);
+    return mesh;
+}
+
+function writeGrassDrawBatch(THREE, {mesh,sources}) {
+    const matrices = mesh.instanceMatrix.array;
+    const colors = mesh.instanceColor.array;
+    const bounds = new THREE.Sphere(), next = new THREE.Sphere();
+    let offset = 0;
+    for (const source of sources) {
+        matrices.set(source.instanceMatrix.array.subarray(0,source.count*16),offset*16);
+        colors.set(source.instanceColor.array.subarray(0,source.count*3),offset*3);
+        for (let index=offset;index<offset+source.count;index++) {
+            matrices[index*16+12] += source.position.x;
+            matrices[index*16+14] += source.position.z;
+        }
+        offset += source.count;
+        next.copy(source.boundingSphere).translate(source.position);
+        bounds.union(next);
+    }
+    mesh.count = offset;
+    uploadGrassRange(mesh.instanceMatrix,0,offset*16);
+    uploadGrassRange(mesh.instanceColor,0,offset*3);
+    mesh.boundingSphere = bounds;
+}
+
+export function withNaturalGrassDrawBatches(THREE, group, camera, draw) {
+    if (!group?.visible || !group.userData.naturalGrassChunks?.size) return draw();
+    const cache = group.userData.naturalGrassDrawBatches ??= grassDrawSectors(THREE,group);
+    const {sectors,viewProjection,frustum,sphere} = cache;
+    viewProjection.multiplyMatrices(camera.projectionMatrix,camera.matrixWorldInverse);
+    frustum.setFromProjectionMatrix(viewProjection,camera.coordinateSystem);
+    const enabled = [];
+    let builds = 0;
+    try {
+        for (const sector of sectors) {
+            const {sources} = sector, first = sources[0];
+            const level = first.userData.naturalGrassLod;
+            if (!level || sources.some(mesh=>!mesh.visible || mesh.geometry!==first.geometry
+                || mesh.material!==first.material || mesh.layers.mask!==first.layers.mask)) continue;
+            let visible = 0;
+            for (const source of sources) {
+                if (frustum.intersectsSphere(sphere.copy(source.boundingSphere).applyMatrix4(source.matrixWorld))) visible++;
+            }
+            // На краю кадра мелкие участки точнее отсекают невидимые экземпляры.
+            if (visible < Math.max(2,Math.ceil(sources.length*.75))) continue;
+            if (!sector.mesh) {
+                if (builds >= 2) continue;
+                sector.mesh = buildGrassDrawBatch(THREE,group,sector);
+                builds++;
+            }
+            sector.mesh.geometry = first.geometry;
+            sector.mesh.visible = true;
+            enabled.push(sector);
+            for (const source of sources) source.visible = false;
+        }
+        return draw();
+    } finally {
+        for (const {mesh,sources} of enabled) {
+            mesh.visible = false;
+            for (const source of sources) source.visible = true;
+        }
     }
 }
 
@@ -276,12 +470,14 @@ function releaseUnusedGrassResources(group) {
     for (const [kind, resources] of Object.entries(group.userData.naturalGrassResources || {})) {
         if (group.children.some(mesh => mesh.userData.naturalGrassKind === kind)) continue;
         resources.geometry.dispose();
+        for (const geometry of resources.lod ?? []) geometry.dispose();
         resources.material.dispose();
         delete group.userData.naturalGrassResources[kind];
     }
 }
 
 export function disposeNaturalGrassInstances(group) {
+    disposeGrassDrawBatches(group);
     for (const mesh of [...group.children]) {
         if (!mesh.userData.naturalGrassKind) continue;
         group.remove(mesh);
@@ -291,7 +487,7 @@ export function disposeNaturalGrassInstances(group) {
     group.userData.naturalGrassChunks?.clear();
 }
 
-export function updateNaturalGrassInstances(THREE, group, tiles, assets, getHeight, isCovered, changed) {
+export function updateNaturalGrassInstances(THREE, group, tiles, assets, getHeight, isCovered, changed, reuseBuffers = false) {
     const keys = new Set();
     for (const { x, z } of changed) {
         // Height interpolation uses neighboring tiles, plus the +/-0.14m slope
@@ -304,24 +500,40 @@ export function updateNaturalGrassInstances(THREE, group, tiles, assets, getHeig
             }
         }
     }
+    const cache = group.userData.naturalGrassDrawBatches;
+    const changedSectors = new Set();
+    const reusableChunks = reuseBuffers ? new Map() : null;
     for (const key of keys) {
+        if (reusableChunks) reusableChunks.set(key,new Map());
         for (const previous of group.userData.naturalGrassChunks.get(key)?.meshes || []) {
-            group.remove(previous);
-            previous.dispose?.();
+            if (cache) changedSectors.add(grassSectorKey(previous));
+            if (reusableChunks) reusableChunks.get(key).set(previous.userData.naturalGrassKind,previous);
+            else {
+                group.remove(previous);
+                previous.dispose?.();
+            }
         }
     }
     // When every chunk is affected (e.g. a small location's shared corner),
     // generate once instead of repeatedly visiting overlapping source halos.
     if (keys.size === Math.ceil(tiles.length / CHUNK_SIZE) * Math.ceil(tiles[0].length / CHUNK_SIZE)) {
-        addNaturalGrassInstances(THREE, group, naturalGrassPlacements(tiles, isCovered), assets, getHeight);
+        addNaturalGrassInstances(THREE, group, naturalGrassPlacements(tiles, isCovered), assets, getHeight,true,reusableChunks);
     } else {
         for (const key of keys) {
             const [x, z] = key.split(',').map(Number);
             addNaturalGrassInstances(THREE, group,
-                naturalGrassPlacements(tiles, isCovered, { x, z }), assets, getHeight);
+                naturalGrassPlacements(tiles, isCovered, { x, z }), assets, getHeight,true,reusableChunks);
         }
     }
     const meshes = [...keys].flatMap(key => group.userData.naturalGrassChunks.get(key)?.meshes || []);
+    for (const chunk of reusableChunks?.values() || []) for (const previous of chunk.values()) {
+        group.remove(previous);
+        previous.dispose?.();
+    }
+    if (cache) {
+        for (const mesh of meshes) changedSectors.add(grassSectorKey(mesh));
+        grassDrawSectors(THREE,group,cache,changedSectors,reuseBuffers);
+    }
     releaseUnusedGrassResources(group);
     return { build: naturalGrassSummary(group, assets), meshes };
 }

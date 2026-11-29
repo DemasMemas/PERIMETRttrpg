@@ -84,7 +84,7 @@ def prepare_teleport(actor, data, point):
     target = SimpleNamespace(id=None, character=None, location=actor.location, location_id=actor.location_id,
         pos_x=x, pos_y=y, floor_level=level, posture='prone')
     if CombatService._cover_analysis(actor.location_id, actor, target, objects=objects, point_height=.1)['zones'] or (
-        not has_daylight_vision(data) and CombatService._is_dark_at_position(actor.location, math.floor(x), math.floor(y), objects=objects)
+        not has_daylight_vision(data) and CombatService._is_dark_at_position(actor.location, x, y, level=level, objects=objects)
         and not illumination(target, actors=[actor,*people], objects=objects)['lit']):
         raise ValidationError('Персонаж не видит точку')
     return start, landing

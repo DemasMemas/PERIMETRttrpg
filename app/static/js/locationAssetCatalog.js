@@ -15,6 +15,26 @@ const scannedFurniture = Object.fromEntries([
     source: `https://www.fab.com/listings/${listing}`, license: 'Fab Standard License',
 }]));
 
+const polyHaven = (asset) => `https://polyhaven.com/a/${asset}`;
+const fabListing = (id) => `https://www.fab.com/listings/${id}`;
+const streetModel = (file, source, license = 'CC0', version) => {
+    const versionQuery = version ? `?v=${version}` : '';
+    return {
+        renderMode: 'glb', modelPath: `/static/models/art/${file}.glb${versionQuery}`,
+        thumbnailImage: `/static/textures/catalog/${file}.webp${versionQuery}`,
+        pivot: 'bottom-center', encodeSRGBOutput: true, textureAnisotropy: 8, allowTint: true,
+        source, license,
+    };
+};
+const householdReplacements = {
+    tv_crt: streetModel('household-television-zokia', polyHaven('Television_01')),
+    switchboard: streetModel('street-utility-box', polyHaven('utility_box_01'), 'CC0', 2),
+    trash_bin: { ...streetModel('street-metal-bin', polyHaven('metal_trash_can')), visualDimensions: [.39, .33, .55] },
+    tire: streetModel('street-old-tyre', polyHaven('old_tyre')),
+    tin_can: streetModel('street-rusty-can', polyHaven('can_rusted'), 'CC0', 2),
+    bottle: streetModel('street-glass-bottle', polyHaven('wine_bottles_01'), 'CC0', 2),
+};
+
 export const LOCATION_ASSETS = Object.freeze([
     { id: 'floor_opening', group: 'Постройки', label: 'Межэтажный проём', icon: '□', kind: 'structure', color: '#58604d', passable: true, dimensions: [1, 1, 0.05] },
     { id: 'ladder', group: 'Постройки', label: 'Вертикальная лестница', icon: '☷', kind: 'structure', color: '#806347', passable: true, dimensions: [0.9, 0.9, 2.4] },
@@ -28,6 +48,14 @@ export const LOCATION_ASSETS = Object.freeze([
     { id: 'stairs', group: 'Постройки', label: 'Лестничный марш', icon: '▤', kind: 'structure', color: '#969083', dimensions: [1.2, 3.6, 2.4] },
     { id: 'opening', baseType: 'door', group: 'Постройки', label: 'Дверной проём', icon: '▯', kind: 'structure', color: '#80786c', dimensions: [0.9, 0.18, 2] },
     { id: 'door', group: 'Постройки', label: 'Дверь', icon: '▯', kind: 'structure', color: '#75573b', dimensions: [0.9, 0.18, 2] },
+    ...[
+        ['door_entrance', 'Подъездная дверь', '#59695e', [.98, .18, 2]],
+        ['door_steel', 'Металлическая дверь', '#534c43', [.95, .18, 2]],
+        ['door_grille', 'Дверь-решётка', '#4d514a', [.92, .16, 2]],
+        ['door_sealed', 'Гермодверь', '#60604a', [1.08, .24, 2.05]],
+    ].map(([id, label, color, dimensions]) => ({id, label, color, dimensions, baseType:'door',
+        group:'Постройки', icon:'▯', kind:'structure',
+        ...(id === 'door_grille' ? {properties:{blocks_vision:false,mesh_cover:true}} : {})})),
     { id: 'window', group: 'Постройки', label: 'Окно', icon: '▧', kind: 'structure', color: '#9bb7bc', elevation: 1, dimensions: [1.2, 0.14, 1] },
     { id: 'fence', group: 'Постройки', label: 'Забор', icon: '╫', kind: 'structure', color: '#8b7458', dimensions: [2, 0.15, 1.2] },
     { id: 'table', group: 'Мебель', label: 'Стол', icon: '▤', kind: 'structure', color: '#806044', dimensions: [1.4, 0.8, 1], visual: {renderMode:'procedural',family:'household',modelId:'dining_table',pivot:'bottom-center',orientation:0} },
@@ -74,8 +102,14 @@ export const LOCATION_ASSETS = Object.freeze([
     {"id":"household_refrigerator","container":true,"group":"Кухня и быт","label":"Старый холодильник","icon":"▤","kind":"structure","color":"#86735b","dimensions":[0.6,0.62,1.55],"visual":{"renderMode":"procedural","family":"household","pivot":"bottom-center","orientation":0}},
     {"id":"household_cooker","container":true,"group":"Кухня и быт","label":"Газовая плита","icon":"▤","kind":"structure","color":"#86735b","dimensions":[0.6,0.6,0.86],"visual":{"renderMode":"procedural","family":"household","pivot":"bottom-center","orientation":0}},
     {"id":"household_kitchen_cabinet","container":true,"group":"Кухня и быт","label":"Кухонная тумба","icon":"▤","kind":"structure","color":"#86735b","dimensions":[0.8,0.58,0.85],"visual":{"renderMode":"procedural","family":"household","pivot":"bottom-center","orientation":0}},
+    {"id":"household_kitchen_wall_cabinet","container":true,"passable":true,"group":"Кухня и быт","label":"Навесной кухонный шкафчик","icon":"▤","kind":"structure","color":"#86735b","dimensions":[0.78,0.33,0.60],"visual":{"renderMode":"procedural","family":"household","pivot":"bottom-center","orientation":0},"mount":"wall","elevation":1.40},
+    {"id":"household_bath_mat","passable":true,"group":"Кухня и быт","label":"Коврик для ванной","icon":"▧","kind":"structure","color":"#69847d","dimensions":[0.68,0.42,0.025],"visual":{"renderMode":"procedural","family":"household","pivot":"bottom-center","orientation":0}},
+    {"id":"household_dropped_towel","passable":true,"group":"Кухня и быт","label":"Брошенное полотенце","icon":"▧","kind":"structure","color":"#b4aaa1","dimensions":[0.59,0.39,0.075],"visual":{"renderMode":"procedural","family":"household","pivot":"bottom-center","orientation":0}},
     {"id":"household_sink","container":true,"group":"Кухня и быт","label":"Тумба с раковиной","icon":"▤","kind":"structure","color":"#86735b","dimensions":[0.8,0.6,0.88],"visual":{"renderMode":"procedural","family":"household","pivot":"bottom-center","orientation":0}},
     {"id":"household_washbasin","group":"Сантехника","label":"Раковина","icon":"▤","kind":"structure","color":"#86735b","dimensions":[0.6,0.48,0.85],"visual":{"renderMode":"procedural","family":"household","pivot":"bottom-center","orientation":0}},
+    { id:'household_pipe_outlets',group:'Сантехника',label:'Открытые трубы',icon:'▤',kind:'structure',
+        color:'#86735b',dimensions:[.28,.09,.26],mount:'wall',elevation:.3,passable:true,
+        visual:{renderMode:'procedural',family:'household',pivot:'bottom-center',orientation:0} },
     {"id":"household_toilet","group":"Сантехника","label":"Унитаз с бачком","icon":"▤","kind":"structure","color":"#86735b","dimensions":[0.4,0.68,0.82],"visual":{"renderMode":"procedural","family":"household","pivot":"bottom-center","orientation":0}},
     {"id":"household_bathtub","group":"Сантехника","label":"Ванна","icon":"▤","kind":"structure","color":"#86735b","dimensions":[0.75,1.6,0.62],"visual":{"renderMode":"procedural","family":"household","pivot":"bottom-center","orientation":0}},
     {"id":"household_wood_stove","container":true,"group":"Кухня и быт","label":"Дровяная печь","icon":"▤","kind":"structure","color":"#86735b","dimensions":[0.85,0.75,2.15],"visual":{"renderMode":"procedural","family":"household","pivot":"bottom-center","orientation":0}},
@@ -191,7 +225,25 @@ export const LOCATION_ASSETS = Object.freeze([
                 thumbnailImage:'/static/textures/household-safe-large.png', encodeSRGBOutput:true,
                 license:'Fab Standard License',
                 source:'https://www.fab.com/listings/1c755817-695b-4eea-9113-ce40946f28b3',
-            } : scannedFurniture[modelId] || {renderMode:'procedural'})}
+            } : householdReplacements[modelId] || scannedFurniture[modelId] || {renderMode:'procedural'})}
+    })),
+    ...[
+        ['street_shed_corrugated', 'Уличный туалет из профнастила', 'Хозяйство', [1.33, 1.5, 2.06],
+            'street-shed-corrugated', fabListing('852bf5b1-c303-4cfc-9c32-96b95c11b49c'), 'Fab Standard License'],
+        ['street_shed_mixed', 'Уличный туалет', 'Хозяйство', [1.03, 1.38, 2.25],
+            'street-shed-mixed', fabListing('86778474-6b1e-40bd-bf95-33e6f81cbd32'), 'Fab Standard License', false, 2],
+        ['street_broken_wood_fence', 'Сломанный деревянный забор', 'Предметы и ограждения', [2.97, .255, 2.02],
+            'street-broken-fence', fabListing('cb94e859-2c2f-4e64-a5d1-b76b11636131'), 'Fab Standard License'],
+        ['street_abandoned_truck', 'Брошенный грузовик', 'Транспорт', [2.03, 5.46, 1.83],
+            'street-truck-olive', fabListing('614d49ee-df24-4492-b422-266d242ab70a'), 'Fab Standard License'],
+        ['street_tyre_stack', 'Стопка шин', 'Мусор и обломки', [.65, .65, .65],
+            'street-tyre-stack', polyHaven('old_tyre'), 'CC0', false, 2],
+        ['street_crushed_bottle', 'Смятая пластиковая бутылка', 'Мусор и обломки', [.067, .208, .067],
+            'street-crushed-bottle', 'https://sketchfab.com/3d-models/low-poly-dirty-plastic-bottle-game-ready-8c86a495c46c4b30b0ea42a61b417d05', 'CC BY 4.0', true, 2],
+    ].map(([id, label, group, dimensions, file, source, license, passable = false, version]) => ({
+        id, label, group, dimensions, passable, kind: 'structure', icon: '▤', color: '#86735b',
+        ...(id === 'street_broken_wood_fence' ? { baseType: 'fence', properties: { cover_class: 'flimsy' } } : {}),
+        visual: streetModel(file, source, license, version),
     })),
     ...[
         ['distillery','Самогонный Аппарат','workbench',[1.6,.7,.9]],
@@ -269,7 +321,6 @@ export const LOCATION_ASSETS = Object.freeze([
     })),
     // BEGIN IMPORTED ASSETS: generated by scripts/asset_import/import.mjs
     {"id":"art_rusty_barrel","label":"Ржавая бочка","baseType":"barrel","kind":"structure","group":"Предметы и ограждения","icon":"◉","color":"#8a6444","dimensions":[0.65,0.65,0.9],"visual":{"renderMode":"glb","modelPath":"/static/models/art/art_rusty_barrel.glb","encodeSRGBOutput":true,"pivot":"bottom-center","orientation":0,"groundClearance":0.008,"source":"https://polyhaven.com/a/Barrel_01","license":"CC0"}},
-    {"id":"art_wooden_crate","label":"Старый деревянный ящик","baseType":"box","kind":"structure","group":"Предметы и ограждения","artStatus":"reference-only","icon":"▣","color":"#8b6b4f","dimensions":[0.8,0.8,0.7],"visual":{"renderMode":"glb","modelPath":"/static/models/art/art_wooden_crate.glb","encodeSRGBOutput":true,"pivot":"bottom-center","orientation":0,"groundClearance":0.008,"source":"https://polyhaven.com/a/wooden_crate_02","license":"CC0"}},
     {"id":"art_chainlink_fence","label":"Сетчатый забор","baseType":"fence","kind":"structure","group":"Предметы и ограждения","icon":"╫","color":"#8b7458","dimensions":[2,0.15,1.2],"visual":{"renderMode":"glb","modelPath":"/static/models/art/art_chainlink_fence.glb","encodeSRGBOutput":true,"shadowExcludedMaterials":["modular_chainlink_fence_wire"],"pivot":"bottom-center","orientation":0,"groundClearance":0.008,"source":"https://polyhaven.com/a/modular_chainlink_fence","license":"CC0"}},
     {"id":"art_rusty_metal","label":"Окрашенный ржавый металл","baseType":"wall","kind":"structure","group":"Поверхности","icon":"▥","color":"#80786c","dimensions":[2,0.2,2.4],"visual":{"renderMode":"pbr","maps":{"color":"/static/materials/art/rusty_metal/color.jpg","normal":"/static/materials/art/rusty_metal/normal.jpg","arm":"/static/materials/art/rusty_metal/arm.jpg"},"source":"https://polyhaven.com/a/rusty_metal_sheet","license":"CC0"}},
     {"id":"art_aged_wood","label":"Состаренное дерево","baseType":"floor","kind":"structure","group":"Поверхности","icon":"▦","color":"#776d5d","dimensions":[2,2,0.12],"visual":{"renderMode":"pbr","maps":{"color":"/static/materials/art/aged_wood/color.jpg","normal":"/static/materials/art/aged_wood/normal.jpg","arm":"/static/materials/art/aged_wood/arm.jpg"},"source":"https://polyhaven.com/a/wood_planks_dirt","license":"CC0"}},
@@ -495,6 +546,7 @@ const streetSubgroups = {
 
 export function locationAssetCategory(asset) {
     if (asset.surfaceTypes) return {group: 'Постройки', subgroup: {wall: 'Отделка стен', floor: 'Напольные покрытия', roof: 'Кровельные материалы'}[asset.baseType]};
+    if (asset.baseType === 'door' || asset.id === 'door') return {group:'Постройки',subgroup:'Двери и проёмы'};
     if (asset.group === 'Растительность' || asset.group === 'Природа') {
         if (asset.id === 'tent') return { group: 'Улица', subgroup: 'Двор и хозяйство' };
         if (asset.id === 'rock' || asset.id.startsWith('swamp_rock_')) return { group: 'Природа', subgroup: 'Камни' };

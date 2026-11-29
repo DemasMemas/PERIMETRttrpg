@@ -172,6 +172,51 @@ test('walls meet without both protruding through an outside corner', async () =>
     assert.ok(Math.abs(verticalPlan.spans[0].end - 0.9) < 1e-8);
 });
 
+test('перегородка примыкает сбоку к короткому концу стены без наложения верхних граней', async () => {
+    const {wallVisualPlan} = await load('locationArchitecture.js');
+    const wall = (id, x, z, width, rotation) => ({
+        id, type: 'wall', tile_x: Math.floor(x), tile_y: Math.floor(z),
+        properties: {building_id: 'house', offset_x: x % 1 - .5, offset_z: z % 1 - .5,
+            rotation, dimensions: {width, depth: .16, height: 2.4}},
+    });
+    const host = wall(1, 4, 4, 4, 0);
+    const branch = wall(2, 5.65, 5.5, 3, -Math.PI / 2);
+    const layout = [host, branch];
+    assert.ok(Math.abs(wallVisualPlan(branch, layout).spans[0].start + 1.422) < 1e-6);
+    assert.equal(wallVisualPlan(host, layout).spans.at(-1).end, 2);
+
+    const crossing = [wall(3, 5, 5, 6, -Math.PI / 2), wall(4, 3.5, 5, 3, 0), wall(5, 6.5, 5, 3, 0)];
+    assert.equal(wallVisualPlan(crossing[0], crossing).spans[0].start, -3);
+    assert.ok(Math.abs(wallVisualPlan(crossing[1], crossing).spans[0].end - 1.422) < 1e-6);
+    assert.ok(Math.abs(wallVisualPlan(crossing[2], crossing).spans[0].start + 1.422) < 1e-6);
+});
+
+test('Смещённые перегородки у двери сходятся без выступающих торцов и сохраняют ступенчатый стык', async () => {
+    const { wallVisualPlan } = await load('locationArchitecture.js');
+    const piece = (id, x, z, width, rotation = 0, type = 'wall') => ({
+        id, type, tile_x: Math.floor(x), tile_y: Math.floor(z),
+        properties: { building_id: 'house', layout_generation: { version: 1 },
+            offset_x: x - Math.floor(x) - .5, offset_z: z - Math.floor(z) - .5, rotation,
+            dimensions: { width, depth: .14, height: type === 'wall' ? 2.4 : 2 } },
+    });
+    const front = piece(1, 1.1, 2, 2.2);
+    const side = piece(2, 2, 3, 2.4, -Math.PI / 2);
+    const door = piece(3, 1.3, 2, .88, 0, 'door');
+    const objects = [front, side, door];
+    const frontPlan = wallVisualPlan(front, objects);
+    const sidePlan = wallVisualPlan(side, objects);
+    assert.ok(Math.abs(frontPlan.pose.x + frontPlan.spans.at(-1).end - 2.07) < 1e-8);
+    assert.ok(Math.abs(sidePlan.pose.z + sidePlan.spans[0].start - 2.07) < 1e-8);
+    assert.equal(frontPlan.openings.length, 1);
+
+    const rear = piece(4, 3.1, 1.8, 2.2);
+    objects.push(rear);
+    const joinedSide = wallVisualPlan(side, objects);
+    const joinedRear = wallVisualPlan(rear, objects);
+    assert.ok(Math.abs(joinedSide.pose.z + joinedSide.spans[0].start - 1.87) < 1e-8);
+    assert.ok(Math.abs(joinedRear.pose.x + joinedRear.spans[0].start - 1.93) < 1e-8);
+});
+
 test('aligned door cuts an opening and leaves a lintel above the frame', async () => {
     const { doorOnWall, wallVisualPlan } = await load('locationArchitecture.js');
     const wall = { id: 1, type: 'wall', tile_x: 1, tile_y: 1,
@@ -258,7 +303,8 @@ test('door frame follows its wall height and color while its panel stays separat
     const trim = doorTrimLayout(0.9, 2, frame);
     assert.ok(trim.postX + 0.09 / 2 < 0.45);
     assert.ok(trim.postX + 0.09 / 2 > 0.44);
-    assert.equal(trim.lintelWidth, 0.9);
+    assert.equal(trim.lintelWidth, 0.9 - 0.012);
+    assert.ok(Math.abs(trim.postY + trim.postHeight / 2 - (trim.lintelY - 0.06)) < 1e-8);
     assert.ok(trim.lintelY + 0.06 < 2);
     assert.ok(trim.lintelY + 0.06 > 1.99);
     assert.ok(trim.pivotX + trim.panelWidth < trim.postX - 0.09 / 2);
@@ -278,8 +324,8 @@ test('door frame follows its wall height and color while its panel stays separat
     assert.equal(standalone.color, '#4e3829');
     const scene = read('locationScene.js');
     assert.match(scene, /const frame = doorFrameStyle\(obj, relatedObjects \|\| \[\]\)/);
-    assert.match(scene, /const frameMaterial = makeLining\(frame\.color\)/);
-    assert.match(scene, /new THREE\.BoxGeometry\(jamb, trim\.postHeight, frame\.depth\)/);
+    assert.match(scene, /const frameDepth = entranceFrame \? Math\.min\(frame\.depth, \.13\) : frame\.depth/);
+    assert.match(scene, /new THREE\.BoxGeometry\(jamb, trim\.postHeight, frameDepth\)/);
 });
 
 test('house wall wear is slight and localized to the base, corners, and entrance', async () => {

@@ -82,6 +82,14 @@ test('darkness brush paints and erases square areas without leaving the map', as
     assert.equal(paintDarkTiles(erased, 5, 4, 1, 1, 0, true), erased);
 });
 
+test('затемнение одной клетки можно стирать отдельно на каждом этаже', async () => {
+    const {paintDarkTiles}=await import(darknessUrl);
+    const ground=[{x:2,z:2}];
+    const painted=paintDarkTiles(ground,5,5,2,2,0,false,-1);
+    assert.deepEqual(painted,[...ground,{x:2,z:2,level:-1}]);
+    assert.deepEqual(paintDarkTiles(painted,5,5,2,2,0,true,-1),ground);
+});
+
 test('sunlight casts shadows and local sources refresh the permanent field', () => {
     const scene = read('locationScene.js');
     const roof = read('locationRoof.js');

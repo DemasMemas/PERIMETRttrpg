@@ -34,7 +34,8 @@ export function sameLocationLightingSettings(left, right) {
     if (a.dark_tiles.length !== b.dark_tiles.length || a.local_lights.length !== b.local_lights.length) return false;
     for (let index = 0; index < a.dark_tiles.length; index++) {
         if (a.dark_tiles[index].x !== b.dark_tiles[index].x
-            || a.dark_tiles[index].z !== b.dark_tiles[index].z) return false;
+            || a.dark_tiles[index].z !== b.dark_tiles[index].z
+            || (a.dark_tiles[index].level ?? 0) !== (b.dark_tiles[index].level ?? 0)) return false;
     }
     for (let index = 0; index < a.local_lights.length; index++) {
         const source = a.local_lights[index];

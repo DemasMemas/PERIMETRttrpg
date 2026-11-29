@@ -29,6 +29,7 @@ export function electricFixtureLightSource(object, includeOff = false) {
         z: Number(object.tile_y) + 0.5 + Number(properties.offset_z || 0) + Math.cos(rotation) * forward-Math.sin(rotation)*lateral,
         tileX: Number(object.tile_x),
         tileZ: Number(object.tile_y),
+        level: Number(properties.level) || 0,
         height: Number(properties.elevation || 0)
             + (standing?Number(dimensions.height||(object.type==='household_street_lamp'?5:1.65))*.94
                 :object.type === 'ceiling_bulb' ? ceilingBulbYOffset(dimensions) : wallBulbYOffset(dimensions)),

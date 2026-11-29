@@ -2,20 +2,21 @@ import { doorOnWall, structurePose, surfaceHasBreach, wallBreachBounds } from '.
 
 const key = (x, z) => `${x},${z}`;
 
-export function paintDarkTiles(tiles, width, height, centerX, centerZ, radius, erase = false) {
-    const existing = new Set(tiles.map(tile => key(tile.x, tile.z)));
+export function paintDarkTiles(tiles, width, height, centerX, centerZ, radius, erase = false, level = 0) {
+    const onLevel = tile => (tile.level ?? 0) === level;
+    const existing = new Set(tiles.filter(onLevel).map(tile => key(tile.x, tile.z)));
     const next = tiles.slice();
     let changed = false;
     for (let z = Math.max(0, centerZ - radius); z <= Math.min(height - 1, centerZ + radius); z++) {
         for (let x = Math.max(0, centerX - radius); x <= Math.min(width - 1, centerX + radius); x++) {
             const cell = key(x, z);
             if (erase ? existing.delete(cell) : !existing.has(cell)) {
-                if (!erase) { existing.add(cell); next.push({ x, z }); }
+                if (!erase) { existing.add(cell); next.push({ x, z, ...(level ? {level} : {}) }); }
                 changed = true;
             }
         }
     }
-    return changed ? (erase ? next.filter(tile => existing.has(key(tile.x, tile.z))) : next) : tiles;
+    return changed ? (erase ? next.filter(tile => !onLevel(tile) || existing.has(key(tile.x, tile.z))) : next) : tiles;
 }
 
 function segmentCrossing(start, end, wall, pose = structurePose(wall)) {
@@ -86,8 +87,8 @@ export function lightPathOpen(start, end, objects, sight = null) {
     return true;
 }
 
-export function computeDarknessFactors(width, height, darkTiles, objects, lights, daylight = 1) {
-    const factors = new Float32Array(width * height).fill(1);
+export function computeDarknessFactors(width, height, darkTiles, objects, lights, daylight = 1, base = 1) {
+    const factors = new Float32Array(width * height).fill(base);
     const dark = new Set((darkTiles || []).map(tile => key(tile.x, tile.z)));
     if (!dark.size) return factors;
     const worldSources = [];

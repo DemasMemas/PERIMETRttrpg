@@ -1,19 +1,25 @@
 const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path');
 const read=n=>fs.readFileSync(path.join(__dirname,'../app/static/js',n),'utf8');
 const url=s=>'data:text/javascript;base64,'+Buffer.from(s).toString('base64');
+const {modules:buildingModules}=require('./location_furniture_fixture.cjs');
 async function modules(){const roof=url(read('locationRoofSections.js'));return {r:await import(roof),h:await import(url(read('locationHouseGenerator.js').replace("'./locationRoofSections.js'",`'${roof}'`)))};}
 const contains=(poly,x,z)=>poly.every((a,i)=>{const b=poly[(i+1)%poly.length];return (b[0]-a[0])*(z-a[2])-(b[2]-a[2])*(x-a[0])>1e-8;});
 
 test('Кровля в руинах использует один материал и не продлевает перегородки в чердак',async()=>{
     const {r,h}=await modules();
+    const {I}=await buildingModules();
     for (const [type,material] of [['gable','megascans_corrugated_metal'],['flat','megascans_concrete_floor']]) {
-        const plan=h.planBuildingShell({minX:0,minZ:0,width:12,depth:10,storeys:2,buildingId:'house',seed:'different walls',roofType:type,condition:'ruins'});
+        const options={minX:0,minZ:0,width:12,depth:10,storeys:2,buildingId:'house',seed:'different walls',roofType:type};
+        const plan=h.planBuildingShell({...options,condition:'ruins'});
         const roofs=plan.objects.filter(o=>o.type==='roof');
         assert.ok(roofs.length && roofs.every(o=>o.properties.surface_material===material));
-        const partitions=plan.objects.filter(r.isInteriorPartition);
-        assert.ok(partitions.length && partitions.every(o=>o.properties.dimensions.height===2.4 && !o.properties.roof_wall));
-        const wall={type:'wall',tile_x:5,tile_y:5,properties:{level:1,visual_asset:'inner_wall',dimensions:{width:3,depth:.14,height:2.4}}};
-        assert.ok(!r.planEditableRoofs([...plan.objects,wall],roofs[0].properties.roof_section.bodies).walls.some(o=>o.object===wall));
+        const intact=h.planBuildingShell({...options,condition:'intact'});
+        const layout=I.planBuildingInterior(intact.objects,{...options,level:1,condition:'intact'});
+        assert.equal(layout.error,undefined);
+        const partitions=layout.objects.filter(r.isInteriorPartition);
+        assert.ok(partitions.length && partitions.every(o=>!o.properties.roof_wall));
+        const roofPlan=r.planEditableRoofs([...plan.objects,...partitions],roofs[0].properties.roof_section.bodies);
+        assert.ok(roofPlan.walls.every(({object})=>!r.isInteriorPartition(object)));
     }
 });
 test('волны профнастила направлены вдоль ската и сходятся на стыке секций', async () => {
@@ -23,17 +29,21 @@ test('волны профнастила направлены вдоль скат
     const edge = (z0, z1) => {
         const {roof_section:section} = R.roofSectionProperties([body], R.roofRect(0,z0,6,z1), 3,(z0+z1)/2,0);
         const geometry = R.createCorrugatedRoofGeometry(THREE, R.roofSectionPanels(section), {section, ...section.nativeSize});
-        const {position, uv, color} = geometry.attributes;
+        const {position, uv, color, roofWaveOffset} = geometry.attributes;
+        const flatHeights = [];
         const vertices = [];
         for (let i = 0; i < position.count; i++) {
             if (color.getX(i) !== 1) continue;
             const x = position.getX(i) + section.origin[0];
             const z = position.getZ(i) + section.origin[1];
             assert.ok(Math.abs(uv.getX(i) + z / 2) < 1e-6);
-            if (Math.abs(z - 2.1) < 1e-6) vertices.push([x, position.getY(i), uv.getX(i), uv.getY(i)]);
+            const wave = roofWaveOffset.getX(i);
+            if (Math.abs(x - 6) < 1e-6) flatHeights.push(position.getY(i) - wave);
+            if (Math.abs(z - 2.1) < 1e-6) vertices.push([x, position.getY(i), uv.getX(i), uv.getY(i), wave]);
         }
         geometry.dispose();
         assert.ok(vertices.length >= 2);
+        assert.ok(flatHeights.length > 2 && Math.max(...flatHeights) - Math.min(...flatHeights) < 1e-6);
         return [...new Set(vertices.map(vertex => vertex.map(value => value.toFixed(6)).join(',')))].sort();
     };
     assert.deepEqual(edge(0, 2.1), edge(2.1, 4));

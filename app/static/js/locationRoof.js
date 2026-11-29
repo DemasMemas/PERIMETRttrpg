@@ -188,17 +188,36 @@ export function applyInteriorFloorShade(material, width, depth, entrance = null)
     const previousCompile = material.onBeforeCompile;
     const previousKey = material.customProgramCacheKey?.bind(material);
     const intensity = { value: 0 };
+    const shape = [width / 2, depth / 2, ...(entrance || [0, 0])];
     material.userData.interiorShade = intensity;
+    material.userData.interiorFloorShape = {shape, hasEntrance: entrance ? 1 : 0};
     material.customProgramCacheKey = () => `${previousKey ? previousKey() : ''}:interior-floor-shade`;
-    material.onBeforeCompile = shader => {
-        previousCompile?.(shader);
+    material.onBeforeCompile = (shader, renderer) => {
+        previousCompile?.call(material, shader, renderer);
         shader.uniforms.interiorShadeIntensity = intensity;
         shader.uniforms.interiorFloorHalfSize = { value: [width / 2, depth / 2] };
         shader.uniforms.interiorEntrance = { value: entrance || [0, 0] };
         shader.uniforms.interiorEntranceEnabled = { value: entrance ? 1 : 0 };
         shader.vertexShader = shader.vertexShader
-            .replace('#include <common>', '#include <common>\nvarying vec2 vInteriorFloorXZ;')
-            .replace('#include <project_vertex>', 'vInteriorFloorXZ = position.xz;\n#include <project_vertex>');
+            .replace('#include <common>', `#include <common>
+                varying vec2 vInteriorFloorXZ;
+                #ifdef LOCATION_BATCHED_FLOOR
+                    attribute vec4 locationFloorLocal;
+                    attribute vec4 locationFloorShape;
+                    varying vec2 vInteriorFloorFlags;
+                    varying vec4 vInteriorFloorShape;
+                #endif
+            `)
+            .replace('#include <project_vertex>', `
+                #ifdef LOCATION_BATCHED_FLOOR
+                    vInteriorFloorXZ = locationFloorLocal.xy;
+                    vInteriorFloorFlags = locationFloorLocal.zw;
+                    vInteriorFloorShape = locationFloorShape;
+                #else
+                    vInteriorFloorXZ = position.xz;
+                #endif
+                #include <project_vertex>
+            `);
         shader.fragmentShader = shader.fragmentShader
             .replace('#include <common>', `#include <common>
                 varying vec2 vInteriorFloorXZ;
@@ -206,19 +225,35 @@ export function applyInteriorFloorShade(material, width, depth, entrance = null)
                 uniform vec2 interiorFloorHalfSize;
                 uniform vec2 interiorEntrance;
                 uniform float interiorEntranceEnabled;
+                #ifdef LOCATION_BATCHED_FLOOR
+                    varying vec2 vInteriorFloorFlags;
+                    varying vec4 vInteriorFloorShape;
+                #endif
             `)
             .replace('#include <color_fragment>', `#include <color_fragment>
-                float interiorWallDistance = min(interiorFloorHalfSize.x - abs(vInteriorFloorXZ.x),
-                    interiorFloorHalfSize.y - abs(vInteriorFloorXZ.y));
+                #ifdef LOCATION_BATCHED_FLOOR
+                    vec2 interiorHalfSize = vInteriorFloorShape.xy;
+                    vec2 interiorDoor = vInteriorFloorShape.zw;
+                    float interiorIntensity = vInteriorFloorFlags.x;
+                    float interiorHasDoor = vInteriorFloorFlags.y;
+                #else
+                    vec2 interiorHalfSize = interiorFloorHalfSize;
+                    vec2 interiorDoor = interiorEntrance;
+                    float interiorIntensity = interiorShadeIntensity;
+                    float interiorHasDoor = interiorEntranceEnabled;
+                #endif
+                float interiorWallDistance = min(interiorHalfSize.x - abs(vInteriorFloorXZ.x),
+                    interiorHalfSize.y - abs(vInteriorFloorXZ.y));
                 float interiorOcclusion = 0.12 + 0.14
                     * (1.0 - smoothstep(0.0, 1.15, interiorWallDistance));
                 vec2 interiorEdge = 1.0 - smoothstep(vec2(0.0), vec2(0.8),
-                    interiorFloorHalfSize - abs(vInteriorFloorXZ));
+                    interiorHalfSize - abs(vInteriorFloorXZ));
                 interiorOcclusion += 0.035 * interiorEdge.x * interiorEdge.y;
-                vec2 entranceDelta = vInteriorFloorXZ - interiorEntrance;
-                interiorOcclusion += interiorEntranceEnabled * 0.045
+                vec2 entranceDelta = vInteriorFloorXZ - interiorDoor;
+                interiorOcclusion += interiorHasDoor * 0.045
                     * (1.0 - smoothstep(0.05, 1.6, dot(entranceDelta, entranceDelta)));
-                diffuseColor.rgb *= 1.0 - interiorShadeIntensity * interiorOcclusion;
+                diffuseColor.rgb *= 1.0 - interiorIntensity * interiorOcclusion;
             `);
     };
+    material.onBeforeCompile.locationBatch = {previousCompile, batchKey:'interior-floor-shade'};
 }

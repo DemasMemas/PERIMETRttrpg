@@ -21,8 +21,23 @@ export function createBasementCutaway(THREE) {
     const hooks = new WeakMap();
     const shadowMaterials = new Set();
     let signature = '';
+    function hasCutaway(material) {
+        const cutaway = hooks.get(material);
+        if (!cutaway) return false;
+        const { portableLightBeam, directionalLightFieldPrototype } = material.userData || {};
+        let compile = material.onBeforeCompile;
+        // Поле света и фонари сохраняют предыдущий обработчик при подключении.
+        // Пока вырез подвала в этой цепочке, повторная обёртка меняет только ключ программы.
+        while (compile) {
+            if (compile === cutaway) return true;
+            if (compile === portableLightBeam?.compile) compile = portableLightBeam.previousCompile;
+            else if (compile === directionalLightFieldPrototype?.compile) compile = directionalLightFieldPrototype.previousCompile;
+            else break;
+        }
+        return false;
+    }
     function attach(material) {
-        if (!material || hooks.get(material) === material.onBeforeCompile) return;
+        if (!material || hasCutaway(material)) return;
         materials.add(material);
         const before = material.onBeforeCompile;
         const originalKey = material.customProgramCacheKey();
@@ -63,6 +78,7 @@ export function createBasementCutaway(THREE) {
         material.needsUpdate = true;
     }
     return {
+        get active() { return uniforms.basementRectCount.value > 0; },
         attachMaterial: attach,
         update(footprints) {
             const next = JSON.stringify(footprints.map(p => [p.x,p.z,p.width,p.depth,p.axis.x,p.axis.z]));

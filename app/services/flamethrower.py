@@ -208,7 +208,8 @@ def fire(actor,state,plan):
     data=actor.character.data;weapon=data['weapons'][plan['weapon_index']];fuel,air=resources(data,weapon)
     mixture=FUELS[plan['fuel']];kind=plan['kind'];mode=plan['mode']
     strength=C._weapon_strength_profile(actor,weapon)
-    check=C._narrative_skill_check(data,'skills.physical.shooting',darkness=C._is_dark_at_position(actor.location,plan['x'],plan['y']),
+    check=C._narrative_skill_check(data,'skills.physical.shooting',darkness=C._is_dark_at_position(
+        actor.location,plan['x'],plan['y'],level=actor.floor_level or 0),
         roll_bonus=weapon_stat(weapon,'accuracy',-1 if kind=='jet' else 6)-strength['accuracy_penalty']-C._equipment_accuracy_penalty(data),weather=weather_at(actor.location,actor))
     success=check['roll']==20 or check['roll']!=1 and check['total']>=12
     x,y=plan['x'],plan['y']

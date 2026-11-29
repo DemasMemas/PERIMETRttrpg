@@ -1,4 +1,4 @@
-import { STOREY_HEIGHT, doorOnWall, floorVisualPose, structureLevel, structureLevelOffset,
+import { STOREY_HEIGHT, doorOnWall, floorVisualPose, structureBuildingId, structureLevel, structureLevelOffset,
     structurePose, wallVisualPlan } from './locationArchitecture.js';
 import { createDirectionalLightField, createDirectionalLightFieldTexture,
     applyDirectionalLightFieldMaterial, removeDirectionalLightFieldMaterial } from './locationDirectionalLightFieldPrototype.js';
@@ -15,8 +15,21 @@ function insideFloor(x, z, pose) {
 
 export function locationStaticLightFieldInputs(data, sources, tileHeightAt) {
     const objects = data.objects || [];
+    const buildings = new Map();
+    const groups = new Map();
+    for (const object of objects) {
+        if (!['wall','door','window','floor'].includes(object.type)) continue;
+        const building = structureBuildingId(object), level = structureLevel(object);
+        if (!buildings.has(building)) buildings.set(building, new Map());
+        const storeys = buildings.get(building);
+        if (!storeys.has(level)) storeys.set(level, {architecture:[], doors:[]});
+        const group = storeys.get(level);
+        group.architecture.push(object);
+        if (object.type === 'door') group.doors.push(object);
+        groups.set(object,group);
+    }
     const floors = objects.filter(object => object.type === 'floor').map(object => ({
-        level: structureLevel(object), pose: floorVisualPose(object, objects),
+        level: structureLevel(object), pose: floorVisualPose(object, groups.get(object).architecture),
         y: tileHeightAt(object.tile_x, object.tile_y) + structureLevelOffset(object)
             + Number(object.properties?.elevation || 0) + 0.035,
     }));
@@ -38,7 +51,8 @@ export function locationStaticLightFieldInputs(data, sources, tileHeightAt) {
     const wallMountedDoors = new Set();
     for (const wall of objects) {
         if (wall.type !== 'wall') continue;
-        const { pose, spans } = wallVisualPlan(wall, objects);
+        const group = groups.get(wall);
+        const { pose, spans } = wallVisualPlan(wall, group.architecture);
         const level = structureLevel(wall);
         const baseY = tileHeightAt(wall.tile_x, wall.tile_y) + structureLevelOffset(wall)
             + Number(wall.properties?.elevation || 0);
@@ -50,8 +64,8 @@ export function locationStaticLightFieldInputs(data, sources, tileHeightAt) {
                 bottomY: baseY + bottom, topY: baseY + top });
         };
         for (const span of spans) add(span.start, span.end, span.bottom, span.top);
-        for (const portal of objects) {
-            if (portal.type !== 'door' || portal.properties?.is_open) continue;
+        for (const portal of group.doors) {
+            if (portal.properties?.is_open) continue;
             const opening = doorOnWall(portal, wall);
             if (opening) {
                 wallMountedDoors.add(portal);
@@ -78,7 +92,8 @@ export function locationStaticLightFieldInputs(data, sources, tileHeightAt) {
 }
 
 export function createLocationDirectionalLightField(THREE, data, sources, tileHeightAt,
-    maxTextureSize = Infinity) {
+    maxTextureSize = Infinity, { createWorker = typeof Worker === 'function' ?
+        () => new Worker(new URL('./locationStaticLightFieldWorker.js',import.meta.url), {type:'module'}) : null } = {}) {
     const startedAt = performance.now();
     const inputs = locationStaticLightFieldInputs(data, sources, tileHeightAt);
     const samplesPerMeter = LOCATION_DIRECTIONAL_FIELD_SAMPLES_PER_METER;
@@ -93,11 +108,63 @@ export function createLocationDirectionalLightField(THREE, data, sources, tileHe
         throw new Error('Directional light field exceeds the texture or memory limit');
     }
     const prepareMs = performance.now() - startedAt;
-    const field = createDirectionalLightField({ width: inputs.width, height: inputs.height,
-        levels: inputs.levels, samplesPerMeter });
+    const config = {width:inputs.width,height:inputs.height,levels:inputs.levels,samplesPerMeter};
+    const field = createDirectionalLightField(config);
     const stats = { ...field.rebuild({ lamps: inputs.lamps, walls: inputs.walls }), prepareMs, totalMs: performance.now() - startedAt };
     const texture = createDirectionalLightFieldTexture(THREE, field);
-    return {
+    let worker = null, queued = null, inFlight = null, workerFailed = false, disposed = false, revision = 0;
+    let workerTimeout = null;
+    function rebuildSync(job) {
+        lightField.stats = { ...field.rebuild({lamps:job.inputs.lamps,walls:job.inputs.walls}),
+            totalMs:performance.now()-job.startedAt };
+        lightField.inputs = job.inputs;
+        texture.needsUpdate = true;
+    }
+    function disableWorker() {
+        clearTimeout(workerTimeout);
+        workerTimeout = null;
+        worker?.terminate();
+        worker = null;
+        workerFailed = true;
+        const latest = queued || inFlight;
+        queued = inFlight = null;
+        if (!disposed && latest) rebuildSync(latest);
+    }
+    function sendQueued() {
+        if (disposed || inFlight || !queued) return;
+        inFlight = queued;
+        queued = null;
+        try {
+            if (!worker) {
+                worker = createWorker();
+                worker.onerror = disableWorker;
+                worker.onmessageerror = disableWorker;
+                worker.onmessage = ({data:result}) => {
+                    if (disposed || !inFlight || result.revision !== inFlight.revision) return;
+                    if (result.error || result.pixels?.length !== field.pixels.length) {
+                        disableWorker();
+                        return;
+                    }
+                    clearTimeout(workerTimeout);
+                    workerTimeout = null;
+                    if (result.revision === revision) {
+                        field.pixels.set(result.pixels);
+                        field.hasLight.value = result.hasLight;
+                        lightField.stats = {...result.stats,totalMs:performance.now()-inFlight.startedAt, offThread:true};
+                        lightField.inputs = inFlight.inputs;
+                        texture.needsUpdate = true;
+                    }
+                    inFlight = null;
+                    sendQueued();
+                };
+            }
+            worker.postMessage({config,revision:inFlight.revision,lamps:inFlight.inputs.lamps,walls:inFlight.inputs.walls});
+            workerTimeout = setTimeout(disableWorker, 5000);
+        } catch {
+            disableWorker();
+        }
+    }
+    const lightField = {
         directional: true, field, texture, stats, inputs,
         update(nextData, nextSources) {
             const updateStartedAt = performance.now();
@@ -106,9 +173,11 @@ export function createLocationDirectionalLightField(THREE, data, sources, tileHe
                 || next.levels.length !== field.levels.length
                 || next.levels.some((level, index) => level.id !== field.levels[index].id
                     || level.y !== field.levels[index].y)) return false;
-            this.inputs = next;
-            this.stats = { ...field.rebuild({ lamps: next.lamps, walls: next.walls }), totalMs: performance.now() - updateStartedAt };
-            texture.needsUpdate = true;
+            const job = {inputs:next,startedAt:updateStartedAt,revision:++revision};
+            if (createWorker && !workerFailed) {
+                queued = job;
+                sendQueued();
+            } else rebuildSync(job);
             return true;
         },
         attach(material, level) {
@@ -117,6 +186,11 @@ export function createLocationDirectionalLightField(THREE, data, sources, tileHe
             applyDirectionalLightFieldMaterial(material, texture, field, level);
         },
         detach(material) { removeDirectionalLightFieldMaterial(material); },
-        dispose() { texture.dispose(); },
+        dispose() {
+            disposed = true;
+            disableWorker();
+            texture.dispose();
+        },
     };
+    return lightField;
 }

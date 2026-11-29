@@ -6,6 +6,28 @@ const vm = require('node:vm');
 const sceneContext = require('./helpers/locationSceneContext.cjs');
 const createSceneContext = values => vm.createContext(sceneContext(values));
 
+test('группировка программ сохраняет порядок слоёв и специальных команд',async()=>{
+    const T = await import('../app/static/js/threeRuntime.js');
+    const {installLocationOpaqueOrder} = await import('../app/static/js/locationOpaqueOrder.js');
+    const scene = new T.Scene(), states = new WeakMap();
+    function item(id,program,renderOrder=0,options={}) {
+        const material = new T.MeshStandardMaterial(options);
+        states.set(material,{currentProgram:{id:program}});
+        return {id,material,object:{isMesh:true},renderOrder,groupOrder:0};
+    }
+    const anchors = [item(1,7),item(2,3),item(3,7),item(4,7,0,{polygonOffset:true}),
+        item(5,7),item(6,3),item(7,7),item(8,3,1)];
+    const list = {opaque:[],sort(){this.opaque=[...anchors];}};
+    const draw = installLocationOpaqueOrder({renderLists:{get:()=>list},properties:states},scene,T);
+    draw(()=>{
+        list.sort();
+        assert.deepEqual(list.opaque.map(entry=>entry.id),[1,3,2,4,5,7,6,8]);
+    });
+    list.sort();
+    assert.deepEqual(list.opaque,anchors);
+    anchors.forEach(entry=>entry.material.dispose());
+});
+
 function frameHarness(local) {
     const source = fs.readFileSync(path.join(__dirname, '../app/static/js/',
         local ? 'locationScene.js' : 'lobby3d.js'), 'utf8');
@@ -19,6 +41,7 @@ function frameHarness(local) {
         performance: { now: () => 100 }, document: { hidden: false }, window: { isLocationActive: false },
         requestAnimationFrame: mark('schedule'), lastTime: 0, previousFrameTime: 0,
         renderer: { render: mark('render'), domElement: { height: 720 } },
+        drawOpaqueOrder: draw=>draw(),
         labelRenderer: {}, labelScene: { children: [] },
         controls: { update: mark('controls') }, scene: { updateMatrixWorld() {} }, camera: {},
         worldCameraChanged: false, worldShadowsDirty: false, fitWorldShadowCamera: mark('fitShadows'),
@@ -27,8 +50,10 @@ function frameHarness(local) {
         finishInitialLocationState: null, positionFirstPersonCamera: () => null,
         refreshGmRelocationPreview() {}, portableLightRenderer: null, locationWeather: null,
         updateFirstPersonNightVisionGlare() {}, firstPersonView: null,
-        movementMapVersion: 0, terrainSurfaceMesh: null, locationWaterReflection: null, locationContactShadows: null,
-        locationGrassDistance: 0,
+        movementMapVersion: 0, terrainSurfaceMesh: null, locationTerrainHull: null,
+        locationWaterReflection: null, locationContactShadows: null,
+        locationGrassDistance: 0, grassDetailGroup: null, updateNaturalGrassLod: mark('grassLod'),
+        locationSceneryDetail: true, locationSceneryLod: { draw: (_camera, _fade, _version, render) => render() },
         crystalCloudMeshes: new Map(), characterModels: new Map(), perchedCrowIdles: new Map(), locationCrowFlight: null,
         locationDirectionalLight: null, locationAmbientLight: null,
         renderHoveredCharacterLabel: mark('hoveredLabel'), locationHoverNeedsCheck: false,
@@ -44,9 +69,15 @@ function frameHarness(local) {
         locationFrameDiagnostics: null, worldFrameDiagnostics: null, locationCharacterCulling: null, locationCharacterLod: null,
         characterVariants: { prepare() {}, draw: render => render() },
         updateLampRenderLights: mark('lampLights'), updateLampPreviewLights: mark('lampPreviewLights'), lampEditTrace: null,
-        locationShadowPass: null, locationRenderBatches: null, locationShadowCache: null,
+        locationShadowPass: null, locationShadowCache: null, locationStaticLayer: null,
+        locationRenderBatches: {prepare() {}, restore() {}, clearCameraCulling() {}, clearOccludedIndices() {},
+            combineOcclusion: (a, b) => a || b,
+            withCameraCulling: (_camera, draw) => draw()},
         editMode: false, roofMeshes: [], locationPropOcclusion: { prepare: mark('propOcclusion') },
+        locationBuildingLod: null,
         locationStoreyFade: { restore: mark('storeyRestore') }, prepareLocationStoreyFade: mark('storeyPrepare'),
+        applyLocationStoreyFades: mark('storeyApply'),
+        prepareLocationVisualBatches: mark('visualBatches'), locationStaticLightField: null,
         anomalyRenderBatches: { prepare: mark('anomalyPrepare'), restore: mark('anomalyRestore') },
         locationLoadTrace: null, staticFieldFirstFrame: null,
         locationFrameWorkMs: 0, locationSampleFrames: 0,
@@ -57,6 +88,7 @@ function frameHarness(local) {
         refreshWorldTerrainBrushPreview: mark('terrainPreview'),
         animateChunkAnomalies: mark('anomalies'), animateAnomalyEffects: mark('anomalies'),
         animateFireObjectModels: mark('fire'), locationObjectMeshes: [], objectMeshes: [],
+        locationAnimatedRoots: () => ({anomalies:[],fires:[]}),
         locationAnomalyRoots: () => [], lastMouseX: 10, lastMouseY: 10, performRaycast: mark('raycast'),
         postRenderCallbacks: [mark('postRender')], animationFrameId: null,
         worldFpsCounter: fpsCounter, locationFpsCounter: fpsCounter,
@@ -77,6 +109,10 @@ function frameHarness(local) {
         calls.push(['raycast', ...args]);
         context.lastHoverRaycastAt = context.performance.now();
     };
+    if (local) {
+        const mode = source.indexOf('function canOptimizeLocationView()');
+        vm.runInContext(source.slice(mode, source.indexOf('\n}',mode) + 2),context);
+    }
     vm.runInContext(source.slice(start, end), context);
     return { context, calls };
 }
@@ -191,4 +227,24 @@ test('подлокация рисует имя только при наведе�
     context.labelScene.children.push({});
     context.animate(132);
     assert.ok(calls.some(call => call[0] === 'hoveredLabel'), 'рендерер получает кадр для снятия старого имени');
+});
+
+test('обзор редактора сохраняет отсечение, а кисти и изменение размеров используют точный режим', () => {
+    const {context,calls} = frameHarness(true);
+    Object.assign(context,{editMode:true,editorRotateMode:false,editorResizeMode:false,editorPaste:null,objectEdit:null});
+    context.window.locationEditorTool = 'select';
+    context.animate(116);
+    assert.ok(calls.some(call => call[0] === 'propOcclusion'));
+    calls.length = 0;
+    context.editorResizeMode = true;
+    context.animate(132);
+    assert.ok(!calls.some(call => call[0] === 'propOcclusion'));
+    context.editorResizeMode = false;
+    context.objectEdit = {phase:'save'};
+    assert.equal(context.canOptimizeLocationView(),true);
+    context.objectEdit = {phase:'preview'};
+    assert.equal(context.canOptimizeLocationView(),false);
+    context.objectEdit = null;
+    context.window.locationEditorTool = 'terrain';
+    assert.equal(context.canOptimizeLocationView(),false);
 });

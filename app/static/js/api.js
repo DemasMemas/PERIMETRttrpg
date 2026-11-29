@@ -696,6 +696,10 @@ export const Server = {
         return apiFetch(`/lobbies/${lobbyId}/locations/${locationId}`, options);
     },
 
+    async getLocationTileLight(lobbyId, locationId, x, z, level) {
+        return apiFetch(`/lobbies/${lobbyId}/locations/${locationId}/tile-light?x=${x}&z=${z}&level=${level}`);
+    },
+
     async updateLocation(lobbyId, locationId, updates) {
         return apiFetch(`/lobbies/${lobbyId}/locations/${locationId}`, {
             method: 'PUT',

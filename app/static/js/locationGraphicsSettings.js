@@ -33,9 +33,12 @@ export function mountLocationGraphicsSettings(container, apply) {
         value => value ? `${value} м` : 'Вся локация');
     const characterDetail = addSelect('Детализация персонажей', [1, 0], saved?.characterDetail,
         value => value ? 'Автоматическая' : 'Полная');
+    const sceneryDetail = addSelect('Детализация окружения', [1, 0], saved?.sceneryDetail,
+        value => value ? 'Автоматическая' : 'Полная');
     function applySelection(save) {
         const settings = { sunShadow: Number(sunShadow.value),
-            grassDistance: Number(grassDistance.value), characterDetail: Number(characterDetail.value) };
+            grassDistance: Number(grassDistance.value), characterDetail: Number(characterDetail.value),
+            sceneryDetail: Number(sceneryDetail.value) };
         apply(settings);
         if (save) {
             try { localStorage.setItem(storageKey, JSON.stringify(settings)); } catch { /* Настройки действуют до перезагрузки. */ }

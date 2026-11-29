@@ -1,4 +1,37 @@
-// Ordinary procedural building parts, using the editor's existing materials.
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+import { stairStepPlan } from './locationArchitecture.js';
+
+export function createRailedStair(THREE, {width, depth, height}, treadMaterial, railing) {
+    const group = new THREE.Group();
+    const steps = stairStepPlan({width, depth, height});
+    const rise = height / steps.length;
+    const solid = new THREE.Shape();
+    solid.moveTo(-depth / 2, 0);
+    solid.lineTo(depth / 2, height - rise);
+    solid.lineTo(depth / 2, height - rise - .16);
+    solid.lineTo(-depth / 2, -.16);
+    solid.closePath();
+    const slab = new THREE.ExtrudeGeometry(solid,{depth:width,bevelEnabled:false});
+    slab.rotateY(-Math.PI/2).translate(width/2,0,0);
+    group.add(new THREE.Mesh(slab,treadMaterial));
+    const treads = steps.map(step => new THREE.BoxGeometry(step.width, rise * 2, step.depth)
+        .translate(0,step.height-rise,step.z));
+    group.add(new THREE.Mesh(mergeGeometries(treads),treadMaterial));
+    for (const geometry of treads) geometry.dispose();
+
+    const x = width/2 - .045, run = depth - steps[0].depth;
+    const parts = steps.map((step, i) => {
+        const post = i === 0 || i === steps.length - 1 ? .042 : .023;
+        return new THREE.BoxGeometry(post,.9,post).translate(x,step.height + .45,step.z);
+    });
+    parts.push(new THREE.BoxGeometry(.057,.05,Math.hypot(run,height-rise))
+        .rotateX(-Math.atan2(height-rise,run)).translate(x,(height+rise)/2+.91,0));
+    group.add(new THREE.Mesh(mergeGeometries(parts),railing));
+    for (const geometry of parts) geometry.dispose();
+    return group;
+}
+
+// Ordinary building parts, using the editor's existing materials.
 export function createVerticalAccessModel(THREE, object, {width,depth,height}, material) {
     const root = new THREE.Group();
     const metal = object.type === 'floor_opening' ? material

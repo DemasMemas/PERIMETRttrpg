@@ -223,7 +223,20 @@ export function animateAnomalyEffects(roots, time) {
 
 const ANOMALY_BATCH_SIZE = 32;
 
-export function createAnomalyRenderBatches(scene) {
+function visitAnomalyParts(roots, size, visit) {
+    for (const root of roots) {
+        if (!root.visible || root.userData.gmHiddenGhost) continue;
+        const effect = root.userData.anomalyEffect ? root : root.children.find(child => child.userData.anomalyEffect);
+        if (!effect?.visible) continue;
+        const visual = effect.userData.anomalyVisual;
+        const { elements } = root.matrixWorld;
+        const region = `${Math.floor(elements[12] / size)}:${Math.floor(elements[14] / size)}`;
+        if (visual.visible) for (const part of visual.children) visit(part, region);
+        for (const part of effect.children) if (part.userData.anomalyMarkerSpeed) visit(part, region);
+    }
+}
+
+function createMatchingAnomalyBatches(scene) {
     const batches = new Map();
     const shapes = new WeakMap();
     const hidden = [];
@@ -251,18 +264,7 @@ export function createAnomalyRenderBatches(scene) {
 
     function prepare(roots) {
         for (const batch of batches.values()) batch.sources.length = 0;
-        for (const root of roots) {
-            if (!root.visible || root.userData.gmHiddenGhost) continue;
-            const effect = root.userData.anomalyEffect ? root : root.children.find(child => child.userData.anomalyEffect);
-            if (!effect?.visible) continue;
-            const visual = effect.userData.anomalyVisual;
-            const { elements } = root.matrixWorld;
-            const region = `${Math.floor(elements[12] / ANOMALY_BATCH_SIZE)}:${Math.floor(elements[14] / ANOMALY_BATCH_SIZE)}`;
-            if (visual.visible) for (const part of visual.children) collect(part, region);
-            for (const part of effect.children) {
-                if (part.userData.anomalyMarkerSpeed) collect(part, region);
-            }
-        }
+        visitAnomalyParts(roots,ANOMALY_BATCH_SIZE,collect);
         for (const [key, batch] of batches) {
             const { sources } = batch;
             if (sources.length < 2) {
@@ -278,6 +280,7 @@ export function createAnomalyRenderBatches(scene) {
                 batch.mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
                 batch.mesh.layers.mask = first.layers.mask;
                 batch.mesh.renderOrder = first.renderOrder;
+                batch.mesh.userData.locationAnomalyBatch = true;
                 scene.add(batch.mesh);
             }
             const { mesh } = batch;
@@ -303,4 +306,165 @@ export function createAnomalyRenderBatches(scene) {
         for (const batch of batches.values()) release(batch);
         batches.clear();
     } };
+}
+
+export function createAnomalyRenderBatches(scene, { mixed = true } = {}) {
+    if (!mixed) return createMatchingAnomalyBatches(scene);
+    const batches = new Map(), groups = new Map(), hidden = [];
+    const world = new THREE.Matrix4(), instance = new THREE.Matrix4(), bounds = new THREE.Sphere();
+
+    function collect(part, region) {
+        const m = part.material, g = part.geometry;
+        if (!part.visible || !part.isMesh || part.isSkinnedMesh || part.castShadow || part.receiveShadow || part.instanceColor
+            || part.isInstancedMesh && part.count > 16
+            || !(g?.attributes.position?.array instanceof Float32Array) || g.attributes.position.itemSize !== 3
+            || g.attributes.position.isInterleavedBufferAttribute || g.attributes.position.normalized
+            || Object.keys(g.morphAttributes).length
+            || g.drawRange.start !== 0 || g.drawRange.count !== Infinity
+            || !m?.isMeshBasicMaterial || !m.visible || !m.transparent || m.depthWrite || !m.colorWrite
+            || m.blending !== THREE.AdditiveBlending || m.vertexColors || m.alphaTest || m.alphaHash
+            || m.premultipliedAlpha || m.alphaToCoverage || m.map || m.alphaMap || m.envMap
+            || m.aoMap || m.lightMap || m.clippingPlanes?.length || m.stencilWrite || m.wireframe
+            || m.polygonOffset || m.onBeforeCompile !== THREE.Material.prototype.onBeforeCompile
+            || part.matrixWorld.determinant() <= 0) return;
+        const key = [region,m.depthTest,m.depthFunc,m.side,m.forceSinglePass,m.fog,m.toneMapped,
+            part.layers.mask,part.renderOrder].join(':');
+        if (!groups.has(key)) groups.set(key, []);
+        const group = groups.get(key);
+        // WebGL 2 гарантирует текстуру как минимум 2048 строк.
+        if (group.length < 128) group.push(part);
+    }
+
+    function build(sources) {
+        let vertices = 0, indices = 0, slots = 0;
+        const records = [];
+        for (const part of sources) {
+            const geometry = part.geometry, position = geometry.attributes.position;
+            const copies = part.isInstancedMesh ? part.count : 1;
+            if (!geometry.boundingSphere) geometry.computeBoundingSphere();
+            records.push({part,geometry,position,copies,start:vertices,slot:slots});
+            vertices += position.count*copies;
+            indices += (geometry.index?.count ?? position.count)*copies;
+            slots += copies;
+        }
+        const geometry = new THREE.BufferGeometry();
+        const position = new Float32Array(vertices*3), partSlots = new Float32Array(vertices);
+        geometry.setAttribute('position',new THREE.BufferAttribute(position,3));
+        geometry.setAttribute('anomalyPart',new THREE.BufferAttribute(partSlots,1));
+        const index = vertices < 65536 ? new Uint16Array(indices) : new Uint32Array(indices);
+        let cursor = 0;
+        for (const record of records) {
+            const input = record.geometry.index?.array, size = record.position.count;
+            for (let i=0;i<record.copies;i++) {
+                const offset = record.start+i*size;
+                position.set(record.position.array,offset*3);
+                partSlots.fill(record.slot+i,offset,offset+size);
+                if (input) for (const value of input) index[cursor++] = offset+value;
+                else for (let value=0;value<size;value++) index[cursor++] = offset+value;
+            }
+        }
+        geometry.setIndex(new THREE.BufferAttribute(index,1));
+        geometry.boundingSphere = new THREE.Sphere();
+        const first = sources[0];
+        const material = first.material.clone();
+        material.opacity = 1;
+        material.color.setHex(0xffffff);
+        // Четыре столбца матрицы и цвет с альфой для каждой детали. Вершины
+        // остаются в исходном буфере, а анимация меняет только эти строки.
+        const rows = new Float32Array(slots*20);
+        const palette = new THREE.DataTexture(rows,5,slots,THREE.RGBAFormat,THREE.FloatType);
+        material.customProgramCacheKey = ()=>'location-anomaly-palette';
+        material.onBeforeCompile = shader => {
+            shader.uniforms.anomalyParts = {value:palette};
+            shader.vertexShader = shader.vertexShader.replace('#include <common>',`#include <common>
+                uniform highp sampler2D anomalyParts;
+                attribute float anomalyPart;
+                varying vec4 vAnomalyColor;`)
+                .replace('#include <begin_vertex>',`#include <begin_vertex>
+                    int part = int(anomalyPart);
+                    mat4 world = mat4(texelFetch(anomalyParts,ivec2(0,part),0),
+                        texelFetch(anomalyParts,ivec2(1,part),0),texelFetch(anomalyParts,ivec2(2,part),0),
+                        texelFetch(anomalyParts,ivec2(3,part),0));
+                    transformed = (world * vec4(transformed,1.0)).xyz;
+                    vAnomalyColor = texelFetch(anomalyParts,ivec2(4,part),0);`);
+            shader.fragmentShader = shader.fragmentShader.replace('#include <common>',
+                '#include <common>\nvarying vec4 vAnomalyColor;')
+                .replace('#include <color_fragment>','#include <color_fragment>\ndiffuseColor *= vAnomalyColor;');
+        };
+        const mesh = new THREE.Mesh(geometry,material);
+        mesh.layers.mask = first.layers.mask;
+        mesh.renderOrder = first.renderOrder;
+        mesh.matrixAutoUpdate = mesh.matrixWorldAutoUpdate = false;
+        mesh.raycast = () => {};
+        mesh.userData.locationAnomalyBatch = true;
+        mesh.userData.skipSunShadowScan = true;
+        scene.add(mesh);
+        return {mesh,records,palette,rows};
+    }
+
+    function update({mesh,records,palette,rows}) {
+        const sphere = mesh.geometry.boundingSphere.makeEmpty();
+        for (const {part,geometry,copies,slot} of records) {
+            const {r,g,b} = part.material.color, alpha = part.material.opacity;
+            for (let i=0;i<copies;i++) {
+                world.copy(part.matrixWorld);
+                if (part.isInstancedMesh) {
+                    part.getMatrixAt(i,instance);
+                    world.multiply(instance);
+                }
+                sphere.union(bounds.copy(geometry.boundingSphere).applyMatrix4(world));
+                const offset = (slot+i)*20;
+                rows.set(world.elements,offset);
+                rows[offset+16] = r;
+                rows[offset+17] = g;
+                rows[offset+18] = b;
+                rows[offset+19] = alpha;
+            }
+            hidden.push(part);
+            part.visible = false;
+        }
+        palette.needsUpdate = true;
+        mesh.visible = true;
+    }
+
+    function release({mesh,palette}) {
+        scene.remove(mesh);
+        mesh.geometry.dispose();
+        mesh.material.dispose();
+        palette.dispose();
+    }
+
+    return {
+        prepare(roots) {
+            groups.clear();
+            visitAnomalyParts(roots,ANOMALY_BATCH_SIZE*2,collect);
+            for (const [key,batch] of batches) {
+                if ((groups.get(key)?.length || 0) >= 2) continue;
+                release(batch);
+                batches.delete(key);
+            }
+            for (const [key,sources] of groups) {
+                if (sources.length < 2) continue;
+                let batch = batches.get(key);
+                if (!batch || batch.records.length !== sources.length || batch.records.some(({part,geometry,copies},i)=>
+                    part !== sources[i] || part.geometry !== geometry || (part.isInstancedMesh ? part.count : 1) !== copies)) {
+                    if (batch) release(batch);
+                    batch = build(sources);
+                    batches.set(key,batch);
+                }
+                update(batch);
+            }
+        },
+        restore() {
+            for (const part of hidden) part.visible = true;
+            hidden.length = 0;
+            for (const {mesh} of batches.values()) mesh.visible = false;
+        },
+        dispose() {
+            this.restore();
+            for (const batch of batches.values()) release(batch);
+            batches.clear();
+            groups.clear();
+        },
+    };
 }

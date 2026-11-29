@@ -301,7 +301,8 @@ test('small and large roofs cut away at comparable framing, and enclosed floors 
     assert.match(shader.fragmentShader, /interiorWallDistance/);
     assert.match(shader.fragmentShader, /smoothstep/);
     assert.match(shader.fragmentShader, /0\.035 \* interiorEdge\.x \* interiorEdge\.y/);
-    assert.match(shader.fragmentShader, /interiorEntranceEnabled \* 0\.045/);
+    assert.match(shader.fragmentShader, /interiorHasDoor = interiorEntranceEnabled/);
+    assert.match(shader.fragmentShader, /interiorHasDoor \* 0\.045/);
     assert.match(sceneSource, /enclosedFloors\.has\(object\.userData\.locationObjectId\)/);
     assert.match(sceneSource, /const FLOOR_SURFACE_OFFSET = 0\.035/);
     assert.match(sceneSource, /height - FLOOR_SURFACE_OFFSET/);
@@ -465,6 +466,7 @@ test('крыша видимого этажа остаётся, верхняя к
         locationObjectMeshes: allRoofs.filter(({mesh}) => !mesh.children).map(({mesh}) => mesh),
         firstPersonView: null, editMode: false, currentLocationData: { objects: [], tiles_data: [] },
         locationBuildingViewsDirty: false, getLocationBuildingViews: () => views, locationObjectPickCache: {},
+        locationRenderBatches: null,
         updateStoreyTerrainVisibility() {}, applyFogOfWar() {}, applyLocationFloorVisibility() {},
         updateLocationLampFixtureFloors() {}, lampRenderSources: [],
     });

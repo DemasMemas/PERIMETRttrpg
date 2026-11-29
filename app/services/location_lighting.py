@@ -7,6 +7,9 @@ from app.utils.defaults import default_location_lighting
 
 _COLOR = re.compile(r'^#[0-9a-fA-F]{6}$')
 
+def valid_darkness_level(level):
+    return type(level) is int and -50 <= level <= 50
+
 
 def _color(value, label):
     if not isinstance(value, str) or not _COLOR.fullmatch(value):
@@ -90,20 +93,23 @@ def normalize_location_lighting(value, width, height):
         normalized_lights.append(normalized)
     result['local_lights'] = normalized_lights
     dark_tiles = result['dark_tiles']
-    if not isinstance(dark_tiles, list) or len(dark_tiles) > width * height:
+    if not isinstance(dark_tiles, list) or len(dark_tiles) > 101 * width * height:
         raise ValidationError('Некорректный список тёмных клеток')
     seen = set()
     normalized_tiles = []
     for tile in dark_tiles:
-        if not isinstance(tile, dict) or set(tile) != {'x', 'z'}:
+        if not isinstance(tile, dict) or not {'x', 'z'} <= tile.keys() or tile.keys() - {'x', 'z', 'level'}:
             raise ValidationError('Некорректная тёмная клетка')
         x, z = tile['x'], tile['z']
         if (isinstance(x, bool) or isinstance(z, bool) or not isinstance(x, int)
                 or not isinstance(z, int) or not (0 <= x < width and 0 <= z < height)):
             raise ValidationError('Тёмная клетка находится вне подлокации')
-        if (x, z) in seen:
+        level = tile.get('level', 0)
+        if not valid_darkness_level(level):
+            raise ValidationError('Некорректный этаж тёмной клетки')
+        if (x, z, level) in seen:
             raise ValidationError('Тёмная клетка указана повторно')
-        seen.add((x, z))
-        normalized_tiles.append({'x': x, 'z': z})
+        seen.add((x, z, level))
+        normalized_tiles.append({'x': x, 'z': z, **({'level': level} if level else {})})
     result['dark_tiles'] = normalized_tiles
     return result

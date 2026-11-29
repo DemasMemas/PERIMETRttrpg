@@ -2,6 +2,24 @@ const sceneContext = require('./helpers/locationSceneContext.cjs');
 const createSceneContext = values => vm.createContext(sceneContext(values));
 const {test}=require('node:test'),assert=require('node:assert/strict');
 const fs=require('node:fs'),path=require('node:path'),vm=require('node:vm');
+
+test('Alpha-to-coverage включается при частичном скрытии и сохраняет исходный флаг материала', async () => {
+    const T = await import('../app/static/js/threeRuntime.js');
+    const {createLocationBatchFade} = await import('../app/static/js/locationStoreyFade.js');
+    const fade = createLocationBatchFade(T,4,true);
+    const root = new T.Group(), material = new T.MeshStandardMaterial();
+    const existing = new T.MeshStandardMaterial({alphaToCoverage:true});
+    fade.register(root);
+    fade.decorate(material);
+    fade.decorate(existing);
+    assert.equal(material.alphaToCoverage,false);
+    fade.update(new Map([[root,.5]]));
+    assert.equal(material.alphaToCoverage,true);
+    fade.update(null);
+    assert.equal(material.alphaToCoverage,false);
+    assert.equal(existing.alphaToCoverage,true);
+    material.dispose(); existing.dispose(); fade.dispose();
+});
 const read=name=>fs.readFileSync(path.join(__dirname,'../app/static/js',name),'utf8');
 const load=()=>import(`data:text/javascript;base64,${Buffer.from(read('locationArchitecture.js')).toString('base64')}`);
 const part=(name,next)=>{const s=read('locationScene.js'),a=s.indexOf(`function ${name}(`),b=s.indexOf(`function ${next}(`,a+1);return s.slice(s.slice(a-6,a)==='async '?a-6:a,b).replaceAll('export ','').replace(/async\s*$/,'');};
@@ -13,6 +31,7 @@ const building=()=>[make('floor',5,5,8,8),make('wall',5,1,8,.2),make('wall',5,9,
     make('household_wardrobe',3,3,1,.5,0,{contents:[{id:'real-inventory-id'}]})];
 
 test('прозрачность этажа сохраняет материалы теней и переиспользует варианты', async () => {
+    const T = await import('../app/static/js/threeRuntime.js');
     const url = `data:text/javascript;base64,${Buffer.from(read('locationStoreyFade.js')).toString('base64')}`;
     const { createLocationStoreyFade } = await import(url);
     const fade = createLocationStoreyFade();
@@ -21,7 +40,9 @@ test('прозрачность этажа сохраняет материалы 
         customProgramCacheKey:()=> 'glass', onBeforeCompile(shader) { shader.lightField = true; },
         clone() { return { ...this, dispose() { disposed++; } }; } };
     const mesh = { isMesh: true, material: original };
-    const root = { visible: true, parent: {}, traverseVisible: visit => visit(mesh) };
+    const root = new T.Group(), parent = new T.Group(), other = new T.Group();
+    parent.add(root);
+    root.traverseVisible = visit => visit(mesh);
 
     fade.prepare(root, 0.5);
     const copy = mesh.material;
@@ -40,12 +61,16 @@ test('прозрачность этажа сохраняет материалы 
     fade.prepare(root, 0.25);
     assert.equal(mesh.material, copy);
     assert.equal(shader.uniforms.locationStoreyCoverage.value,0.25);
-    root.parent = null;
+    other.add(root);
+    fade.restore();
+    assert.equal(disposed, 0);
+    root.removeFromParent();
     fade.restore();
     assert.equal(disposed, 1);
 });
 
 test('подготовка шейдера этажа сохраняет исходный материал до первого затухания', async () => {
+    const T = await import('../app/static/js/threeRuntime.js');
     const url = `data:text/javascript;base64,${Buffer.from(read('locationStoreyFade.js')).toString('base64')}`;
     const { createLocationStoreyFade } = await import(url);
     const fade = createLocationStoreyFade(null,4);
@@ -55,7 +80,9 @@ test('подготовка шейдера этажа сохраняет исхо
         clone() { clones++; return { ...this, dispose() {} }; },
     };
     const mesh = { isMesh: true, geometry: {}, material: original };
-    const root = { visible: true, parent: {}, traverse: visit => visit(mesh), traverseVisible: visit => visit(mesh) };
+    const root = new T.Group(), parent = new T.Group();
+    parent.add(root);
+    root.traverse = root.traverseVisible = visit => visit(mesh);
     const camera = {}, scene = {};
     let warmed;
     await fade.warm({ async compileAsync(group, activeCamera, lightScene) {
@@ -145,14 +172,23 @@ test('terrain cutaway composes with lighting rebuilds and uses no extra texture 
     const cut=createBasementCutaway({Vector2:Vector,Vector4:Vector});
     const floor=make('floor',8,5,4,6,-1),snapshot=JSON.stringify(floor);
     let priorCalls=0;
-    const material={onBeforeCompile(){priorCalls++;},customProgramCacheKey:()=> 'existing-terrain',needsUpdate:false};
+    const material={onBeforeCompile(){priorCalls++;},customProgramCacheKey:()=> 'existing-terrain',needsUpdate:false,userData:{}};
     const root={traverse:visit=>visit({material})};
     const shader=()=>({uniforms:{},vertexShader:'#include <common>\n#include <project_vertex>',
         fragmentShader:'#include <common>\n#include <clipping_planes_fragment>'});
     cut.update([structurePose(floor)]);cut.attach(root);
-    const first=material.onBeforeCompile;
-    material.onBeforeCompile=s=>first(s); // existing lighting wraps the cutaway
-    cut.attach(root);
+    const first=material.onBeforeCompile, cutawayKey=material.customProgramCacheKey;
+    const field=s=>first(s), lights=s=>field(s);
+    material.userData.directionalLightFieldPrototype={compile:field,previousCompile:first};
+    material.userData.portableLightBeam={compile:lights,previousCompile:field};
+    material.onBeforeCompile=lights;
+    material.customProgramCacheKey=()=> `${cutawayKey()}|field|lights`;
+    const litKey=material.customProgramCacheKey();
+    material.needsUpdate=false;
+    cut.attach(root);cut.attach(root);
+    assert.equal(material.customProgramCacheKey(),litKey);
+    assert.equal(material.onBeforeCompile,lights);
+    assert.equal(material.needsUpdate,false);
     let compiled=shader();material.onBeforeCompile(compiled);
     assert.equal(priorCalls,1);
     assert.equal(compiled.vertexShader.match(/varying vec2 vBasementWorldXZ;/g).length,1);

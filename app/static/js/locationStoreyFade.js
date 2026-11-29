@@ -1,6 +1,111 @@
-export function createLocationStoreyFade(THREE, samples = 0) {
+function applyCoverage(shader, coverage, multisampled) {
+    if (multisampled) {
+        shader.fragmentShader = shader.fragmentShader.replace('#include <opaque_fragment>',
+            `#include <opaque_fragment>\ngl_FragColor.a = ${coverage};`);
+    } else shader.fragmentShader = shader.fragmentShader.replace('#include <clipping_planes_fragment>', `#include <clipping_planes_fragment>
+        if (${coverage} < 1.0) {
+            // Предметы, перекрытия и наружные поверхности пропускают одни и те же пиксели.
+            vec2 storeyPixel = floor(gl_FragCoord.xy);
+            vec3 storeyHash = fract(vec3(storeyPixel.xyx) * 0.1031);
+            storeyHash += dot(storeyHash, storeyHash.yzx + 33.33);
+            float storeySample = fract((storeyHash.x + storeyHash.y) * storeyHash.z);
+            if (storeySample >= ${coverage}) discard;
+        }`);
+}
+
+export function createLocationBatchFade(THREE, samples, skipSolidCoverage) {
+    // У каждой детали постоянный индекс. Камера меняет байты покрытия,
+    // а геометрия и её диапазоны остаются в общем буфере.
+    const slots = new WeakMap();
+    const width = 256;
+    const texture = new THREE.DataTexture(new Uint8Array(width).fill(255), width, 1, THREE.RedFormat);
+    texture.needsUpdate = true;
+    const uniform = {value: texture};
+    const solidMaterials = new Set();
+    let previous = new Set(), count = 0;
+
+    function register(root) {
+        let slot = slots.get(root);
+        if (slot !== undefined) return slot;
+        slot = count++;
+        slots.set(root, slot);
+        if (count > texture.image.data.length) {
+            const {data, height} = texture.image;
+            texture.image = {data: new Uint8Array(data.length * 2).fill(255), width, height:height * 2};
+            texture.image.data.set(data);
+            texture.needsUpdate = true;
+        }
+        return slot;
+    }
+
+    function update(fadedRoots) {
+        if (!previous.size && !fadedRoots?.size) return;
+        const active = new Set(), data = texture.image.data;
+        let changed = false;
+        for (const [root, opacity] of fadedRoots || []) {
+            const slot = slots.get(root);
+            if (slot === undefined) continue;
+            active.add(slot);
+            const value = Math.round(opacity * 255);
+            if (data[slot] !== value) { data[slot] = value; changed = true; }
+        }
+        for (const slot of previous) {
+            if (!active.has(slot) && data[slot] !== 255) { data[slot] = 255; changed = true; }
+        }
+        if (Boolean(previous.size) !== Boolean(active.size)) {
+            for (const material of solidMaterials) material.alphaToCoverage = active.size > 0;
+        }
+        previous = active;
+        if (changed) texture.needsUpdate = true;
+    }
+
+    function decorate(material) {
+        const compile = material.onBeforeCompile;
+        const programKey = material.customProgramCacheKey();
+        const multisampled = samples > 1;
+        if (multisampled && skipSolidCoverage && !material.alphaToCoverage) {
+            // Постоянный alpha-to-coverage может мешать раннему отсечению по глубине.
+            // Шейдер покрытия тот же, меняется только состояние WebGL.
+            solidMaterials.add(material);
+            material.alphaToCoverage = previous.size > 0;
+            material.addEventListener('dispose', () => solidMaterials.delete(material));
+        } else if (multisampled) material.alphaToCoverage = true;
+        material.onBeforeCompile = function (shader, renderer) {
+            compile.call(this, shader, renderer);
+            shader.uniforms.locationStoreyCoverageTexture = uniform;
+            shader.vertexShader = shader.vertexShader.replace('#include <common>', `#include <common>
+                uniform sampler2D locationStoreyCoverageTexture;
+                attribute float locationStoreySlot;
+                varying float vLocationStoreyCoverage;`).replace('#include <begin_vertex>', `#include <begin_vertex>
+                int storeyIndex = int(locationStoreySlot);
+                vLocationStoreyCoverage = texelFetch(locationStoreyCoverageTexture,
+                    ivec2(storeyIndex % ${width}, storeyIndex / ${width}), 0).r;`);
+            shader.fragmentShader = shader.fragmentShader.replace('#include <common>',
+                '#include <common>\nvarying float vLocationStoreyCoverage;');
+            applyCoverage(shader, 'vLocationStoreyCoverage', multisampled);
+        };
+        material.customProgramCacheKey = () => `${programKey}:location-batch-storey:${multisampled ? samples : 0}`;
+    }
+
+    return {register, update, decorate, dispose() { texture.dispose(); }};
+}
+
+export function createLocationStoreyFade(THREE, samples = 0, {eventCleanup = true} = {}) {
     const copies = new Map();
     const applied = [];
+    const detached = new Set();
+
+    function markDetached({target}) {
+        detached.add(target);
+    }
+
+    function release(root) {
+        const materials = copies.get(root);
+        if (!materials) return;
+        copies.delete(root);
+        if (eventCleanup) root.removeEventListener('removed', markDetached);
+        for (const {copy} of materials.values()) copy.dispose();
+    }
 
     function copyMaterial(material, materials) {
         let entry = materials.get(material);
@@ -30,17 +135,7 @@ export function createLocationStoreyFade(THREE, samples = 0) {
                 shader.uniforms.locationStoreyCoverage = coverage;
                 shader.fragmentShader = shader.fragmentShader
                     .replace('#include <common>', '#include <common>\nuniform float locationStoreyCoverage;');
-                if (multisampled) {
-                    shader.fragmentShader = shader.fragmentShader.replace('#include <opaque_fragment>',
-                        '#include <opaque_fragment>\ngl_FragColor.a = locationStoreyCoverage;');
-                } else shader.fragmentShader = shader.fragmentShader.replace('#include <clipping_planes_fragment>', `#include <clipping_planes_fragment>
-                        // Предметы, перекрытия и наружные поверхности пропускают одни и те же
-                        // пиксели. У видимой части остаётся обычное перекрытие по глубине.
-                        vec2 storeyPixel = floor(gl_FragCoord.xy);
-                        vec3 storeyHash = fract(vec3(storeyPixel.xyx) * 0.1031);
-                        storeyHash += dot(storeyHash, storeyHash.yzx + 33.33);
-                        float storeySample = fract((storeyHash.x + storeyHash.y) * storeyHash.z);
-                        if (storeySample >= locationStoreyCoverage) discard;`);
+                applyCoverage(shader, 'locationStoreyCoverage', multisampled);
             };
             copy.customProgramCacheKey = () => `${material.customProgramCacheKey()}:location-storey-coverage:${multisampled ? samples : 0}`;
             entry = { copy, coverage, plainGlass, version: material.version };
@@ -54,6 +149,10 @@ export function createLocationStoreyFade(THREE, samples = 0) {
         if (!materials) {
             materials = new Map();
             copies.set(root, materials);
+            if (eventCleanup) {
+                root.addEventListener('removed', markDetached);
+                if (!root.parent) detached.add(root);
+            }
         }
         return materials;
     }
@@ -136,19 +235,13 @@ export function createLocationStoreyFade(THREE, samples = 0) {
     function restore() {
         for (const { mesh, original } of applied) mesh.material = original;
         applied.length = 0;
-        for (const [root, materials] of copies) {
-            // Переиспользуем готовые варианты материалов при повторном приближении.
-            if (root.parent) continue;
-            for (const { copy } of materials.values()) copy.dispose();
-            copies.delete(root);
-        }
+        // При переносе в другую группу сохраняем уже подготовленные материалы.
+        for (const root of eventCleanup ? detached : copies.keys()) if (!root.parent) release(root);
+        detached.clear();
     }
 
     return { prepare, warm, withOriginals, restore, dispose() {
         restore();
-        for (const materials of copies.values()) {
-            for (const { copy } of materials.values()) copy.dispose();
-        }
-        copies.clear();
+        for (const root of copies.keys()) release(root);
     } };
 }

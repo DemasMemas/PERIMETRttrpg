@@ -16,12 +16,14 @@ export function initCommonMapTools(socket) {
     const panel = document.getElementById('panel-common-tools');
     if (!panel || panel.dataset.initialized === 'true') return;
     panel.dataset.initialized = 'true';
+    const toggle = document.getElementById('common-tools-toggle');
     const output = document.getElementById('common-map-result');
     const dice = document.getElementById('common-dice-form');
     const count = document.getElementById('common-dice-count');
     let mode = null, start = null, line = null, frame = null, lastPointer = null;
     let suppressClickUntil = 0;
     let consumedPointer = null;
+    let cursorOnMap = null, tabTimer = null;
     const pings = new Map();
     const measurements=new Map();
     const measurementData = new Map();
@@ -138,18 +140,13 @@ export function initCommonMapTools(socket) {
         } else if (mode === 'marker') {
             openCreateMarkerModal({ x: point.x, y: point.y + (getMapSceneContext().locationId ? 0 : 0.8), z: point.z });
         } else if (mode === 'ping') {
-            const context=getMapSceneContext();
-            const payload = { ...(context.locationId?{location_id:context.locationId,position:{x:point.x,y:point.y,z:point.z},floor_level:context.level}:{}), lobby_id: window.currentLobbyId, tile_x: Math.floor(point.x), tile_y: Math.floor(point.z), user_id: Number(localStorage.getItem('user_id')) };
-            showPing(payload);
-            const timeout = setTimeout(() => showNotification('Сервер не ответил на пинг. Перезапустите Flask и обновите страницу.', 'error'), 4000);
-            socket.emit('map_ping', payload, result => {
-                clearTimeout(timeout);
-                if (result && !result.ok) showNotification(result.error, 'error');
-            });
+            sendPing(point, getMapSceneContext());
         }
     }, { capture: true });
     window.addEventListener('pointermove', event => {
-        if (!available() || mode === 'dice' || !onCanvas(event) || (event.buttons&2)) return;
+        const onMap = onCanvas(event);
+        cursorOnMap = onMap ? {canvas: event.target, x: event.clientX, y: event.clientY} : null;
+        if (!available() || mode === 'dice' || !onMap || (event.buttons&2)) return;
         consume(event);
         if (!start) return;
         lastPointer = { x: event.clientX, y: event.clientY };
@@ -161,12 +158,21 @@ export function initCommonMapTools(socket) {
             if (point) drawMeasure(point);
         });
     }, { capture: true });
+    window.addEventListener('pointerout', event => {
+        if (event.target === cursorOnMap?.canvas) cursorOnMap = null;
+    }, { capture: true });
+    const resetTab = () => {
+        clearTimeout(tabTimer);
+        tabTimer = null;
+        cursorOnMap = null;
+    };
     window.addEventListener('pointerup', event => {
         if (event.pointerId !== consumedPointer) return;
         consumedPointer = null; suppressClickUntil = performance.now() + 350; consume(event);
     }, { capture: true });
     window.addEventListener('pointercancel', () => { consumedPointer = null; cancel(); }, { capture: true });
     window.addEventListener('blur', () => {
+        resetTab();
         consumedPointer = null;
         if(getMapSceneContext()?.locationId && sharedMeasure?.final && !start){
             mode=null;window.commonMapToolMode=null;sync();return;
@@ -185,6 +191,29 @@ export function initCommonMapTools(socket) {
         if(available()&&mode!=='dice'&&onCanvas(event)){consume(event);cancel();}
     },{capture:true});
     window.addEventListener('keydown', event => {
+        if (event.key === 'Tab' && !event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey) {
+            if (!toggle?.getClientRects().length || event.defaultPrevented || event.isComposing
+                || isTypingTarget(event.target) || event.target?.isContentEditable || document.querySelector('dialog:modal')) return;
+            consume(event);
+            if (event.repeat) return;
+            if (tabTimer !== null) {
+                clearTimeout(tabTimer);
+                tabTimer = null;
+                const context = getMapSceneContext();
+                if (cursorOnMap && context?.canvas === cursorOnMap.canvas
+                    && document.elementFromPoint(cursorOnMap.x, cursorOnMap.y) === context.canvas) {
+                    const point = context.point(cursorOnMap.x, cursorOnMap.y);
+                    if (point) sendPing(point, context);
+                }
+            } else {
+                tabTimer = setTimeout(() => {
+                    tabTimer = null;
+                    if (toggle.getClientRects().length && !document.querySelector('dialog:modal')
+                        && !isTypingTarget(document.activeElement) && !document.activeElement?.isContentEditable) toggle.click();
+                }, 260);
+            }
+            return;
+        }
         if (isTypingTarget(event.target) || (!mode && !line)) return;
         if (event.key === 'Escape') {
             for(const id of ['marker-create-modal','marker-edit-modal']) {
@@ -218,6 +247,25 @@ export function initCommonMapTools(socket) {
         const timer = setTimeout(() => { mesh.parent?.remove(mesh); mesh.material.map.dispose(); mesh.material.dispose(); pings.delete(payload.user_id); }, 3500);
         pings.set(payload.user_id, { mesh, timer });
     };
+    function sendPing(point, context) {
+        const payload = {
+            lobby_id: window.currentLobbyId,
+            tile_x: Math.floor(point.x),
+            tile_y: Math.floor(point.z),
+            user_id: Number(localStorage.getItem('user_id')),
+        };
+        if (context.locationId) {
+            payload.location_id = context.locationId;
+            payload.position = { x: point.x, y: point.y, z: point.z };
+            payload.floor_level = point.floor_level ?? context.level;
+        }
+        showPing(payload);
+        const timeout = setTimeout(() => showNotification('Сервер не ответил на пинг. Перезапустите Flask и обновите страницу.', 'error'), 4000);
+        socket.emit('map_ping', payload, result => {
+            clearTimeout(timeout);
+            if (result && !result.ok) showNotification(result.error, 'error');
+        });
+    }
     socket.on('map_ping', showPing);
     const showSharedMeasure=payload=>{
         if(Number(payload.lobby_id)!==Number(window.currentLobbyId)||payload.id===socket.id)return;
@@ -232,6 +280,7 @@ export function initCommonMapTools(socket) {
     socket.on('map_measure_snapshot',items=>{for(const mesh of measurements.values())disposeMeasure(mesh);measurements.clear();measurementData.clear();for(const item of items)showSharedMeasure(item);});
     socket.on('disconnect',()=>{for(const mesh of measurements.values())disposeMeasure(mesh);measurements.clear();measurementData.clear();});
     window.addEventListener('map-scene-changing',()=>{
+        resetTab();
         cancel();for(const mesh of measurements.values())disposeMeasure(mesh);measurements.clear();
         for(const {mesh,timer} of pings.values()){clearTimeout(timer);mesh.parent?.remove(mesh);mesh.material.map.dispose();mesh.material.dispose();}pings.clear();
     });

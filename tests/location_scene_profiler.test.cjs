@@ -183,7 +183,7 @@ test('scene profile report keeps pointer diagnostics selectable and offers a cop
     assert.match(scene, /reportText = panel\.textContent/);
     assert.doesNotMatch(scene, /panel\.addEventListener\('click'/);
     assert.match(scene, /pointer: locationPointerProfile\?\.drain\(\)/);
-    assert.match(scene, /profile\.count\('pointerEvents'\)/);
+    assert.match(scene, /locationPointerProfile\?\.count\('pointerEvents'\)/);
     assert.match(scene, /profiledLocationRaycast\(tileCubes, false, 'surface'\)/);
 });
 

@@ -279,6 +279,7 @@ test('deleting ground container closes the open exchange and removes its model',
         closeContainerInteractionMenu: () => { closed += 1; },
         removeLocationObjectMesh: () => { removed += 1; },
         replaceLocationObjectMesh: () => {},
+        refreshWallSurface: () => false,
         invalidateMovementMapCache: () => {},
         applyFogOfWar: () => {},
         isFireObject: () => false,
@@ -287,6 +288,7 @@ test('deleting ground container closes the open exchange and removes its model',
         refreshLocationFloorMenu: () => {},
         applyLocationLighting: () => {},
         syncPortableLights: () => {},
+        propGrassChangedTiles: () => [],
     });
     vm.runInContext(source.slice(start, end).replaceAll('export function ', 'function '), context);
     context.removeLocationObject('17');

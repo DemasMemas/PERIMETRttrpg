@@ -108,16 +108,16 @@ def test_existing_box_save_edit_reload_and_delete(client, create_user, auth_head
     assert stored['properties']['gm_hidden'] is True
 
     artistic = client.post(f'{detail_url}/objects', headers=headers, json={
-        'name': 'Art crate', 'type': 'box', 'tile_x': 2, 'tile_y': 1,
-        'properties': {'dimensions': {'width': 0.8, 'depth': 0.8, 'height': 0.7},
-                       'visual_asset': 'art_wooden_crate', 'contents': []},
+        'name': 'Art barrel', 'type': 'barrel', 'tile_x': 2, 'tile_y': 1,
+        'properties': {'dimensions': {'width': 0.65, 'depth': 0.65, 'height': 0.9},
+                       'visual_asset': 'art_rusty_barrel'},
     })
     assert artistic.status_code == 201
     art_id = artistic.get_json()['id']
     detail = client.get(detail_url, headers=headers).get_json()
     saved_art = next(item for item in detail['objects'] if item['id'] == art_id)
     assert (saved_art['type'], saved_art['properties']['visual_asset']) == (
-        'box', 'art_wooden_crate')
+        'barrel', 'art_rusty_barrel')
 
     deleted = client.delete(f'/lobbies/{lobby_id}/locations/objects/{object_id}', headers=headers)
     assert deleted.status_code == 204

@@ -17,14 +17,19 @@ import { captureLocationClipboard, planLocationPaste, freshClipboardBuildingId }
 import { createWaterProfileLayer, connectedWaterCells, normalizeWaterProfile, WATER_CONTEXT_RADIUS } from './waterProfiles.js';
 // static/js/locationScene.js
 import * as THREE from 'three';
-import { createVerticalAccessModel } from './locationVerticalAccess.js';
+import { createRailedStair, createVerticalAccessModel } from './locationVerticalAccess.js';
+import { createMetalDoorLeaf } from './locationDoorModels.js';
 import { damagedOpening, damagedWall, openingFracturePlan, createOpeningFractures,
-    createBrokenWallGeometry, createBreachWallParts, createSlabBreachRim, createCollapseDebris, createWallDebris, floorSpallGeometry, SURFACE_STATES } from './locationBuildingDamage.js';
+    createBrokenWallGeometry, createChippedWallCornerGeometry, createBreachWallParts, createSlabBreachRim, createCollapseDebris, createWallDebris, floorSpallGeometry, SURFACE_STATES } from './locationBuildingDamage.js';
 import { createBasementCutaway, cutawayContains } from './locationBasementCutaway.js';
 import { applyVegetationTint, createHouseholdModel, releaseHouseholdRendererResources } from './locationHouseholdModels.js';
 import { fitLocationSunShadow, createLocationBuildingShadowBatches, createLocationShadowCache, createLocationShadowPass } from './locationShadowCache.js';
 import { createLocationStoreyFade } from './locationStoreyFade.js';
 import { cacheLocationSolidTransforms, createLocationRenderBatches } from './locationRenderBatches.js';
+import { createLocationStaticLayer } from './locationStaticLayer.js';
+import { createLocationSceneryLod } from './locationSceneryLod.js';
+import { createLocationBuildingLod } from './locationBuildingLod.js';
+import { installLocationOpaqueOrder } from './locationOpaqueOrder.js';
 import { createLocationContactShadows } from './locationContactShadows.js';
 import { createLocationPropOcclusion } from './locationPropOcclusion.js';
 import { createLocationCharacterCulling } from './locationCharacterCulling.js';
@@ -58,13 +63,13 @@ import { createTerrainMaterialLayer } from './terrainMaterialLayer.js';
 import { TERRAIN_MATERIALS, terrainLabel } from './terrainMaterialCatalog.js';
 import {
     buildFloorGridData, buildFogSurfaceData, buildSmoothTerrainData, buildTerrainGridData, buildTerrainSurfaceData,
-    createTerrainSurfaceHeightSampler, createTerrainTileSlots, hasLocalTerrainRelief, isSmoothTerrainTile,
-    loadLocalTerrainRelief, terrainFoundationHeight,
+    createLocationTerrainHull, createTerrainSurfaceHeightSampler, createTerrainTileSlots, hasLocalTerrainRelief, isSmoothTerrainTile,
+    loadLocalTerrainRelief, prepareLocationTerrainShadowPatch, terrainFoundationHeight,
     waterSurfaceAdjustments,
 } from './locationTerrain.js';
 import { createLocationLightingEchoTracker, DEFAULT_LOCATION_LIGHTING, resolveLocationLighting,
     resolveLocationVisualPreset } from './locationLighting.js';
-import { findLocationAsset } from './locationAssetCatalog.js';
+import { findLocationAsset, locationAssetCategory } from './locationAssetCatalog.js';
 import { combatActionIcon } from './combatActionIcons.js';
 import { shootingWarningThreshold } from './shootingWarning.js';
 import { placementForLocationAsset, visualAssetForLocationObject, locationObjectLabel,
@@ -72,10 +77,12 @@ import { placementForLocationAsset, visualAssetForLocationObject, locationObject
     locationSurfaceMaterialId, locationSurfaceTint } from './locationAssetVariants.js';
 import {
     alignLocationPbrFloorUvs, alignLocationPbrRoofUvs, alignLocationPbrWallUvs, applyLocationPbrMaterial,
-    applyLocationSurfaceWear, applyLocationSRGBOutput, releaseLocationPbrMaterial, releaseLocationPbrTextures,
+    applyLocationRoofProfileFade, applyLocationSurfaceWear, applyLocationSRGBOutput, getLocationPbrRevision,
+    releaseLocationPbrMaterial, releaseLocationPbrTextures,
     tileLocationPbrBoxUvs,
 } from './locationPbrMaterials.js';
-import { planInteriorFinishes, splitInteriorFinishGeometry } from './locationInteriorFinishes.js';
+import { applyGeneratedApartmentFinishes, planInteriorFinishes, splitInteriorFinishGeometry, STAIRWELL_WALL_FINISH,
+    updateWallFinishSections } from './locationInteriorFinishes.js';
 import {
     anchoredResizeCenter, bearingFromDelta, bearingToObjectRotation, cameraYawStepDegrees,
     clampAssetElevation, objectRotationToBearing, normalizedBearing,
@@ -84,9 +91,9 @@ import {
 import { installSecondaryClick } from './locationEditorPointer.js';
 import { floorSlabParts, storeyPlan, stairStepPlan, doorOnWall, doorFrameStyle, doorTrimLayout, openDoorLeafPose, openingHasInfill, openingHostWall, floorEntrancePoint, floorFitPlan, floorVisualPose,
     houseWallWear, nextStoreyFloors, STOREY_HEIGHT, structureBuildingId, structureLevel,
-    structureLevelOffset, structurePose, upperRoofFootprints, surfaceHasBreach, surfaceBreachVariant, slabWithBreach,
+    structureLevelOffset, structurePose, sameBuildingLevel, upperRoofFootprints, surfaceHasBreach, surfaceBreachVariant, slabWithBreach,
     slabBreachOutline, slabPartPolygon, floorBreachSize, floorPartContains, wallBreachBounds, wallBreachPolygons, tiltedStructureSize,
-    wallVisualPlan } from './locationArchitecture.js';
+    wallVisualPlan, wallFinishSectors, protectGeneratedFloorSupports } from './locationArchitecture.js';
 import { hasFurnitureSupport } from './locationFurnitureGenerator.js';
 import { applyInteriorFloorShade, createRoofVisual, roofOpacityForCamera, roofPlans } from './locationRoof.js';
 import { generatedFloorBlueprint, houseBuildingId, houseFootprint, planResidentialHouse, planBuildingShell, shellBodyRects,
@@ -102,9 +109,9 @@ import { computeDarknessFactors, lightPathOpen, paintDarkTiles } from './locatio
 import { createLocationDirectionalLightField } from './locationStaticLightField.js';
 import { applySurfaceDarkness, writeDarknessPixels } from './locationDarknessSurface.js';
 import { applySurfacePattern, getSurfaceTexture, releaseSurfaceTextures } from './locationTerrainDetail.js';
-import { createGrassDetailGroup } from './locationGrassDetail.js';
+import { createGrassCoverQuery, createGrassDetailGroup, grassFootprintBounds, grassFootprintDistance } from './locationGrassDetail.js';
 import { addNaturalGrassInstances, disposeNaturalGrassInstances, loadNaturalGrassAssets, updateNaturalGrassInstances,
-    naturalGrassPlacements, updateNaturalGrassDistance } from './locationNaturalGrass.js';
+    naturalGrassPlacements, updateNaturalGrassDistance, updateNaturalGrassLod, withNaturalGrassDrawBatches } from './locationNaturalGrass.js';
 import { smoothWaterNormals } from './waterGeometryUtils.js';
 import { buildRoundedWaterData, classifyWaterRegions, waterExposedSideMask,
     SHALLOW_WATER_OFFSET, waterLevelForTile, waterSideCornerDrops } from './locationWaterEdge.js';
@@ -298,6 +305,10 @@ let sunProjectionData = null, sunProjectionVersion = -1;
 let locationShadowCache = null;
 let locationShadowPass = null;
 let locationRenderBatches = null;
+let locationStaticLayer = null;
+let locationSceneryLod = null;
+let locationBuildingLod = null;
+let locationSceneryDetail = true;
 let locationStoreyFade = null;
 let locationLightingPreset = 'current';
 let artifactDaylightVision = false;
@@ -348,6 +359,7 @@ let locationContactShadows = null;
 let locationLoadTrace = null;
 let locationPointerProfile = null;
 let locationDarknessFactors = null;
+const locationStoreyDarkness = new Map();
 let locationDarknessTexture = null;
 let activeLightingProfile = null;
 let selectedLocationAsset = null;
@@ -363,6 +375,7 @@ let editorRotateAngle = 0;
 let editorRotateHotkeyPending = false;
 let editorHotkeyRotationQueue = Promise.resolve();
 let editorHeldRotation = null;
+const editorRotationPreviews = new Set();
 let editorHeldScale = null;
 let editorScaleSave = Promise.resolve();
 let editorGroupRotatePivot = null;
@@ -477,6 +490,7 @@ function finishLampEditTrace(trace, renderMs, frameMs) {
 }
 let tileCubes = [];
 let locationTileMesh = null;
+let locationTerrainHull = null;
 let waterTileMesh = null;
 let waterSurfaceMesh = null;
 let locationWaterReflection = null;
@@ -520,6 +534,7 @@ let firstPersonView = null;
 const tileInstanceTransform = new THREE.Object3D();
 let objectMeshes = [];
 let anomalyEffectMeshes = [];
+let locationAnimationRoots = null;
 let combatAreaMeshes = [];
 const pendingGrenadeMeshes = new Map();
 const crystalCloudMeshes = new Map();
@@ -716,6 +731,7 @@ let structureHoverLastObjectId = null;
 let attackPreviewLine = null;
 let movementMapCache = new Map();
 let movementMapVersion = 0;
+let sunPoseMovementVersion = -1, sunPoseEpoch = 0;
 let locationObjectPickCache = { key: null, result: null };
 const locationCameraKeys = new Set();
 
@@ -810,6 +826,7 @@ let houseDrawEnd = null;
 let houseDrawPointerId = null;
 let houseOutlineMesh = null;
 let houseShellDialog = null;
+let floorFinishMapPicker = null;
 let houseShellPreview = null;
 let houseCreationPending = false;
 let houseFloorRestorePending = false;
@@ -1077,6 +1094,8 @@ function disposeObject(obj) {
     releaseLocationModel(obj);
     if (obj.isLight) obj.shadow?.dispose?.();
     if (obj.isInstancedMesh) obj.dispose();
+    obj.locationRoofLod?.dispose();
+    obj.userData?.terrainLodGeometry?.dispose();
     if (obj.geometry && !obj.geometry.userData?.householdShared && !obj.geometry.userData?.characterEquipmentShared
         && !isSharedLocationModelGeometry(obj.geometry)) obj.geometry.dispose();
     if (obj.material) {
@@ -6634,7 +6653,7 @@ export function addCharacterToLocation(characterId, name, ownerId, ownerName, po
     if (!isMutant) model.userData.characterAppearance = normalizeCharacterAppearance(appearance);
     const tileHeight = physicalHeight ?? getTileHeight(posX, posY) + floorLevel * STOREY_HEIGHT;
     model.position.set(posX + 0.5, tileHeight, posY + 0.5);
-    tintLocationMesh(model, darknessFactorAt(posX, posY));
+    tintLocationMesh(model, darknessFactorAt(posX+.5, posY+.5, true, floorLevel));
     attachStaticLightFieldToRoot(model, floorLevel);
     model.userData.characterId = characterId;
     model.userData.ownerId = colorUserId;
@@ -6695,7 +6714,7 @@ export function addCharacterToLocation(characterId, name, ownerId, ownerName, po
         const entry=getCharacterModelEntry(characterId);
         if(entry?.model!==model)return;
         entry.humanAppearanceModel = model.getObjectByName('human_appearance');
-        tintLocationMesh(model,darknessFactorAt(entry.posX,entry.posY));
+        tintLocationMesh(model,darknessFactorAt(entry.posX+.5,entry.posY+.5,true,entry.floorLevel||0));
         attachStaticLightFieldToRoot(model,entry.floorLevel||0);
         applyCharacterVisibilityVisual(characterId,{gmHidden:entry.gmHidden,camouflaged:entry.camouflaged},true);
         applyFogOfWar();
@@ -7546,7 +7565,8 @@ function isPointVisibleToPlayer(x, y, targetHeight, sources, visibleGlow = false
             Math.hypot(distance, targetHeight - eyeHeight) <= source.ignitionAuraRange;
         if (auraLit) return hasLineOfSight(sourceX, sourceY, x, y, eyeHeight, targetHeight);
         const nvg = firstPersonView?.nvgProfile && Number(source.characterId) === firstPersonView.characterId;
-        if (!visibleGlow && !nvg && !sourceHasArtifactDaylightVision(source) && darknessFactorAt(x, y, false) < 0.12) return false;
+        if (!visibleGlow && !nvg && !sourceHasArtifactDaylightVision(source)
+            && darknessFactorAt(x, y, false, source.floorLevel || 0) < 0.12) return false;
         if (distance > currentLocationData.sight_range) return false;
         const facingX = Number(source.facingX) || 0;
         const facingY = Number(source.facingY ?? 1);
@@ -7623,8 +7643,25 @@ function locationLabelBlocked(picker, point) {
     });
 }
 
+function locationAnimatedRoots() {
+    const cached = locationAnimationRoots;
+    if (cached?.version === movementMapVersion && cached.structures === locationObjectMeshes
+        && cached.decor === objectMeshes && cached.effects === anomalyEffectMeshes
+        && cached.structureCount === locationObjectMeshes.length && cached.decorCount === objectMeshes.length
+        && cached.effectCount === anomalyEffectMeshes.length) return cached;
+    const anomalies = [...anomalyEffectMeshes], fires = [];
+    for (const root of locationObjectMeshes) {
+        if (root.userData.locationObject?.type === 'anomaly') anomalies.push(root);
+        if (root.userData.fireFlames?.length) fires.push(root);
+    }
+    for (const root of objectMeshes) if (root.userData.fireFlames?.length) fires.push(root);
+    return locationAnimationRoots = {version:movementMapVersion,structures:locationObjectMeshes,decor:objectMeshes,
+        effects:anomalyEffectMeshes,structureCount:locationObjectMeshes.length,decorCount:objectMeshes.length,
+        effectCount:anomalyEffectMeshes.length,anomalies,fires};
+}
+
 function locationAnomalyRoots() {
-    return [...anomalyEffectMeshes, ...locationObjectMeshes.filter(root => root.userData.locationObject?.type === 'anomaly')];
+    return locationAnimatedRoots().anomalies;
 }
 
 function isFogHiddenObject(object) {
@@ -7699,6 +7736,7 @@ function updateFogOverlay(active, sources) {
 }
 
 function applyLocationFloorVisibility() {
+    locationRenderBatches?.invalidateVisibility();
     // Для меток геометрия прежняя, а видимость проверяется в момент пересечения лучом.
     for (const entry of characterModels.values()) {
         const level = entry.renderFloorLevel ?? entry.floorLevel ?? 0;
@@ -7795,7 +7833,11 @@ function applyFogOfWar() {
             : !isFogHiddenObject(object) || !active || isPointVisibleToPlayer(
                 position.x ?? 0, position.y ?? 0,
                 getTileHeight(position.x ?? 0, position.y ?? 0) + getFogObjectHeight(object), sources);
-        mesh.userData.physicalShadowVisible = physicalVisible && !object.properties?.gm_hidden;
+        const shadowVisible = physicalVisible && !object.properties?.gm_hidden;
+        if (mesh.userData.physicalShadowVisible !== shadowVisible && mesh.userData.eventStaticSunShadow) {
+            locationShadowCache?.invalidateStatic(mesh, 'видимость');
+        }
+        mesh.userData.physicalShadowVisible = shadowVisible;
         mesh.userData.fogVisible = physicalVisible;
     });
     applyLocationFloorVisibility();
@@ -8003,7 +8045,7 @@ export function setLocationCharacterAppearance(characterId, appearance) {
     if (!entry || entry.isMutant) return;
     entry.model.userData.characterAppearance = normalizeCharacterAppearance(appearance);
     showHumanLocationPose(entry.model, entry.posture);
-    tintLocationMesh(entry.model, darknessFactorAt(entry.posX, entry.posY));
+    tintLocationMesh(entry.model, darknessFactorAt(entry.posX+.5, entry.posY+.5, true, entry.floorLevel||0));
     applyFogOfWar();
 }
 
@@ -8151,7 +8193,7 @@ function applyCharacterVisibilityVisual(characterId, changes = {}, deferRefresh 
         });
         entry.visibilityAppearance = null;
         delete entry.model.userData.gmHiddenGhost;
-        tintLocationMesh(entry.model, darknessFactorAt(entry.posX, entry.posY));
+        tintLocationMesh(entry.model, darknessFactorAt(entry.posX+.5, entry.posY+.5, true, entry.floorLevel||0));
     }
     entry.label.element.style.opacity = ghost ? '0.55' : '1';
     if (!deferRefresh) applyFogOfWar();
@@ -8283,7 +8325,7 @@ export function updateCharacterPosition(characterId, posX, posY, options = {}) {
     entry.physicalHeight = tileHeight;
     entry.model.position.set(posX + 0.5, tileHeight, posY + 0.5);
     if (!origin.equals(entry.model.position)) portableLightRenderer?.dirty(origin, entry.model.position);
-    tintLocationMesh(entry.model, darknessFactorAt(posX, posY));
+    tintLocationMesh(entry.model, darknessFactorAt(posX+.5, posY+.5, true, floorLevel));
     entry.label.position.set(posX + 0.5, tileHeight + characterLabelOffset(entry), posY + 0.5);
     entry.posX = posX;
     entry.posY = posY;
@@ -10109,8 +10151,14 @@ export function initLocationScene(containerId, { scoutView = null } = {}) {
     container.appendChild(renderer.domElement);
     locationFpsCounter = createFpsCounter(container, 'Подлокация');
     locationProfiler = createLocationProfileControl(container);
+    const renderDiagnosticsMode = new URLSearchParams(window.location.search);
     locationFrameDiagnostics = createRenderFrameDiagnostics({container,renderer,label:'Подлокация',
-        getCamera:()=>camera,getControls:()=>controls,canStart:()=>!locationProfiler?.running&&!firstPersonView});
+        getCamera:()=>camera,getControls:()=>controls,getScene:()=>scene,
+        traceCommands:!['light','prepare'].includes(renderDiagnosticsMode.get('frame_trace')),
+        detailedParts:renderDiagnosticsMode.get('frame_trace') === 'parts',
+        traceDriver:renderDiagnosticsMode.get('frame_trace') === 'gl',
+        contactGpuPasses:renderDiagnosticsMode.has('contact_gpu_passes'),
+        canStart:()=>!locationProfiler?.running&&!firstPersonView});
     if (renderer.isUnavailableRenderer) {
         window.webGLUnavailable = true;
         showWebGLUnavailable(container);
@@ -10129,6 +10177,8 @@ export function initLocationScene(containerId, { scoutView = null } = {}) {
 
     // Сцена
     scene = new THREE.Scene();
+    const drawOpaqueOrder = renderDiagnosticsMode.get('opaque_order') !== 'original'
+        ? installLocationOpaqueOrder(renderer,scene,THREE) : draw=>draw();
     scene.matrixAutoUpdate = false;
     scene.background = new THREE.Color(0x111122);
     let weatherSurfaceSampler = null, weatherSurfaceVersion = -1, weatherGroundGeometry = null;
@@ -10161,15 +10211,30 @@ export function initLocationScene(containerId, { scoutView = null } = {}) {
     camera = new THREE.PerspectiveCamera(45, container.clientWidth / container.clientHeight, 0.1, 1000);
     camera.position.set(50, 60, 50);
     locationContactShadows = createLocationContactShadows({ container, renderer, scene, camera,
+        sharedMasks:renderDiagnosticsMode.get('contact_masks') !== 'original',
+        sharedMaskDepth:renderDiagnosticsMode.get('contact_depth') !== 'original',
+        reuseColorLights:renderDiagnosticsMode.get('contact_mask_graph') !== 'original',
+        measureGpuPass:renderDiagnosticsMode.has('contact_gpu_passes')
+            ? (part, render) => locationFrameDiagnostics.measureGpuPass(part, render) : null,
         withSceneState:draw=>{
             scene.updateMatrixWorld();
             const autoUpdate = scene.matrixWorldAutoUpdate;
             try {
                 scene.matrixWorldAutoUpdate = false;
                 const fadedRoots = prepareLocationStoreyFade();
-                locationRenderBatches?.prepare(true, fadedRoots);
+                if (locationRenderBatches) prepareLocationVisualBatches(fadedRoots);
+                applyLocationStoreyFades(fadedRoots);
                 anomalyRenderBatches?.prepare(locationAnomalyRoots());
-                return draw();
+                const render = () => locationStaticLayer ? locationStaticLayer.draw(draw) : draw();
+                const result = render();
+                if (locationSceneryLod && !editMode && !firstPersonView
+                    && renderDiagnosticsMode.get('contact_warm_scenery') !== 'original') {
+                    // В первом проходе шаблоны одиночного стекла и групп окон различаются.
+                    camera.updateMatrixWorld();
+                    return locationSceneryLod.draw(camera,fadedRoots,movementMapVersion,render,
+                        Boolean(locationBuildingLod && locationSceneryDetail && !waterSurfaceMesh?.visible));
+                }
+                return result;
             } finally {
                 anomalyRenderBatches?.restore();locationRenderBatches?.restore();locationStoreyFade?.restore();
                 scene.matrixWorldAutoUpdate = autoUpdate;
@@ -10197,17 +10262,37 @@ export function initLocationScene(containerId, { scoutView = null } = {}) {
     // Карта солнца кешируется; размер ограничен возможностями устройства.
     const sunShadowSize = Math.min(4096, renderer.capabilities?.maxTextureSize || 2048);
     locationDirectionalLight.shadow.mapSize.set(sunShadowSize, sunShadowSize);
+    locationSceneryLod = createLocationSceneryLod(THREE, scene, () => locationObjectMeshes,
+        () => container.clientHeight,{
+            groupWindowBatches:renderDiagnosticsMode.get('window_batch_roots') !== 'original',
+            batchDoorPlaques:renderer.capabilities?.isWebGL2 && renderer.capabilities.maxTextures >= 16
+                && renderDiagnosticsMode.get('door_plaque_batches') !== 'original',
+        });
+    const partialStoreyLod = renderDiagnosticsMode.get('building_portals') !== 'original';
+    locationBuildingLod = renderDiagnosticsMode.get('building_lod') === 'off' ? null
+        : createLocationBuildingLod(THREE,{planarOcclusion:partialStoreyLod,
+            reuseEyeCells:renderDiagnosticsMode.get('building_eye_cache') !== 'original',
+            usePlaneIndex:renderDiagnosticsMode.get('building_plane_index') !== 'original',
+            cullCoveredWindows:renderDiagnosticsMode.get('building_window_culling') !== 'original'});
     if (!renderer.isUnavailableRenderer) {
         const sceneRenderer = renderer, lodScene = scene;
+        const characterDrawLod = renderDiagnosticsMode.get('character_pixels') !== 'original';
         locationCharacterLod = createLocationCharacterLod(THREE, {
             getEntries: () => characterModels, getGroups: characterTorsoGearGroups,
             getHeight: () => container.clientHeight,
-            maxMaps: renderer.capabilities?.maxTextures >= 16 ? 2 : 1,
+            extended:renderDiagnosticsMode.get('character_batches') !== 'original',
+            maxMaps:renderer.capabilities?.maxTextures >= 16
+                ? renderDiagnosticsMode.get('character_batches') === 'original' ? 2 : 4 : 1,
+            projectedHeightCutoff:characterDrawLod ? 66 : 46,
+            buildWhileMoving:renderDiagnosticsMode.get('character_warm_motion') === 'original',
+            onBuild:(start,end)=>locationFrameDiagnostics?.appTask('Сборка дальнего персонажа',start,end),
             attach: (mesh, entry) => attachStaticLightFieldToRoot(mesh, entry.renderFloorLevel ?? entry.floorLevel ?? 0),
             warm: (mesh, view) => sceneRenderer.compileAsync?.(mesh, view, lodScene),
         });
-        locationGraphicsSettings = mountLocationGraphicsSettings(container, ({ sunShadow, grassDistance, characterDetail }) => {
+        locationGraphicsSettings = mountLocationGraphicsSettings(container, ({ sunShadow, grassDistance, characterDetail, sceneryDetail }) => {
             locationCharacterLod.setEnabled(characterDetail === 1);
+            locationSceneryDetail = sceneryDetail === 1;
+            locationSceneryLod.setEnabled(locationSceneryDetail);
             locationGrassDistance = grassDistance;
             updateNaturalGrassDistance(grassDetailGroup, firstPersonView ? camera.position : controls.target, grassDistance);
             const shadow = locationDirectionalLight.shadow;
@@ -10226,17 +10311,52 @@ export function initLocationScene(containerId, { scoutView = null } = {}) {
     locationDirectionalLight.shadow.radius = 3;
     scene.add(locationDirectionalLight);
     scene.add(locationDirectionalLight.target);
-    locationShadowCache = createLocationShadowCache(locationDirectionalLight,{includeReceivers:true});
-    locationRenderBatches = createLocationRenderBatches(THREE, scene, () => locationObjectMeshes,
-        locationBatchStorey, locationBatchStoreyIsCutAway);
-    locationPropOcclusion = createLocationPropOcclusion(THREE);
+    locationShadowCache = createLocationShadowCache(locationDirectionalLight,{includeReceivers:true,scene,
+        THREE:renderDiagnosticsMode.get('sun_patch') === 'off' ? null : THREE});
+    const sharedStoreyBatches = renderDiagnosticsMode.get('building_batches') !== 'original';
+    locationStaticLayer = !renderer.isUnavailableRenderer && renderDiagnosticsMode.get('static_layer') !== 'original'
+        ? createLocationStaticLayer(THREE,scene) : null;
     const locationGl = renderer.getContext?.();
-    locationStoreyFade = createLocationStoreyFade(THREE, Math.min(4,locationGl?.getParameter(locationGl.SAMPLES) || 0));
-    locationCharacterCulling = createLocationCharacterCulling(THREE,()=>characterModels);
-    const characterVariants = createCharacterVariantTraversal();
+    const storeyFadeSamples = Math.min(4,locationGl?.getParameter(locationGl.SAMPLES) || 0);
+    locationRenderBatches = createLocationRenderBatches(THREE, scene, () => locationObjectMeshes,
+        sharedStoreyBatches ? undefined : locationBatchStorey,{
+            multiDrawBuildings:renderDiagnosticsMode.get('render_batches') === 'multi' && renderer.extensions?.has('WEBGL_multi_draw'),
+            batchFloors:renderDiagnosticsMode.get('floor_batches') !== 'off',
+            batchFloorMarks:renderDiagnosticsMode.get('floor_marks') !== 'original',
+            sharedStoreyLight:sharedStoreyBatches,
+            staticLayer:locationStaticLayer,
+            storeyFadeSamples:renderer.capabilities?.isWebGL2 && renderer.capabilities.maxVertexTextures > 0
+                && renderDiagnosticsMode.get('storey_fade_batches') !== 'original' ? storeyFadeSamples : null,
+            cachedVisibility:renderDiagnosticsMode.get('batch_visibility') !== 'original',
+            partialIndexUpload:renderDiagnosticsMode.get('batch_index_upload') !== 'original',
+            reuseIndexSelection:renderDiagnosticsMode.get('batch_index_cache') !== 'original',
+            reuseIndexPrefix:renderDiagnosticsMode.get('batch_index_prefix') !== 'original',
+            indexDrawRangeLimit:renderDiagnosticsMode.get('batch_index_draw_ranges') !== 'original'
+                && renderer.extensions?.has('WEBGL_multi_draw') ? 128 : 0,
+            skipSolidCoverage:renderDiagnosticsMode.get('solid_coverage') !== 'original',
+            batchSize:renderDiagnosticsMode.get('render_batches') === 'compact' ? 64 : undefined,
+        });
+    locationPropOcclusion = createLocationPropOcclusion(THREE, 1.25,
+        {sliceGeometry:renderDiagnosticsMode.get('prop_occlusion_slice') !== 'original'});
+    locationStoreyFade = createLocationStoreyFade(THREE, storeyFadeSamples,
+        {eventCleanup:renderDiagnosticsMode.get('fade_cache_cleanup') !== 'original'});
+    locationCharacterCulling = createLocationCharacterCulling(THREE,()=>characterModels,
+        {includeMutants:renderDiagnosticsMode.get('character_pixels') !== 'original'});
+    const drawSunShadowPatchRoot = (root,frustum,draw) => {
+        if (!locationCharacterCulling.intersectsShadowPatch(root,frustum)) return;
+        const patch = root.geometry?.userData.drawSunPatch;
+        if (patch && renderDiagnosticsMode.get('sun_terrain_patch') !== 'off') {
+            return patch(root,frustum,draw,renderer.extensions?.has('WEBGL_multi_draw'));
+        }
+        return draw();
+    };
+    const characterVariants = createCharacterVariantTraversal({
+        cacheSkeletons:renderDiagnosticsMode.get('skin_upload') !== 'original',
+    });
     locationShadowPass = createLocationShadowPass(renderer,()=>[...locationObjectMeshes,...roofMeshes,...objectMeshes,...[...characterModels.values()].map(entry=>entry.model)],
-        draw => locationRenderBatches.withOriginals(() => locationStoreyFade.withOriginals(
-            () => locationCharacterCulling.withOriginals(() => locationCharacterLod ? locationCharacterLod.withOriginals(draw) : draw()))),
+        draw => withLocationObjectPreviewsHidden(() => withOriginalTerrainGeometry(() => locationRenderBatches.withOriginals(() => locationStoreyFade.withOriginals(
+            () => locationCharacterCulling.withOriginals(() => locationSceneryLod.withOriginals(
+                () => locationCharacterLod ? locationCharacterLod.withOriginals(draw) : draw())))))),
         () => [locationTileMesh, smoothTerrainMesh],
         (renderer, lights, updated) => portableLightRenderer?.syncSpotDepth(renderer, lights, updated),
         createLocationBuildingShadowBatches(THREE, scene),{rawDepthFilter:THREE.NearestFilter,momentShadowType:THREE.VSMShadowMap});
@@ -10263,7 +10383,8 @@ export function initLocationScene(containerId, { scoutView = null } = {}) {
     createHighlight();
 
     // Анимация
-    anomalyRenderBatches = createAnomalyRenderBatches(scene);
+    anomalyRenderBatches = createAnomalyRenderBatches(scene,{mixed:renderDiagnosticsMode.get('anomaly_batches') !== 'original'
+        && renderer.capabilities?.isWebGL2 && renderer.capabilities.maxVertexTextures > 0});
     let previousFrameTime = performance.now();
     let locationFrameWorkMs = 0;
     let locationSampleFrames = 0;
@@ -10277,16 +10398,62 @@ export function initLocationScene(containerId, { scoutView = null } = {}) {
         characterVariants.draw(drawWithCharacterLod);
     }
     function drawWithCharacterLod() {
-        if (locationCharacterLod && !firstPersonView) locationCharacterLod.draw(camera, drawColorAndContacts);
-        else drawColorAndContacts();
+        if (locationCharacterLod && !firstPersonView) locationCharacterLod.draw(camera, drawWithGrassBatches);
+        else drawWithGrassBatches();
+    }
+    function drawWithGrassBatches() {
+        if (grassDetailGroup?.visible && locationSceneryDetail && canOptimizeLocationView()
+            && renderDiagnosticsMode.get('grass_batches') !== 'off') {
+            withNaturalGrassDrawBatches(THREE,grassDetailGroup,camera,drawColorAndContacts);
+        } else drawColorAndContacts();
     }
     function drawColorAndContacts() {
+        const draw = () => drawOpaqueOrder(drawLocationColor);
+        return locationStaticLayer ? locationStaticLayer.draw(draw) : draw();
+    }
+    function drawLocationColor() {
+        const terrain = terrainSurfaceMesh, lod = terrain?.userData.terrainLodGeometry;
+        const detail = terrain?.geometry;
+        if (lod && locationSceneryDetail && !editMode && !firstPersonView) {
+            const projectedSize = camera.projectionMatrix.elements[5] * renderer.domElement.height * .5
+                / Math.max(1,camera.position.distanceTo(controls.target));
+            terrain.userData.terrainDistant = projectedSize < (terrain.userData.terrainDistant ? 15 : 12);
+            if (terrain.userData.terrainDistant) {
+                terrain.userData.terrainOriginalGeometry = detail;
+                terrain.geometry = lod;
+            }
+        }
+        try {
+            if (locationTerrainHull && !editMode && !firstPersonView && locationViewLevel >= 0
+                && !basementCutaway?.active && camera.position.y > terrainFoundationY) {
+                locationTerrainHull.draw(renderLocationSurface);
+            } else renderLocationSurface();
+        } finally {
+            if (terrain?.userData.terrainOriginalGeometry) {
+                terrain.geometry = detail;
+                terrain.userData.terrainOriginalGeometry = null;
+            }
+        }
+    }
+    function renderLocationSurface() {
         if (!locationContactShadows?.render(
-            `${movementMapVersion}:${locationLabelModelRevision}:${locationViewLevel}:${locationRoofMode}:${editMode}:${locationProfiler?.revision || 0}`,
+            `${movementMapVersion}:${locationLabelModelRevision}:${locationViewLevel}:${locationRoofMode}:${editMode}:${locationSceneryDetail}:${terrainSurfaceMesh?.geometry === terrainSurfaceMesh?.userData.terrainLodGeometry}:${locationProfiler?.revision || 0}`,
             Boolean(locationDirectionalLight?.shadow.needsUpdate),
             Boolean(locationDirectionalLight?.visible && renderer.shadowMap.enabled && !firstPersonView),
             Boolean(locationFrameDiagnostics?.running),
         )) renderer.render(scene, camera);
+    }
+    function withOriginalTerrainGeometry(draw) {
+        if (locationTerrainHull) return locationTerrainHull.withOriginals(() => withFullRelief(draw));
+        return withFullRelief(draw);
+    }
+    function withFullRelief(draw) {
+        const terrain = terrainSurfaceMesh, original = terrain?.userData.terrainOriginalGeometry;
+        if (!original) return draw();
+        const geometry = terrain.geometry;
+        terrain.geometry = original;
+        try { return draw(); }
+        finally { terrain.geometry = geometry; }
     }
     function animate(frameTime = performance.now()) {
         animationFrameId = requestAnimationFrame(animate);
@@ -10324,6 +10491,7 @@ export function initLocationScene(containerId, { scoutView = null } = {}) {
         }
         if (locationGrassDistance) updateNaturalGrassDistance(grassDetailGroup,
             firstPersonObserver ? camera.position : controls.target, locationGrassDistance);
+        updateNaturalGrassLod(grassDetailGroup, camera, renderer.domElement.height, locationSceneryDetail);
         refreshGmRelocationPreview();
         locationWeather?.update(deltaSeconds, terrainSurfaceMesh?.geometry);
         updateAnomalyRenderLights(frameTime);
@@ -10331,7 +10499,7 @@ export function initLocationScene(containerId, { scoutView = null } = {}) {
         const roofStartedAt = profiling ? performance.now() : 0;
         updateRoofVisibility();
         const roofVisibilityMs = profiling ? performance.now() - roofStartedAt : 0;
-        const anomalyRoots = locationAnomalyRoots();
+        const {anomalies:anomalyRoots,fires} = locationAnimatedRoots();
         animateAnomalyEffects(anomalyRoots, frameTime);
         for (const [characterId, cloud] of crystalCloudMeshes) {
             const entry = getCharacterModelEntry(characterId);
@@ -10341,8 +10509,7 @@ export function initLocationScene(containerId, { scoutView = null } = {}) {
                 cloud.position.y += .44;
             }
         }
-        animateFireObjectModels(locationObjectMeshes, frameTime);
-        animateFireObjectModels(objectMeshes, frameTime);
+        animateFireObjectModels(fires,frameTime);
         if (camera) {
             for (const [characterId, entry] of characterModels) {
                 if (entry.humanAppearanceModel) {
@@ -10377,7 +10544,14 @@ export function initLocationScene(containerId, { scoutView = null } = {}) {
         const renderStartedAt = profiling || lampTrace || loadFrame
             ? performance.now() : 0;
         let renderFinishedAt = 0;
+        const tracePreparation = locationFrameDiagnostics?.running && renderDiagnosticsMode.get('frame_trace') === 'prepare';
+        let reflectionClearedAt = 0, anomalyRestoredAt = 0, batchesRestoredAt = 0, fadesRestoredAt = 0;
+        let propsOccludedAt = 0, buildingsOccludedAt = 0;
+        let reflectingWater = false;
         let matricesFinishedAt = 0, shadowScanFinishedAt = 0, drawStartedAt = 0, drawFinishedAt = 0;
+        let fadeFinishedAt = 0, occlusionFinishedAt = 0, batchesFinishedAt = 0;
+        let originalFadeStartedAt = 0, originalStoreyFadeMs = 0;
+        let rebuiltBatches = 0, coveredObjects = 0, distantInteriors = 0;
         let sunShadowUpdated = false;
         const autoUpdateMatrices = scene?.matrixWorldAutoUpdate;
         let labelsStartedAt = 0;
@@ -10386,13 +10560,22 @@ export function initLocationScene(containerId, { scoutView = null } = {}) {
                 locationFrameDiagnostics?.beginGpu();
                 // Геометрия, тени и подписи читают одни и те же матрицы в этом кадре.
                 characterVariants.prepare(characterModels);
-                characterVariants.draw(() => scene.updateMatrixWorld());
+                if (locationStaticLayer) locationStaticLayer.updateMatrices(locationStaticPlacementStamp(),
+                    () => characterVariants.draw(() => scene.updateMatrixWorld()));
+                else characterVariants.draw(() => scene.updateMatrixWorld());
                 scene.matrixWorldAutoUpdate = false;
                 matricesFinishedAt = profiling ? performance.now() : 0;
                 if (locationDirectionalLight?.visible) {
+                    if (sunPoseMovementVersion !== movementMapVersion) {
+                        sunPoseMovementVersion = movementMapVersion;
+                        sunPoseEpoch++;
+                    }
                     updateLocationSunShadowProjection();
                     locationShadowCache?.update(scene, renderer, true, profiling,
-                        !editMode && !firstPersonView ? movementMapVersion : undefined);
+                        canOptimizeLocationView() ? sunPoseEpoch : undefined);
+                    if (locationDirectionalLight.shadow.locationVsmRegion) {
+                        locationDirectionalLight.shadow.locationVsmRegion.drawRoot = drawSunShadowPatchRoot;
+                    }
                 }
                 shadowScanFinishedAt = profiling ? performance.now() : 0;
                 sunShadowUpdated = profiling && renderer.shadowMap.enabled && locationDirectionalLight?.visible
@@ -10415,27 +10598,51 @@ export function initLocationScene(containerId, { scoutView = null } = {}) {
                         }
                     }
                     const fadedRoots = prepareLocationStoreyFade();
-                    const hiddenProps = !editMode && !firstPersonView && locationPropOcclusion.prepare(camera,
+                    fadeFinishedAt = profiling ? performance.now() : 0;
+                    const cullCamera = canOptimizeLocationView();
+                    const culledProps = cullCamera && locationPropOcclusion.prepare(camera,
                         locationObjectMeshes, roofMeshes, movementMapVersion, locationLabelModelRevision,
                         updateRoofVisibility.lastState, fadedRoots);
-                    locationRenderBatches?.prepare(true, fadedRoots);
+                    if (tracePreparation) propsOccludedAt = performance.now();
+                    const hiddenInteriors = cullCamera && locationSceneryDetail && locationBuildingLod?.prepare(
+                        camera, locationObjectMeshes, movementMapVersion, locationLabelModelRevision,fadedRoots);
+                    if (tracePreparation) buildingsOccludedAt = performance.now();
+                    const hiddenProps = locationRenderBatches.combineOcclusion(hiddenInteriors, culledProps);
+                    distantInteriors = hiddenInteriors?.size || 0;
+                    if (hiddenProps) coveredObjects = hiddenProps.size;
+                    occlusionFinishedAt = profiling ? performance.now() : 0;
+                    if (locationRenderBatches) rebuiltBatches = prepareLocationVisualBatches(fadedRoots) || 0;
+                    originalFadeStartedAt = profiling ? performance.now() : 0;
+                    applyLocationStoreyFades(fadedRoots);
+                    originalStoreyFadeMs = profiling ? performance.now() - originalFadeStartedAt : 0;
                     anomalyRenderBatches?.prepare(anomalyRoots);
-                    const reflectingWater = locationWaterReflection && waterSurfaceMesh?.visible;
+                    batchesFinishedAt = profiling ? performance.now() : 0;
+                    reflectingWater = Boolean(locationWaterReflection && waterSurfaceMesh?.visible);
                     if (reflectingWater) {
                         locationRenderBatches.clearOccludedIndices();
+                        locationRenderBatches.clearCameraCulling();
+                        if (tracePreparation) reflectionClearedAt = performance.now();
                         locationWaterReflection.update(renderer, scene, camera, waterSurfaceMesh, movementMapVersion);
                     }
                     drawStartedAt = profiling ? performance.now() : 0;
-                    if (hiddenProps?.size) locationRenderBatches.withOccludedProps(hiddenProps, renderView, !reflectingWater);
+                    const distantBuildingDetail = Boolean(locationBuildingLod && locationSceneryDetail && !reflectingWater);
+                    if (!cullCamera) locationRenderBatches.clearCameraCulling();
+                    const drawView = cullCamera ? () => locationRenderBatches.withCameraCulling(camera,
+                        () => locationSceneryLod.draw(camera, fadedRoots, movementMapVersion, renderView, distantBuildingDetail),
+                        !reflectingWater, distantBuildingDetail) : renderView;
+                    if (hiddenProps?.size) locationRenderBatches.withOccludedProps(hiddenProps, drawView, !reflectingWater);
                     else {
-                        locationRenderBatches?.clearOccludedIndices();
-                        renderView();
+                        locationRenderBatches.clearOccludedIndices();
+                        drawView();
                     }
                     drawFinishedAt = profiling ? performance.now() : 0;
                 } finally {
                     anomalyRenderBatches?.restore();
+                    if (tracePreparation) anomalyRestoredAt = performance.now();
                     locationRenderBatches?.restore();
+                    if (tracePreparation) batchesRestoredAt = performance.now();
                     locationStoreyFade?.restore();
+                    if (tracePreparation) fadesRestoredAt = performance.now();
                     if (firstPersonObserver) firstPersonObserver.model.visible = observerVisible;
                     if (locationAmbientLight) locationAmbientLight.intensity = ambient;
                     if (fog) fog.color = fogColor;
@@ -10463,14 +10670,50 @@ export function initLocationScene(containerId, { scoutView = null } = {}) {
             if(locationFrameDiagnostics?.running)locationFrameDiagnostics.frame(finishedAt,{
                 cpuMs,calls:info?.calls||0,triangles:info?.triangles||0,
                 updatesMs:renderStartedAt-frameWorkStartedAt,renderMs:renderFinishedAt-renderStartedAt,
+                roofVisibilityMs,
                 labelsMs:finishedAt-labelsStartedAt,programs:renderer.info?.programs?.length||0,
                 shadowUpdated:Boolean(sunShadowUpdated),cameraMoved,
                 shadowReasons:sunShadowUpdated?locationShadowCache?.debugInfo:undefined,
+                sunPatch:sunShadowUpdated?locationDirectionalLight.shadow.locationVsmStats:undefined,
                 culledCharacters:locationCharacterCulling?.culledCount||0,
                 matrixMs:matricesFinishedAt-renderStartedAt,shadowMs:shadowScanFinishedAt-matricesFinishedAt,
+                shadowScanNodes:locationShadowCache?.debugStats?.nodes,
+                shadowEventRoots:locationShadowCache?.debugStats?.eventStaticRoots,
                 prepareMs:drawStartedAt-shadowScanFinishedAt+renderFinishedAt-drawFinishedAt,
                 drawMs:drawFinishedAt-drawStartedAt,
+                floorFadeMs:fadeFinishedAt-shadowScanFinishedAt+originalStoreyFadeMs,
+                occlusionMs:occlusionFinishedAt-fadeFinishedAt,
+                staticBatchMs:batchesFinishedAt-occlusionFinishedAt-originalStoreyFadeMs,
+                staticLayerReused:locationRenderBatches?.reused ? 1 : 0,
+                staticMatricesSkipped:locationStaticLayer?.skippedMatrices || 0,
+                indexUploads:locationRenderBatches?.indexUploads || 0,
+                indexUploadBytes:locationRenderBatches?.indexUploadBytes || 0,
+                rebuiltBatches,
+                multiDrawGroups:locationRenderBatches?.multiDrawGroups ?? 0,
+                indexRangeGroups:locationRenderBatches?.indexRangeGroups ?? 0,
+                lightFieldWorker:locationStaticLightField?.stats.offThread ? 1 : 0,
+                frustumSkippedGroups:locationRenderBatches?.cameraStats.groups ?? 0,
+                frustumSkippedSections:locationRenderBatches?.cameraStats.sections ?? 0,
+                frustumSkippedRoots:!editMode && !firstPersonView ? locationSceneryLod?.offscreenRoots || 0 : 0,
+                coveredObjects,
+                distantInteriors,
+                distantRoofs:locationRenderBatches?.cameraStats.roofs ?? 0,
+                sceneModesMs:drawStartedAt-batchesFinishedAt+renderFinishedAt-drawFinishedAt,
+                ...(tracePreparation ? {
+                    propOcclusionMs:propsOccludedAt-fadeFinishedAt,
+                    buildingOcclusionMs:buildingsOccludedAt-propsOccludedAt,
+                    visualBatchMs:originalFadeStartedAt-occlusionFinishedAt,
+                    anomalyPrepareMs:batchesFinishedAt-originalFadeStartedAt-originalStoreyFadeMs,
+                    reflectionSetupMs:reflectingWater ? reflectionClearedAt-batchesFinishedAt : 0,
+                    reflectionDrawMs:reflectingWater ? drawStartedAt-reflectionClearedAt : 0,
+                    anomalyRestoreMs:anomalyRestoredAt-drawFinishedAt,
+                    batchRestoreMs:batchesRestoredAt-anomalyRestoredAt,
+                    fadeRestoreMs:fadesRestoredAt-batchesRestoredAt,
+                    sceneRestoreTailMs:renderFinishedAt-fadesRestoredAt,
+                } : {}),
                 contactMainMs:locationContactShadows?.enabled ? locationContactShadows.timings.mainMs : 0,
+                contactDepthCopies:locationContactShadows?.depthCopies || 0,
+                reusedSkeletons:characterVariants.reusedSkeletons || 0,
                 contactMaskMs:locationContactShadows?.enabled ? locationContactShadows.timings.maskMs : 0,
                 contactAoMs:locationContactShadows?.enabled ? locationContactShadows.timings.aoMs : 0,
                 contactBlurMs:locationContactShadows?.enabled ? locationContactShadows.timings.blurMs : 0,
@@ -10547,9 +10790,14 @@ function createHighlight() {
 }
 
 function updateHighlight(x, z, height) {
+    if (!window.locationEditMode
+        || !['terrain', 'height', 'radiation', 'erase', 'building', 'light'].includes(window.locationEditorTool)) {
+        hideHighlight();
+        return;
+    }
     updateLocationWaterLevelPreview(x,z);
     if (!highlightBox) createHighlight();
-    if (window.locationEditMode && sculpting()) {
+    if (sculpting()) {
         if (!highlightBox.userData.sculpt) {
             highlightBox.geometry.dispose();
             highlightBox.geometry = new THREE.RingGeometry(.48,.5,64).rotateX(-Math.PI/2);
@@ -10578,14 +10826,6 @@ function updateHighlight(x, z, height) {
         highlightBox.geometry.dispose();
         highlightBox.geometry=new THREE.BoxGeometry(1,.1,1);
         highlightBox.userData.sculpt=false;
-    }
-    const holes = !window.locationEditMode && (currentLocationData?.objects || []).filter(o =>
-        ['hatch','floor_opening'].includes(o.type) && structureLevel(o) === locationViewLevel
-            && (o.type === 'floor_opening' || o.properties?.is_open)
-        || ['stairs','ladder'].includes(o.type) && structureLevel(o)+1 === locationViewLevel);
-    if (holes && cutawayContains(holes.map(structurePose),x+.5,z+.5)) {
-        highlightBox.visible = false;
-        return;
     }
     const size = 1 + brushRadius * 2;
     highlightBox.scale.set(size, 0.1, size);
@@ -12637,6 +12877,7 @@ function updateStructureMovePreview(clientX, clientY) {
     if (!mesh) return;
     if (!structureMovePreviewGhost) {
         structureMovePreviewGhost = createTransparentClone(mesh, 0.34);
+        structureMovePreviewGhost.userData.skipSunShadowScan = true;
         structureMovePreviewGhost.position.copy(mesh.position);
         structureMovePreviewGhost.rotation.copy(mesh.rotation);
         structureMovePreviewGhost.scale.copy(mesh.scale);
@@ -13771,11 +14012,26 @@ function slabBreachRim(object, surface, width, depth, sampleHeight) {
 }
 
 function renderInteriorFinishes(root, object, baseMaterial, rotation, openingHost = null) {
-    const saved = (openingHost || object).properties?.interior_finishes;
-    if (!Array.isArray(saved) || !saved.length) return;
+    const host=openingHost || object;
+    const saved = host.properties?.interior_finishes;
+    const sections = host.properties?.wall_finish_sections;
+    if (!saved?.length && !sections?.length) return;
     const type = openingHost ? 'wall' : object.type, wall = type === 'wall';
     const opening = openingHost ? structurePose(object) : null;
-    const regions = saved.slice().reverse().flatMap(region => {
+    const wallPose=wall?structurePose(host):null;
+    const elevation = opening ? Number(object.properties?.elevation || 0) - Number(host.properties?.elevation || 0) : 0;
+    const manual = Array.isArray(sections)&&wall ? sections : [];
+    const regions = [...manual.filter(region=>Number.isFinite(region?.maxY)), ...manual.filter(region=>!Number.isFinite(region?.maxY))].flatMap(region=>{
+        const surface=selectedLocationSurface(type,region?.material);
+        if(!surface||![-1,1].includes(region.side)||!Number.isFinite(region.from)||!Number.isFinite(region.to)
+            ||region.from<0||region.to>1||region.from>=region.to)return [];
+        const tint=locationSurfaceTint(surface,{surface_tint:region.tint});
+        const frame=opening?[opening.x,opening.z,opening.angle]:[wallPose.x,wallPose.z,wallPose.angle];
+        const wallBand={...wallPose,side:region.side,from:(region.from-.5)*wallPose.width,to:(region.to-.5)*wallPose.width};
+        return [{surface,tint,frame,elevation,maxY:region.maxY,key:`${surface.id}:${tint||''}`,
+            axis:Math.cos(frame[2]),normal:Math.sin(frame[2]),wallBand}];
+    });
+    regions.push(...(Array.isArray(saved)?saved:[]).slice().reverse().flatMap(region => {
         const surface = selectedLocationSurface(type, region?.material);
         if (!surface || region.frame?.length !== 3 || !region.frame.every(Number.isFinite)
             || !Array.isArray(region.areas)) return [];
@@ -13783,14 +14039,17 @@ function renderInteriorFinishes(root, object, baseMaterial, rotation, openingHos
         if (!areas.length) return [];
         const tint = locationSurfaceTint(surface, {surface_tint: region.tint});
         const frame = opening ? [opening.x, opening.z, opening.angle] : region.frame;
-        return [{surface, tint, frame, areas, key: `${surface.id}:${tint || ''}`,
+        return [{surface, tint, frame, areas, maxY:region.maxY, elevation, key: `${surface.id}:${tint || ''}`,
             axis: Math.cos(frame[2]), normal: Math.sin(frame[2])}];
-    });
+    }));
     if (!regions.length) return;
     const materials = new Map();
+    // Коридорная перегородка сдвинута внутрь комнаты на 20 см ради прохода.
+    // Для выбора отделки проверяем соседнюю клетку по обе стороны исходной границы.
+    const roomPadding = host.properties?.layout_generation ? .27 : .08;
     for (const mesh of [...root.children]) {
         if (!mesh.isMesh || mesh.material !== baseMaterial) continue;
-        const pieces = splitInteriorFinishGeometry(THREE, mesh.geometry, mesh, wall, regions, Boolean(opening));
+        const pieces = splitInteriorFinishGeometry(THREE, mesh.geometry, mesh, wall, regions, Boolean(opening), roomPadding);
         if (!pieces) continue;
         for (const {region, geometry} of pieces) {
             let material = baseMaterial;
@@ -13803,7 +14062,13 @@ function renderInteriorFinishes(root, object, baseMaterial, rotation, openingHos
                         fallbackColor: surface.color, tint, luminance: surface.visual.tintLuminance,
                     });
                     if (!wall) material.roughness = baseMaterial.roughness;
-                    if (['worn','chipped'].includes((openingHost || object).properties.surface_state)) applyLocationSurfaceWear(material);
+                    const wallpaper=surface.id.startsWith('cc0_wallpaper');
+                    const props=host.properties;
+                    if (['worn','chipped'].includes(props.surface_state) || wallpaper &&
+                        (props.surface_state==='breached'||props.structural_damage||['damaged','ruins'].includes(
+                            props.layout_generation?.condition||props.building_generation?.condition))) {
+                        applyLocationSurfaceWear(material,{wallpaper});
+                    }
                     materials.set(key, material);
                 }
             }
@@ -13826,13 +14091,14 @@ function renderInteriorFinishes(root, object, baseMaterial, rotation, openingHos
 function createLocationObjectMesh(obj, forPreview = false, relatedObjects = currentLocationData?.objects) {
     const properties = obj.properties || {};
     const asset = visualAssetForLocationObject(obj.type, properties);
-    if (properties.furniture_generation && ['poster','household_wall_rug','household_wall_shelf'].includes(obj.type)
+    if (properties.furniture_generation && (obj.type==='poster'||asset?.mount==='wall')
         && relatedObjects && !hasFurnitureSupport(relatedObjects,obj,getTileHeight)) {
         const unsupported=new THREE.Group();
         unsupported.userData={locationObjectId:obj.id,locationObject:obj};
         return unsupported;
     }
-    const finish = ['wall', 'floor', 'roof'].includes(obj.type) ? finishedLocationSurface(obj.type, properties) : null;
+    const finish = ['wall', 'floor', 'roof', 'stairs'].includes(obj.type)
+        ? finishedLocationSurface(obj.type==='stairs'?'floor':obj.type, properties) : null;
     const surface = finish || asset;
     const breached = surfaceHasBreach(obj);
     const vegetationColors = asset?.colorChannels ? vegetationColorValues(asset, properties) : undefined;
@@ -13877,7 +14143,12 @@ function createLocationObjectMesh(obj, forPreview = false, relatedObjects = curr
         if (corrugatedRoof) material.normalScale.setScalar(.32);
         if (properties.surface_state === 'chipped') material.normalScale.multiplyScalar(1.35);
     }
-    if (material && ['worn','chipped'].includes(properties.surface_state)) applyLocationSurfaceWear(material);
+    const wallpaper=Boolean(finish?.id.startsWith('cc0_wallpaper'));
+    if (material && (['worn','chipped'].includes(properties.surface_state) || wallpaper &&
+        (breached||properties.structural_damage||['damaged','ruins'].includes(
+            properties.layout_generation?.condition||properties.building_generation?.condition)))) {
+        applyLocationSurfaceWear(material,{wallpaper});
+    }
     const group = new THREE.Group();
     let main;
     const openingWall = ['window','door'].includes(obj.type) ? openingHostWall(obj, relatedObjects) : null;
@@ -13935,7 +14206,9 @@ function createLocationObjectMesh(obj, forPreview = false, relatedObjects = curr
         group.add(createHouseholdModel(THREE,{id:'ground_stash',visual:{modelId:'ground_stash'}},
             {width:.72,height:.045,depth:.6}));
     } else if (household) {
-        group.add(createHouseholdModel(THREE, asset, {width, depth, height}, properties.color, vegetationColors));
+        const furnitureAsset = obj.type==='household_cooker'&&properties.wall_gas_connection
+            ? {...asset,visual:{...asset.visual,modelId:'cooker_plumbed'}} : asset;
+        group.add(createHouseholdModel(THREE, furnitureAsset, {width, depth, height}, properties.color, vegetationColors));
     } else if (['ladder','hatch','floor_opening'].includes(obj.type)) {
         group.add(createVerticalAccessModel(THREE,obj,{width,depth,height},material));
         if(damagedOpening(obj)){
@@ -13963,9 +14236,13 @@ function createLocationObjectMesh(obj, forPreview = false, relatedObjects = curr
             surfaceBreachVariant(obj)).map(slabPartPolygon) : undefined;
         const panels = section ? roofSectionPanels(section, parts) : (parts || [slabPartPolygon({x: 0, z: 0, width, depth})])
             .map(polygon => ({plane: [0, 0, 0], points: polygon.map(([x, z]) => [x, 0, z])}));
-        const geometry = createCorrugatedRoofGeometry(THREE, panels, {section, width, height, depth,
-            profile: visual.roofProfile, patternMeters: visual.patternMeters});
-        group.add(new THREE.Mesh(geometry, material));
+        const options = {section, width, height, depth, profile:visual.roofProfile, patternMeters:visual.patternMeters};
+        const mesh = new THREE.Mesh(createCorrugatedRoofGeometry(THREE,panels,options),material);
+        if (!forPreview && locationBuildingLod && panels.length) {
+            mesh.locationRoofLod = createCorrugatedRoofGeometry(THREE,panels,{...options,flatProfile:true});
+        }
+        applyLocationRoofProfileFade(material);
+        group.add(mesh);
     } else if (obj.type === 'roof' && Array.isArray(properties.roof_geometry)) {
         const section = properties.roof_section;
         const positions = breached && section?.nativeSize
@@ -13998,7 +14275,14 @@ function createLocationObjectMesh(obj, forPreview = false, relatedObjects = curr
         const [breachWidth,breachDepth]=floorBreachSize(obj,floorPose);
         if (breached) {
             group.add(fracturedSlabMesh(parts,height,material));
-            if (!properties.surface_breach_scale) group.add(slabBreachRim(obj,surface,breachWidth,breachDepth,
+            if (!forPreview) group.userData.lodSolidParts = parts.filter(part=>!part.polygon).map(part=>
+                new THREE.Box3(new THREE.Vector3(part.x-part.width/2,0,part.z-part.depth/2),
+                    new THREE.Vector3(part.x+part.width/2,height,part.z+part.depth/2)));
+            const localFinish=Array.isArray(properties.interior_finishes) && properties.interior_finishes.findLast(
+                region=>Array.isArray(region?.areas)&&region.areas.some(area=>Array.isArray(area)
+                    &&floorPose.x>=area[0]&&floorPose.x<area[2]&&floorPose.z>=area[1]&&floorPose.z<area[3]));
+            const rimSurface=selectedLocationSurface('floor',localFinish?.material)||surface;
+            if (!properties.surface_breach_scale || properties.surface_breach_scale>=.7) group.add(slabBreachRim(obj,rimSurface,breachWidth,breachDepth,
                 (x,z)=>parts.some(part=>floorPartContains(part,x,z))?height:null));
         }
         else for (const part of parts) {
@@ -14029,9 +14313,16 @@ function createLocationObjectMesh(obj, forPreview = false, relatedObjects = curr
                 group.add(marks);
             }
         }
+    } else if (obj.type === 'stairs' && properties.stair_style) {
+        const wood = properties.stair_style === 'wood';
+        const treads = findLocationAsset(wood ? 'megascans_worn_wooden_planks' : 'megascans_concrete_floor');
+        if(!finish)applyLocationPbrMaterial(material, treads.visual.maps, renderer, {fallbackColor:treads.color});
+        const railing = new THREE.MeshStandardMaterial({color:'#465d57',metalness:.45,roughness:.66});
+        group.add(createRailedStair(THREE,{width,depth,height},material,railing));
     } else if (obj.type === 'stairs') {
         for (const step of stairStepPlan({ width, depth, height })) {
             const mesh = new THREE.Mesh(new THREE.BoxGeometry(step.width, step.height, step.depth), material);
+            if(finish)tileLocationPbrBoxUvs(mesh.geometry,step.width,step.height,step.depth);
             mesh.position.set(0, step.height / 2, step.z);
             group.add(mesh);
         }
@@ -14089,10 +14380,14 @@ function createLocationObjectMesh(obj, forPreview = false, relatedObjects = curr
             const spanHeight = span.top - span.bottom;
             const centerX = (span.start + span.end) / 2;
             const centerY = (span.bottom + span.top) / 2;
+            const exposed=properties.surface_state==='chipped'&&Math.abs(span.top-plan.pose.height)<.001;
+            const chipLeft=exposed&&!plan.joined[0]&&span===plan.spans[0];
+            const chipRight=exposed&&!plan.joined[1]&&span===plan.spans.at(-1);
             const geometry = corrugated ? createCorrugatedPanelGeometry(THREE, span, depth)
                 : broken
                 ? createBrokenWallGeometry(THREE,spanWidth,spanHeight,depth,
                     `${wallDamageSeed}:${span.start}:${span.end}`,properties.structural_damage?.profile)
+                : chipLeft||chipRight ? createChippedWallCornerGeometry(THREE,spanWidth,spanHeight,depth,chipLeft,chipRight)
                 : new THREE.BoxGeometry(spanWidth, spanHeight, depth,
                     quietHouseFinish ? Math.ceil(spanWidth / 0.6) : 1,
                     quietHouseFinish ? 3 : 1);
@@ -14120,7 +14415,7 @@ function createLocationObjectMesh(obj, forPreview = false, relatedObjects = curr
     } else if (openingHasInfill(obj) === false) {
         material?.dispose();
         const proxy = new THREE.Mesh(new THREE.BoxGeometry(width, height, depth),
-            new THREE.MeshBasicMaterial({ transparent: true, opacity: 0, colorWrite: false, depthWrite: false }));
+            new THREE.MeshBasicMaterial({ visible: false, colorWrite: false, depthWrite: false }));
         proxy.position.y = height / 2;
         proxy.userData.pickOnly = true;
         group.add(proxy);
@@ -14142,19 +14437,26 @@ function createLocationObjectMesh(obj, forPreview = false, relatedObjects = curr
             });
             const pane = new THREE.Mesh(new THREE.BoxGeometry(width - 2 * WINDOW_FRAME_WIDTH, height - 2 * WINDOW_FRAME_WIDTH, 0.025), glassMaterial);
             pane.position.y = height / 2;
+            pane.userData.locationWindowPane = true;
             group.add(pane);
         }
     } else if (obj.type === 'door') {
         const jamb = 0.09;
+        const doorVariant = asset?.baseType === 'door' && asset.id !== 'opening' ? asset.id
+            : properties.entrance_number ? 'door_entrance' : null;
         const frame = doorFrameStyle(obj, relatedObjects || []);
         const trim = doorTrimLayout(width, height, frame, jamb);
-        const frameMaterial = makeLining(frame.color);
+        const entranceFrame = doorVariant === 'door_entrance';
+        const frameDepth = entranceFrame ? Math.min(frame.depth, .13) : frame.depth;
+        const frameMaterial = entranceFrame
+            ? new THREE.MeshStandardMaterial({ color: '#444e48', metalness: .48, roughness: .74 })
+            : makeLining(frame.color);
         for (const sign of [-1, 1]) {
-            const post = new THREE.Mesh(new THREE.BoxGeometry(jamb, trim.postHeight, frame.depth), frameMaterial);
+            const post = new THREE.Mesh(new THREE.BoxGeometry(jamb, trim.postHeight, frameDepth), frameMaterial);
             post.position.set(sign * trim.postX, trim.postY, 0);
             group.add(post);
         }
-        const lintel = new THREE.Mesh(new THREE.BoxGeometry(trim.lintelWidth, 0.12, frame.depth), frameMaterial);
+        const lintel = new THREE.Mesh(new THREE.BoxGeometry(trim.lintelWidth, 0.12, frameDepth), frameMaterial);
         lintel.position.y = trim.lintelY;
         group.add(lintel);
         const apartmentNumber = /^Квартира №(\d+)$/.exec(obj.name || '')?.[1];
@@ -14167,28 +14469,39 @@ function createLocationObjectMesh(obj, forPreview = false, relatedObjects = curr
                 new THREE.MeshBasicMaterial({map, toneMapped: false}));
             plaque.position.set(0, height + .16, -frame.depth / 2 - .015);
             plaque.rotation.y = Math.PI;
+            plaque.userData.locationDoorPlaque = true;
             group.add(plaque);
         }
         const pivot = new THREE.Group();
         pivot.position.x = trim.pivotX;
         pivot.position.y = trim.baseY;
-        const panel = new THREE.Mesh(new THREE.BoxGeometry(trim.panelWidth, trim.panelHeight, depth), material);
-        panel.position.set(trim.panelWidth / 2, trim.panelHeight / 2, 0);
-        pivot.add(panel);
-        const hardware = new THREE.MeshStandardMaterial({ color: '#b7b5a7', metalness: 0.65, roughness: 0.4 });
-        for (const side of [-1, 1]) {
-            const plate = new THREE.Mesh(new THREE.BoxGeometry(0.065, 0.16, 0.018), hardware);
-            plate.position.set(trim.panelWidth * 0.77, Math.min(1.02, trim.panelHeight * 0.55),
-                side * (depth / 2 + 0.012));
-            pivot.add(plate);
-            const lever = new THREE.Mesh(new THREE.BoxGeometry(0.17, 0.026, 0.034), hardware);
-            lever.position.set(trim.panelWidth * 0.7, plate.position.y,
-                side * (depth / 2 + 0.045));
-            pivot.add(lever);
+        if (doorVariant) {
+            const steel = findLocationAsset('art_rusty_metal');
+            applyLocationPbrMaterial(material, {...steel.visual.maps,metalnessFactor:.62}, renderer,
+                {fallbackColor:steel.color,tint:properties.color || asset?.color,luminance:.22});
+            const hardware = new THREE.MeshStandardMaterial({color:'#6d7068',metalness:.62,roughness:.54});
+            pivot.add(createMetalDoorLeaf(THREE,doorVariant,{width:trim.panelWidth,height:trim.panelHeight,depth},material,hardware));
+        } else {
+            const panel = new THREE.Mesh(new THREE.BoxGeometry(trim.panelWidth, trim.panelHeight, depth), material);
+            panel.position.set(trim.panelWidth / 2, trim.panelHeight / 2, 0);
+            pivot.add(panel);
+            const hardware = new THREE.MeshStandardMaterial({ color: '#b7b5a7', metalness: 0.65, roughness: 0.4 });
+            for (const side of [-1, 1]) {
+                const plate = new THREE.Mesh(new THREE.BoxGeometry(0.065, 0.16, 0.018), hardware);
+                plate.position.set(trim.panelWidth * 0.77, Math.min(1.02, trim.panelHeight * 0.55),
+                    side * (depth / 2 + 0.012));
+                pivot.add(plate);
+                const lever = new THREE.Mesh(new THREE.BoxGeometry(0.17, 0.026, 0.034), hardware);
+                lever.position.set(trim.panelWidth * 0.7, plate.position.y,
+                    side * (depth / 2 + 0.045));
+                pivot.add(lever);
+            }
         }
         pivot.rotation.y = properties.is_open ? -Math.PI / 2 : 0;
+        pivot.traverse(node => { if (node.isMesh) node.userData.locationDoorPanel = true; });
+        group.userData.doorLeaf = pivot;
         group.add(pivot);
-        if (!frame.inWall) {
+        if (!frame.inWall && !doorVariant) {
             for (const sign of [-1, 1]) {
                 const wing = new THREE.Mesh(new THREE.BoxGeometry(0.42, height + 0.12, depth + 0.08), material);
                 wing.position.set(sign * (width / 2 + jamb + 0.21), (height + 0.12) / 2, 0);
@@ -14327,8 +14640,8 @@ function createLocationObjectMesh(obj, forPreview = false, relatedObjects = curr
     }
     if (['wall', 'floor'].includes(obj.type)) renderInteriorFinishes(visualRoot, obj, material, group.rotation.y);
     if (liningMaterial && openingWall) renderInteriorFinishes(visualRoot, obj, liningMaterial, group.rotation.y, openingWall);
-    // Состояние этих объектов меняется пересозданием корня (в том числе открытие двери).
-    // Их детали не нужно заново перемножать и обходить ради неизменной тени каждый кадр.
+    // Изменения формы заменяют корень, поворот полотна инвалидирует тень явно.
+    // Неизменные детали не нужно обходить ради тени каждый кадр.
     const rigidShadowObject = !forPreview && !properties.gm_hidden && !perchedCrow
         && asset?.visual?.renderMode !== 'glb' && !isFireObject(obj) && !isElectricFixture(obj)
         && (household || ['wall', 'floor', 'roof', 'ceiling', 'door', 'window', 'stairs', 'ladder',
@@ -14361,8 +14674,15 @@ function createLocationObjectMesh(obj, forPreview = false, relatedObjects = curr
         }
     });
     group.userData = { ...group.userData, locationObjectId: obj.id, locationObject: obj };
+    const interiorSurface = obj.type === 'floor' || obj.type === 'wall' && !properties.exterior_wall
+        && (properties.layout_generation || properties.visual_asset === 'inner_wall');
+    const interiorDoor = obj.type === 'door' && properties.layout_generation && !properties.entrance_number;
+    group.userData.buildingInteriorLod = !forPreview && !properties.gm_hidden && !isElectricFixture(obj)
+        && !isFireObject(obj) && Boolean(interiorSurface || properties.furniture_generation || obj.type === 'stairs');
+    group.userData.layoutDoorLod = !forPreview && !properties.gm_hidden && Boolean(interiorDoor);
+    group.userData.windowLod = !forPreview && !properties.gm_hidden && obj.type === 'window';
     if (!forPreview && !groundCache && !perchedCrow && !vegetationColors && !properties.gm_hidden
-        && (household || ['chair', 'table', 'shelf', 'box', 'military_crate', 'barrel', 'chest'].includes(obj.type))
+        && (interiorSurface || household || ['chair', 'table', 'shelf', 'box', 'military_crate', 'barrel', 'chest'].includes(obj.type))
         && !isFireObject(obj) && !isElectricFixture(obj)) group.userData.occlusionProp = true;
     if (stableSunShadow) {
         group.userData.stableSunShadow = true;
@@ -14370,15 +14690,20 @@ function createLocationObjectMesh(obj, forPreview = false, relatedObjects = curr
     // Матрицы жёсткого объекта можно сохранять и при прозрачном материале.
     // Превью, импортированные модели, огонь и светильники остаются на обычном пути.
     if (rigidShadowObject) {
-        cacheLocationSolidTransforms(group);
-        // У этих деталей геометрия меняется заменой корня. Панели и части проёмов
-        // могут менять видимость отдельных мешей, а ковры подгоняются к полу.
+        // У этих деталей геометрия меняется заменой корня. Кровля и потолок
+        // переключаются целиком. Фрагменты проёмов и ковры подгоняются к полу.
         group.userData.cacheRenderInputs = !group.userData.floorAttachedMeshes
-            && !['roof', 'ceiling', 'household_floor_rug'].includes(obj.type);
+            && obj.type !== 'household_floor_rug';
+        // Форму и материал этих деталей меняет замена корня. Перенос отмечается при обновлении матрицы.
+        group.userData.eventStaticSunShadow = stableSunShadow && group.userData.cacheRenderInputs;
+        cacheLocationSolidTransforms(group, root => {
+            locationRenderBatches?.invalidateVisibility();
+            if (root.userData.eventStaticSunShadow) invalidateStaticShadowPlacement(root);
+        });
     }
     if (properties.gm_hidden && window.isGM) makeGmHiddenGhost(group);
     const customColor = properties.color && String(properties.color).toLowerCase() !== asset?.color?.toLowerCase();
-    const allowsModelTint = household || vegetationColors || properties.structural_debris?.version === 1
+    const allowsModelTint = household || vegetationColors || asset?.visual?.allowTint || properties.structural_debris?.version === 1
         || obj.type === 'rock' || obj.type === 'swamp_rock_09_1';
     const modelAsset = asset;
     if (modelAsset?.visual?.renderMode === 'glb' && (!customColor || allowsModelTint)) {
@@ -14427,14 +14752,15 @@ function createLocationObjectMesh(obj, forPreview = false, relatedObjects = curr
     return group;
 }
 
-function darknessFactorAt(x, z, visual = true) {
+function darknessFactorAt(x, z, visual = true, level = 0) {
     if (visual && artifactDaylightVision) return 1;
-    if (!locationDarknessFactors || !currentLocationData) return 1;
+    if (!currentLocationData) return 1;
     const tileX = Math.floor(x);
     const tileZ = Math.floor(z);
     if (tileX < 0 || tileZ < 0 || tileX >= currentLocationData.grid_width
         || tileZ >= currentLocationData.grid_height) return 1;
-    return locationDarknessFactors[tileZ * currentLocationData.grid_width + tileX] ?? 1;
+    const factors = level === 0 ? locationDarknessFactors : locationStoreyDarkness.get(level);
+    return factors?.[tileZ * currentLocationData.grid_width + tileX] ?? (level < 0 ? .07 : 1);
 }
 
 function getLocationFireSources() {
@@ -14465,7 +14791,7 @@ function isObjectLightSource(object) {
 
 function refreshObjectLightSource(refreshDarkness = true) {
     queueStaticLightFieldRefresh();
-    if (refreshDarkness && activeLightingProfile?.dark_tiles?.length) {
+    if (refreshDarkness && (activeLightingProfile?.dark_tiles?.length || locationStoreyDarkness.size)) {
         refreshLocationDarkness(activeLightingProfile, true);
     }
 }
@@ -14523,6 +14849,7 @@ function forEachStaticLightFieldMaterial(callback) {
 
 function refreshStaticLightField() {
     if (!locationStaticLightField || !currentLocationData) return;
+    const tracedAt = locationFrameDiagnostics?.running ? performance.now() : null;
     try {
         if (!locationStaticLightField.update(currentLocationData, getLocationStaticFieldSources())) {
             const replacement = createLocationDirectionalLightField(THREE, currentLocationData,
@@ -14543,6 +14870,8 @@ function refreshStaticLightField() {
     } catch (error) {
         console.error('Light field refresh failed; retaining the previous field', error);
         showNotification('Не удалось обновить световое поле. Предыдущее поле сохранено.', 'system');
+    } finally {
+        if (tracedAt !== null) locationFrameDiagnostics.appTask('Световое поле', tracedAt, performance.now());
     }
 }
 
@@ -14702,15 +15031,16 @@ export function isLocationCharacterInDarkness(characterId) {
     const profile = activeLightingProfile || resolveLocationLighting(
         currentLocationData.lighting, window.lobbyGameTimeMinutes ?? 480,
     );
-    const marked = (profile.dark_tiles || []).some(tile => tile.x === x && tile.z === z);
+    const level = entry.floorLevel || 0;
+    const marked = (profile.dark_tiles || []).some(tile => tile.x === x && tile.z === z && (tile.level ?? 0) === level);
     const night = isWorldDarkTime(window.lobbyGameTimeMinutes ?? 480);
     const ambient = Number(profile.ambient_intensity) + Number(profile.directional_intensity);
-    if (!marked && !(profile.mode === 'world' ? night : ambient < 0.12)) return false;
-    const daylight = profile.mode === 'world' && night ? 0 : Math.min(1, ambient);
+    if (level >= 0 && !marked && !(profile.mode === 'world' ? night : ambient < 0.12)) return false;
+    const daylight = level < 0 || profile.mode === 'world' && night ? 0 : profile.mode === 'world' ? 1 : Math.min(1, ambient);
     const factor = computeDarknessFactors(
         currentLocationData.grid_width, currentLocationData.grid_height,
-        [{ x, z }], currentLocationData.objects || [],
-        [...(profile.local_lights || []), ...getLocationEmissiveSources()], daylight,
+        [{ x, z }], (currentLocationData.objects || []).filter(object => structureLevel(object) === level),
+        [...(profile.local_lights || []), ...getLocationEmissiveSources()].filter(light => (light.level ?? 0) === level), daylight,
     )[z * currentLocationData.grid_width + x];
     return factor < 0.12;
 }
@@ -14733,6 +15063,7 @@ function refreshDarknessEditorOverlay(darkTiles = activeLightingProfile?.dark_ti
         disposeObject(darknessEditorOverlay);
         darknessEditorOverlay = null;
     }
+    darkTiles = darkTiles.filter(tile => (tile.level ?? 0) === locationViewLevel);
     if (!scene || !currentLocationData || !darkTiles.length) return;
     const geometry = new THREE.PlaneGeometry(0.86, 0.86);
     const material = new THREE.MeshBasicMaterial({
@@ -14743,7 +15074,7 @@ function refreshDarknessEditorOverlay(darkTiles = activeLightingProfile?.dark_ti
     const transform = new THREE.Object3D();
     for (let index = 0; index < darkTiles.length; index++) {
         const { x, z } = darkTiles[index];
-        transform.position.set(x + 0.5, getTileHeight(x, z) + 0.045, z + 0.5);
+        transform.position.set(x + 0.5, getTileHeight(x, z) + locationViewLevel * STOREY_HEIGHT + 0.045, z + 0.5);
         transform.rotation.set(-Math.PI / 2, 0, 0);
         transform.updateMatrix();
         darknessEditorOverlay.setMatrixAt(index, transform.matrix);
@@ -14771,20 +15102,43 @@ function refreshLocationDarkness(profile = activeLightingProfile, lightOnly = fa
     const daylight = profile.mode === 'world' && isWorldDarkTime(window.lobbyGameTimeMinutes ?? 480)
         ? 0 : Math.min(1, Number(profile.ambient_intensity) + Number(profile.directional_intensity));
     const previousFactors = locationDarknessFactors;
-    const nextFactors = computeDarknessFactors(
-        currentLocationData.grid_width, currentLocationData.grid_height,
-        profile.dark_tiles || [], currentLocationData.objects || [],
-        [...(profile.local_lights || []), ...getLocationEmissiveSources()], daylight,
-    );
+    const {grid_width: width, grid_height: height, objects = []}=currentLocationData;
+    const sources=[...(profile.local_lights || []), ...getLocationEmissiveSources()];
+    const tiles=profile.dark_tiles || [];
+    const onLevel=level=>light=>(light.level ?? 0)===level;
+    const groundTiles=tiles.filter(onLevel(0));
+    const nextFactors=computeDarknessFactors(width,height,groundTiles,
+        objects.filter(object=>structureLevel(object)===0),sources.filter(onLevel(0)),daylight);
+    const otherLevels=new Set(tiles.map(tile=>tile.level ?? 0).filter(level=>level!==0));
+    for(const light of sources)if(light.level<0)otherLevels.add(light.level);
+    locationStoreyDarkness.clear();
+    for(const level of otherLevels) {
+        const lights=sources.filter(onLevel(level));
+        let cells=tiles.filter(onLevel(level));
+        if(level<0){
+            const illuminated=new Set();
+            for(const light of lights){
+                const {x,z,distance:radius}=light;
+                for(let row=Math.max(0,Math.floor(z-radius));row<Math.min(height,Math.ceil(z+radius));row++){
+                    for(let col=Math.max(0,Math.floor(x-radius));col<Math.min(width,Math.ceil(x+radius));col++){
+                        if(Math.hypot(x-col-.5,z-row-.5)<radius)illuminated.add(row*width+col);
+                    }
+                }
+            }
+            cells=[...illuminated].map(index=>({x:index%width,z:Math.floor(index/width)}));
+        }
+        locationStoreyDarkness.set(level,computeDarknessFactors(width,height,cells,
+            objects.filter(object=>structureLevel(object)===level),lights,level<0?0:daylight,level<0?.07:1));
+    }
     const changedTiles = lightOnly && previousFactors ? new Set() : null;
     if (changedTiles) {
-        for (const tile of profile.dark_tiles || []) {
+        for (const tile of groundTiles) {
             const index = tile.z * currentLocationData.grid_width + tile.x;
             if (Math.abs(nextFactors[index] - previousFactors[index]) > 0.001) changedTiles.add(index);
         }
     }
     locationDarknessFactors = nextFactors;
-    if (changedTiles && !changedTiles.size) {
+    if (changedTiles && !changedTiles.size && !otherLevels.size) {
         if (fogIsActive()) applyFogOfWar();
         return;
     }
@@ -14817,9 +15171,10 @@ function refreshLocationDarkness(profile = activeLightingProfile, lightOnly = fa
     updateLocationGridColors(changedTiles);
     locationRenderBatches?.invalidateStaticInputs();
     for (const mesh of locationObjectMeshes) {
-        if (changedTiles && !changedTiles.has(Math.floor(mesh.position.z) * currentLocationData.grid_width
+        const level=structureLevel(mesh.userData.locationObject);
+        if (level===0 && changedTiles && !changedTiles.has(Math.floor(mesh.position.z) * currentLocationData.grid_width
             + Math.floor(mesh.position.x))) continue;
-        tintLocationMesh(mesh, darknessFactorAt(mesh.position.x, mesh.position.z));
+        tintLocationMesh(mesh, darknessFactorAt(mesh.position.x, mesh.position.z, true, level));
     }
     for (const mesh of objectMeshes) {
         if (changedTiles && !changedTiles.has(Math.floor(mesh.position.z) * currentLocationData.grid_width
@@ -14827,9 +15182,10 @@ function refreshLocationDarkness(profile = activeLightingProfile, lightOnly = fa
         if (!anomalyEffectMeshes.includes(mesh)) tintLocationMesh(mesh, darknessFactorAt(mesh.position.x, mesh.position.z));
     }
     for (const entry of characterModels.values()) {
-        if (changedTiles && !changedTiles.has(Math.floor(entry.model.position.z) * currentLocationData.grid_width
+        const level=entry.floorLevel || 0;
+        if (level===0 && changedTiles && !changedTiles.has(Math.floor(entry.model.position.z) * currentLocationData.grid_width
             + Math.floor(entry.model.position.x))) continue;
-        tintLocationMesh(entry.model, darknessFactorAt(entry.model.position.x, entry.model.position.z));
+        tintLocationMesh(entry.model, darknessFactorAt(entry.model.position.x, entry.model.position.z,true,level));
     }
     if (!lightOnly || fogIsActive()) applyFogOfWar();
 }
@@ -14843,7 +15199,7 @@ function addLocationObjectMesh(obj, refreshFog = true, refreshMenu = true) {
     locationBuildingViewsDirty = true;
     if (affectsFootSurface(obj)) characterFootSurfaces = null;
     const mesh = createLocationObjectMesh(obj);
-    tintLocationMesh(mesh, darknessFactorAt(mesh.position.x, mesh.position.z));
+    tintLocationMesh(mesh, darknessFactorAt(mesh.position.x, mesh.position.z,true,structureLevel(obj)));
     scene.add(mesh);
     locationObjectMeshes.push(mesh);
     if (isRainBlocker(obj)) locationWeather?.invalidateBlockers();
@@ -14851,6 +15207,10 @@ function addLocationObjectMesh(obj, refreshFog = true, refreshMenu = true) {
         mesh.position.x, mesh.position.z, obj);
     if (refreshMenu) refreshLocationFloorMenu();
     if (refreshFog) applyFogOfWar();
+}
+
+function invalidateStaticShadowPlacement(root) {
+    if (!root.userData.deferSunShadowPlacement) locationShadowCache?.invalidateStatic(root, 'перемещение');
 }
 
 function removeLocationObjectMesh(objectId, refreshFog = true) {
@@ -15093,14 +15453,25 @@ function locationBatchStorey(root) {
     const object = root.userData.locationObject;
     const building = structureBuildingId(object);
     const level = structureLevel(object);
-    return building && level > 0 && object?.type !== 'hatch' ? JSON.stringify([building, level]) : '';
+    return building && level > 0 && object?.type !== 'hatch' ? String(level) : '';
 }
 
-function locationBatchStoreyIsCutAway(root) {
-    const object = root.userData.locationObject;
-    const view = getLocationBuildingViews().get(structureBuildingId(object));
-    return !firstPersonView && locationViewLevel >= 0 && structureLevel(object) > locationViewLevel
-        && view && view.maxLevel > view.minLevel && view.opacity < 1;
+function prepareLocationVisualBatches(fadedRoots) {
+    const placement = locationStaticLayer ? locationStaticPlacementStamp() : undefined;
+    const stamp = placement === undefined ? undefined
+        : `${placement}:${getLocationPbrRevision()}:${locationProfiler?.revision || 0}`;
+    return locationRenderBatches.prepare(true,fadedRoots,stamp);
+}
+
+function canOptimizeLocationView() {
+    return !firstPersonView && (!editMode || window.locationEditorTool === 'select'
+        && !editorRotateMode && !editorResizeMode && !editorPaste
+        && (!objectEdit || objectEdit.phase === 'save'));
+}
+
+function locationStaticPlacementStamp() {
+    if (!canOptimizeLocationView() || objectEdit && objectEdit.phase !== 'save') return undefined;
+    return `${movementMapVersion}:${locationLabelModelRevision}`;
 }
 
 function prepareLocationStoreyFade() {
@@ -15108,26 +15479,45 @@ function prepareLocationStoreyFade() {
     const views = getLocationBuildingViews();
     let fadedRoots;
     function apply(mesh, opacity) {
-        locationStoreyFade.prepare(mesh, opacity);
-        (fadedRoots ??= new Set()).add(mesh);
+        (fadedRoots ??= new Map()).set(mesh,opacity);
     }
     for (const [mesh,opacity] of updateRoofVisibility.lastState?.fadingRoofs || []) {
         if (mesh.visible) apply(mesh,opacity);
     }
-    if (![...views.values()].some(view => view.maxLevel > locationViewLevel && view.maxLevel > view.minLevel
-        && view.opacity > 0 && view.opacity < 1)) return fadedRoots;
+    const fadingViews = [...views.values()].filter(view => view.maxLevel > locationViewLevel && view.maxLevel > view.minLevel
+        && view.opacity > 0 && view.opacity < 1);
+    if (!fadingViews.length) return fadedRoots;
     function prepare(mesh, level, buildingId) {
         if (!mesh.visible || level <= locationViewLevel) return;
         const view = views.get(buildingId) || locationBuildingAt(mesh.position.x, mesh.position.z);
         if (!view || view.maxLevel === view.minLevel || view.opacity <= 0 || view.opacity >= 1) return;
         apply(mesh,view.opacity);
     }
-    for (const mesh of locationObjectMeshes) {
-        const object = mesh.userData.locationObject;
-        if (!object || ['roof','ceiling'].includes(object.type)) continue;
-        const level = structureLevel(object);
-        prepare(mesh, object.type === 'hatch' && level - 1 === locationViewLevel ? locationViewLevel : level,
-            structureBuildingId(object));
+    let index = prepareLocationStoreyFade.structures;
+    if (index?.views !== views || index.roots !== locationObjectMeshes || index.revision !== movementMapVersion) {
+        const byView = new Map(), unbound = [];
+        for (const mesh of locationObjectMeshes) {
+            const object = mesh.userData.locationObject;
+            if (!object || ['roof','ceiling'].includes(object.type)) continue;
+            const level = structureLevel(object), hatch = object.type === 'hatch';
+            const view = views.get(structureBuildingId(object));
+            if (!view) {
+                unbound.push({mesh, level, hatch});
+                continue;
+            }
+            if (!byView.has(view)) byView.set(view, []);
+            byView.get(view).push({mesh, level, hatch});
+        }
+        index = prepareLocationStoreyFade.structures = {views, roots: locationObjectMeshes,
+            revision: movementMapVersion, byView, unbound};
+    }
+    for (const view of fadingViews) {
+        for (const {mesh, level, hatch} of index.byView.get(view) ?? []) {
+            if (mesh.visible && level > locationViewLevel + Number(hatch)) apply(mesh, view.opacity);
+        }
+    }
+    for (const {mesh, level, hatch} of index.unbound) {
+        prepare(mesh, hatch && level - 1 === locationViewLevel ? locationViewLevel : level, null);
     }
     for (const mesh of objectMeshes) prepare(mesh, decorDisplayLevel(mesh.userData.sourceObject), null);
     for (const entry of characterModels.values()) prepare(entry.model, entry.renderFloorLevel ?? entry.floorLevel ?? 0, null);
@@ -15136,6 +15526,10 @@ function prepareLocationStoreyFade() {
         if (source) prepare(fixture, lampDisplayLevel(source), source.building_id);
     }
     return fadedRoots;
+}
+
+function applyLocationStoreyFades(fadedRoots) {
+    for (const [root, opacity] of fadedRoots || []) locationStoreyFade.prepare(root, opacity);
 }
 
 function lampDisplayLevel(source) {
@@ -15234,6 +15628,7 @@ export function setLocationViewLevel(level) {
     const next = Math.min(locationFloorCount() - 1, Math.max(locationMinimumLevel(), Math.trunc(Number(level) || 0)));
     if (next === locationViewLevel) return;
     locationViewLevel = next;
+    refreshDarknessEditorOverlay();
     locationObjectPickCache.key=null;
     hideHighlight();
     if (editorSelection) clearEditorSelection();
@@ -15393,6 +15788,7 @@ function updateRoofVisibility() {
         if (opacity > 0 && opacity < 1) state.fadingRoofs.push([mesh,opacity]);
         if(mesh.userData.pickRoofOpacity===opacity)continue;
         locationObjectPickCache.key=null;
+        if ((mesh.userData.pickRoofOpacity === 0) !== (opacity === 0)) locationRenderBatches?.invalidateVisibility();
         mesh.userData.pickRoofOpacity=opacity;
         mesh.traverse(child => {
             if (!child.isMesh) return;
@@ -15440,7 +15836,12 @@ function rebuildLocationRoofs() {
         const enclosed = enclosedFloors.has(object.userData.locationObjectId);
         object.traverse(child => {
             if (child.isMesh && child.material?.userData?.interiorShade) {
-                child.material.userData.interiorShade.value = enclosed ? 1 : 0;
+                const shade = child.material.userData.interiorShade;
+                const intensity = enclosed ? 1 : 0;
+                if (shade.value !== intensity) {
+                    shade.value = intensity;
+                    child.material.needsUpdate = true;
+                }
             }
         });
     }
@@ -15465,6 +15866,8 @@ function rebuildLocationRoofs() {
         roof.userData.floorLevel = structureLevel(floor);
         roof.userData.roofFloor = floor;
         roof.userData.physicalShadowVisible = true;
+        roof.userData.eventStaticSunShadow = true;
+        roof.name = 'Кровля';
         roof.traverse(child=>{if(child.isMesh){child.userData.physicalShadow={visible:child.visible,castShadow:child.castShadow,opacity:child.material.opacity,side:child.material.side};(roof.userData.physicalShadowMeshes ||= []).push(child);}});
         scene.add(roof);
         roofMeshes.push(roof);
@@ -15472,6 +15875,68 @@ function rebuildLocationRoofs() {
     if (roofMeshes.length) locationWeather?.invalidateBlockers();
     locationBuildingViewsDirty = true;
     updateRoofVisibility();
+}
+
+function rebuildLocationArchitectureMesh(index, source) {
+    const oldMesh = locationObjectMeshes[index];
+    const newMesh = createLocationObjectMesh(source);
+    tintLocationMesh(newMesh, darknessFactorAt(newMesh.position.x, newMesh.position.z, true, structureLevel(source)));
+    scene.remove(oldMesh);
+    disposeLocationObject(oldMesh);
+    scene.add(newMesh);
+    locationObjectMeshes[index] = newMesh;
+    if (isRainBlocker(source)) locationWeather?.invalidateBlockers();
+}
+
+function refreshWallSurface(object, previous) {
+    if (object.type !== 'wall' || previous?.type !== 'wall' || object.tile_x !== previous.tile_x
+        || object.tile_y !== previous.tile_y || object.name !== previous.name) return false;
+    const surfaceKeys = ['surface_material', 'surface_tint', 'surface_state', 'surface_state_manual',
+        'surface_breach_variant', 'structural_damage'];
+    const before = previous.properties || {}, after = object.properties || {};
+    const otherKeys = new Set([...Object.keys(before), ...Object.keys(after)]);
+    for (const key of surfaceKeys) otherKeys.delete(key);
+    otherKeys.delete('cover_hp');
+    if (![...otherKeys].every(key => sameLocationObjectData(before[key], after[key]))) return false;
+    const currentMesh = locationObjectMeshes.find(mesh => mesh.userData.locationObject?.id === previous.id);
+    if (!sameLocationObjectData(currentMesh?.userData.locationObject, previous)) return false;
+    if (surfaceKeys.every(key => sameLocationObjectData(before[key], after[key]))) {
+        currentMesh.userData.locationObject = object;
+        return true;
+    }
+
+    const current = currentLocationData.objects;
+    const previousObjects = current.map(item => item === object ? previous : item);
+    const lineChanged = (before.surface_material ?? null) !== (after.surface_material ?? null)
+        || (before.surface_tint ?? null) !== (after.surface_tint ?? null);
+    const supportChanged = surfaceHasBreach(object) !== surfaceHasBreach(previous)
+        || Boolean(before.structural_damage) !== Boolean(after.structural_damage);
+    const pose = structurePose(object);
+    const nearWall = source => {
+        const peer = structurePose(source);
+        const radius = (Math.hypot(pose.width, pose.depth) + Math.hypot(peer.width, peer.depth)) / 2 + 1;
+        return Math.hypot(pose.x - peer.x, pose.z - peer.z) <= radius;
+    };
+    for (let index = 0; index < locationObjectMeshes.length; index++) {
+        const source = locationObjectMeshes[index].userData.locationObject;
+        if (!source || !sameBuildingLevel(object, source)) continue;
+        if (source.id === object.id) rebuildLocationArchitectureMesh(index, object);
+        else if (lineChanged && ['door', 'window'].includes(source.type) && doorOnWall(source, object)) {
+            rebuildLocationArchitectureMesh(index, source);
+        } else if (supportChanged && nearWall(source)) {
+            if (source.type === 'wall' && !sameLocationObjectData(
+                wallVisualPlan(source, previousObjects), wallVisualPlan(source, current))) {
+                rebuildLocationArchitectureMesh(index, source);
+            } else if (source.properties?.furniture_generation
+                && (source.type === 'poster' || visualAssetForLocationObject(source.type, source.properties)?.mount === 'wall')
+                && hasFurnitureSupport(previousObjects, source, getTileHeight) !== hasFurnitureSupport(current, source, getTileHeight)) {
+                rebuildLocationArchitectureMesh(index, source);
+            }
+        }
+    }
+    locationBuildingViewsDirty = true;
+    applyFogOfWar();
+    return true;
 }
 
 function refreshArchitecturalMeshes(affected = null, alreadyBuilt = new Set()) {
@@ -15483,16 +15948,10 @@ function refreshArchitecturalMeshes(affected = null, alreadyBuilt = new Set()) {
         const oldMesh = locationObjectMeshes[index];
         const source = byId.get(oldMesh.userData.locationObjectId);
         if (!source || !(['wall','door','window','floor','stairs','ladder','hatch','floor_opening'].includes(source.type)
-            || source.properties?.furniture_generation && ['poster','household_wall_rug','household_wall_shelf'].includes(source.type))) continue;
+            || source.properties?.furniture_generation && (source.type==='poster'||findLocationAsset(source.type)?.mount==='wall'))) continue;
         if (alreadyBuilt.has(Number(source.id))) continue;
         if (scopes && !scopes.has(scopeKey(source))) continue;
-        scene.remove(oldMesh);
-        disposeLocationObject(oldMesh);
-        const newMesh = createLocationObjectMesh(source);
-        tintLocationMesh(newMesh, darknessFactorAt(newMesh.position.x, newMesh.position.z));
-        scene.add(newMesh);
-        locationObjectMeshes[index] = newMesh;
-        if (isRainBlocker(source)) locationWeather?.invalidateBlockers();
+        rebuildLocationArchitectureMesh(index, source);
     }
     refreshFloorRugHeights();
     rebuildLocationRoofs();
@@ -15545,6 +16004,13 @@ function clearBuildPreview() {
     scene?.remove(buildPreviewMesh);
     disposeLocationObject(buildPreviewMesh);
     buildPreviewMesh = null;
+}
+
+function withLocationObjectPreviewsHidden(draw) {
+    const visible = [buildPreviewMesh,structureMovePreviewGhost,...editorRotationPreviews].filter(mesh=>mesh?.visible);
+    for (const mesh of visible) mesh.visible = false;
+    try { return draw(); }
+    finally { for (const mesh of visible) mesh.visible = true; }
 }
 
 function clearHouseOutline() {
@@ -15603,18 +16069,19 @@ async function planNewBuilding(options) {
     const plan = planBuildingShell(options);
     if (plan.error) return plan;
     if (options.contents && options.contents !== 'empty') {
-        const { planBuildingInterior } = await import('./locationInteriorGenerator.js');
+        const { planBuildingInterior, fitGeneratedWindows } = await import('./locationInteriorGenerator.js');
         const levels = [...new Set(plan.objects.filter(o => o.type === 'floor').map(structureLevel))];
+        const windowConflicts=[];
         for (const level of levels) {
-            const layout = planBuildingInterior(plan.objects, { ...options, level, adjustGeneratedWindows: true });
+            const layout = planBuildingInterior(plan.objects.filter(object=>!object.properties?.follows_slab_breach),
+                { ...options, level, adjustGeneratedWindows: true });
             if (!layout.error) {
-                if (layout.conflictingWindows.length) {
-                    const conflicts = new Set(layout.conflictingWindows);
-                    plan.objects = plan.objects.filter(object => !conflicts.has(object));
-                }
+                windowConflicts.push(...layout.conflictingWindows);
                 plan.objects.push(...layout.objects);
             }
         }
+        plan.objects=protectGeneratedFloorSupports(plan.objects);
+        if(windowConflicts.length)plan.objects=fitGeneratedWindows(plan.objects,windowConflicts);
         if (options.contents === 'furnished') {
             const { planBuildingFurniture } = await import('./locationFurnitureGenerator.js');
             const furniture = planBuildingFurniture(plan.objects, { ...options, scope:'building',
@@ -15622,7 +16089,7 @@ async function planNewBuilding(options) {
             if (furniture.error) return furniture;
             plan.objects.push(...furniture.objects);
         }
-    }
+    } else plan.objects=protectGeneratedFloorSupports(plan.objects);
     if(options.anomalies) {
         const {planBuildingAnomalies}=await import('./locationBuildingAnomalies.js');
         const anomalies=planBuildingAnomalies(plan.objects,{...options,density:options.anomalyDensity,
@@ -15630,14 +16097,18 @@ async function planNewBuilding(options) {
         if(anomalies.error)return anomalies;
         plan.objects.push(...anomalies.objects);
     }
-    if (options.interiorWall || Object.keys(options.floorFinishes || {}).length) {
+    if (options.buildingType === 'apartments' || options.interiorWall || Object.keys(options.floorFinishes || {}).length) {
         const { getFurnitureRooms } = await import('./locationFurnitureGenerator.js');
         const rooms = getFurnitureRooms(plan.objects, options.buildingId);
         const levels = new Set(plan.objects.filter(o => o.type === 'floor').map(structureLevel));
         for (const level of levels) {
+            const floorRooms = rooms.filter(room => room.level === level);
+            if (options.buildingType === 'apartments' && level >= 0) {
+                applyGeneratedApartmentFinishes(plan.objects, floorRooms, {...options,level});
+            }
             const override = options.floorFinishes?.[level];
             const changes = planInteriorFinishes(plan.objects, {buildingId: options.buildingId, level,
-                rooms: rooms.filter(room => room.level === level),
+                rooms:floorRooms,
                 wall: override?.wall || options.interiorWall, floor: override?.floor});
             for (const {object, properties} of changes) Object.assign(object.properties, properties);
         }
@@ -15701,6 +16172,42 @@ function readBuildingFinish(form, name, type = 'wall') {
         ? locationSurfaceTint(surface, {surface_tint: color.value}) : null};
 }
 
+const finishUndoButton = '<button type="button" data-finish-undo title="Отменить последнее действие (Ctrl+Z)" aria-label="Отменить последнее действие">↶</button>';
+
+function bindFinishUndo(dialog, status, refresh) {
+    const undo = dialog.querySelector('[data-finish-undo]');
+    const sync = () => {
+        const history = editorHistory.state();
+        undo.disabled = history.busy || !history.undo;
+    };
+    window.addEventListener('location-editor-history', sync);
+    dialog.addEventListener('close', () => window.removeEventListener('location-editor-history', sync), {once:true});
+    undo.onclick = async () => {
+        const saved = await replayLocationObjectHistory(false, {preserveSelection:true});
+        if (!dialog.isConnected) return;
+        if (saved) refresh();
+        status.textContent = saved ? 'Последнее действие отменено' : 'Не удалось отменить действие';
+    };
+    sync();
+}
+
+const finishEditors = {
+    wall: editSelectedLocationWallFinish,
+    floor: editSelectedLocationFloorFinish,
+    stairs: editSelectedLocationStairFinish,
+};
+
+function followFinishSelection(dialog, objectId) {
+    dialog.dataset.finishObject = String(objectId);
+    const onSelect = () => {
+        if (houseShellDialog!==dialog || !dialog.open || editorSelections.length!==1) return;
+        const selected=getSelectedEditorSource();
+        if (editorSelection?.kind==='structure' && selected?.id!==objectId) finishEditors[selected?.type]?.();
+    };
+    window.addEventListener('location-editor-selection',onSelect);
+    dialog.addEventListener('close',()=>window.removeEventListener('location-editor-selection',onSelect),{once:true});
+}
+
 function buildingLevelLabel(level) {
     return level < 0 ? `Подвал ${-level}` : `${level + 1}-й этаж`;
 }
@@ -15719,11 +16226,18 @@ function chooseBuildingShell(footprint) {
     const seed=globalThis.crypto?.randomUUID?.()||`${Date.now()}-${Math.random()}`;
 
     dialog.innerHTML = `<form method="dialog" class="location-new-building-form">
-        <strong>Новое здание</strong><div class="location-new-building-fields">
-        <small style="grid-column:1/-1;">Настройте основные параметры и нажмите «Предпросмотр». До нажатия «Создать» локация не меняется.</small>
+        <header class="building-editor-header"><strong>Новое здание</strong><small>Начните с назначения и размеров. Остальные настройки можно оставить как есть.</small></header>
+        <nav class="building-section-nav" aria-label="Разделы проекта">
+            <button type="button" data-shell-tab="plan">Здание</button>
+            <button type="button" data-shell-tab="contents">Обстановка</button>
+            <button type="button" data-shell-tab="finishes">Отделка</button>
+            <button type="button" data-shell-tab="roof">Крыша</button>
+        </nav>
+        <div class="location-new-building-fields">
+        <section class="building-editor-page" data-shell-page="plan">
         <label style="grid-column:1/-1;">Что построить<select class="form-control" name="buildingType">${buildingPurposeOptions()}</select></label>
         <small style="grid-column:1/-1;" data-building-purpose-hint>Прихожая, жилые комнаты, кухня и санузел.</small>
-        <strong class="location-building-section-title">Размер и этажи</strong>
+        <strong class="location-building-section-title">Контур и этажи</strong>
         <label style="grid-column:1/-1;">Форма здания<select class="form-control" name="shape"><option value="rectangle">Прямоугольный</option><option value="L">Г-образный</option><option value="T">Т-образный</option><option value="U">П-образный</option><option value="C">С-образный</option><option value="cross">Крестообразный</option><option value="compound">Три соединённые части</option><option value="custom">Своя форма из частей</option></select></label>
         <label>Ширина, м<input class="form-control" name="width" type="number" min="6" max="16" step="2" required></label>
         <label>Глубина, м<input class="form-control" name="depth" type="number" min="6" max="16" step="2" required></label>
@@ -15731,35 +16245,46 @@ function chooseBuildingShell(footprint) {
         <label>Подвалов<input class="form-control" name="basements" type="number" min="0" max="2" value="0" required></label>
         <label style="grid-column:1/-1;" data-apartment-entrances hidden>Подъезды<select class="form-control" name="entranceCount">
             <option value="auto">По ширине дома</option><option value="1">Один подъезд</option><option value="2">Два подъезда</option></select></label>
-        <strong class="location-building-section-title">Обстановка</strong>
+        </section><section class="building-editor-page" data-shell-page="contents" hidden>
+        <small>Выберите, что должно остаться внутри. Состояние здания влияет на обрушения и сохранность обстановки.</small>
         <label style="grid-column:1/-1;">Наполнение<select class="form-control" name="contents"><option value="empty">Пустое здание</option><option value="rooms">С помещениями</option><option value="furnished" selected>С помещениями и мебелью</option></select></label>
         <label>Достаток<select class="form-control" name="wealth"><option value="poor">Бедное</option><option value="ordinary" selected>Обычное</option><option value="rich">Богатое</option></select></label>
         <label>Состояние здания<select class="form-control" name="condition"><option value="intact">Целое</option><option value="worn">Ветхое</option><option value="damaged">Частично разрушенное</option><option value="ruins">Руины</option></select></label>
         <small style="grid-column:1/-1;" data-building-condition-hint></small>
         <label class="location-building-checkbox">Генерировать аномалии <input type="checkbox" name="anomalies"></label>
         <label style="grid-column:1/-1;" data-anomaly-density hidden>Плотность аномалий<input class="form-control" name="anomalyDensity" type="number" min="0.25" max="2" step="0.25" value="1" disabled></label>
-        <strong class="location-building-section-title">Материалы</strong>
+        </section><section class="building-editor-page" data-shell-page="finishes" hidden>
+        <small>У фасада, перегородок и внутренних стен могут быть разные покрытия.</small>
         ${buildingMaterialSelect('wall', 'Наружные стены', 'wallMaterial')}
         ${buildingMaterialSelect('wall', 'Перегородки', 'partitionMaterial')}
         ${buildingMaterialSelect('floor', 'Полы', 'floorMaterial')}
         ${buildingMaterialSelect('roof', 'Крыша', 'roofMaterial')}
         ${wallFinishFields('interiorWall', 'Отделка стен внутри', 'Как у наружных стен и перегородок')}
         <details class="location-building-advanced"><summary>Отделка отдельных этажей</summary><div data-floor-finishes></div></details>
-        <strong class="location-building-section-title">Форма крыши</strong>
+        </section><section class="building-editor-page" data-shell-page="roof" hidden>
+        <small>Выберите форму кровли. Направление ската и отдельные пристройки можно настроить ниже.</small>
         <label>Кровля<select class="form-control" name="roofType"><option value="flat">Плоская</option><option value="shed">Односкатная</option><option value="gable" selected>Двускатная</option></select></label>
         <label>Уклон, °<input class="form-control" name="roofPitch" type="number" min="0" max="60" step="1" value="25" required></label>
         <details class="location-building-advanced"><summary>Направление скатов и свес</summary><label>Направление крыши<select class="form-control" name="roofDirection"><option value="auto">Автоматически по форме дома</option><option value="north">Высокая сторона на севере / скаты С–Ю</option><option value="south">Высокая сторона на юге / скаты С–Ю</option><option value="east">Высокая сторона на востоке / скаты В–З</option><option value="west">Высокая сторона на западе / скаты В–З</option></select></label>
         <label>Свес за стену, м<input class="form-control" name="roofOverhang" type="number" min="0" max="0.6" step="0.05" value="0.25" required></label></details>
         <details class="location-building-advanced" data-shell-bodies><summary>Отдельные части дома и пристройки</summary><p>Выбранная форма уже собрана автоматически. Здесь можно изменить размеры её частей, сделать пристройку ниже или задать ей другую крышу. Отступы отсчитываются от первого угла нарисованного контура.</p><div data-shell-body-rows></div><button type="button" data-shell-add-body>Добавить пристройку</button></details>
-        <small style="grid-column:1/-1;">Размеры 6–16 м, сложные формы от 10×10 м. Между наземными этажами — лестничные марши, в подвал — люк с лестницей. Создание доступно на свободном участке.</small>
-        <output style="grid-column:1/-1;" data-shell-summary></output>
-        </div><div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;padding:6px 0;flex-shrink:0;">
+        </section></div>
+        <output data-shell-summary aria-live="polite"></output>
+        <div class="building-editor-footer">
+        <button value="cancel" formnovalidate>Отмена</button>
         <button type="button" data-shell-preview autofocus>Предпросмотр</button>
-        <button value="create" data-shell-create disabled>Создать</button>
-        <button style="grid-column:1/-1;" value="cancel" formnovalidate>Отмена</button>
+        <button class="building-primary-action" value="create" data-shell-create disabled>Создать</button>
         </div>
     </form>`;
     const form = dialog.querySelector('form');
+    const tabs=[...form.querySelectorAll('[data-shell-tab]')],pages=[...form.querySelectorAll('[data-shell-page]')];
+    const showPage=name=>{
+        for(const page of pages)page.hidden=page.dataset.shellPage!==name;
+        for(const tab of tabs)tab.setAttribute('aria-pressed',String(tab.dataset.shellTab===name));
+        form.querySelector('.location-new-building-fields').scrollTop=0;
+    };
+    for(const tab of tabs)tab.onclick=()=>showPage(tab.dataset.shellTab);
+    showPage('plan');
     const floorFinishes = form.querySelector('[data-floor-finishes]');
     const renderFloorFinishes = () => {
         const storeys = Math.max(Number(form.elements.storeys.value),
@@ -15825,6 +16350,7 @@ function chooseBuildingShell(footprint) {
         if (name === 'condition') refreshConditionHint();
         if(name==='buildingType') {
             const multi=form.elements.buildingType.value==='apartments';
+            form.elements.interiorWall.options[0].textContent=multi?'Своя отделка каждой квартиры':'Как у наружных стен и перегородок';
             form.querySelector('[data-apartment-entrances]').hidden=!multi;
             form.querySelector('[data-shell-bodies]').hidden=multi;
             form.elements.shape.disabled=multi;
@@ -15859,11 +16385,16 @@ function chooseBuildingShell(footprint) {
             form.querySelector('[data-anomaly-density]').hidden=!form.elements.anomalies.checked;
             form.elements.anomalyDensity.disabled=!form.elements.anomalies.checked;
         }
-        if(name==='shape'&&form.elements.shape.value==='custom')form.querySelector('[data-shell-bodies]').open=true;
+        if(name==='shape'&&form.elements.shape.value==='custom'){
+            form.querySelector('[data-shell-bodies]').open=true;
+            showPage('roof');
+        }
         if(['shape','width','depth'].includes(name)&&form.elements.shape.value!=='custom')resetBodies();
         if (['buildingType', 'shape', 'width', 'depth'].includes(name)) renderFloorFinishes();
     });
     dialog.querySelector('[data-shell-preview]').onclick = async () => {
+        const invalid=form.querySelector(':invalid:not(form)');
+        if(invalid?.closest('[data-shell-page]'))showPage(invalid.closest('[data-shell-page]').dataset.shellPage);
         if (!form.reportValidity()) return;
         const version = ++previewVersion, epoch = houseSceneEpoch;
         approved = null;
@@ -15933,75 +16464,379 @@ function chooseBuildingShell(footprint) {
     });
 }
 
-export async function editLocationInteriorFinishes(buildingId, level = locationViewLevel) {
-    if (!editMode || !window.isGM || !currentLocationData || !buildingId) return false;
+export function editSelectedLocationWallFinish() {
+    const wall=getSelectedEditorSource();
+    if(!window.isGM||editorSelection?.kind!=='structure'||editorSelections.length!==1||wall?.type!=='wall')return;
+    const epoch=houseSceneEpoch,locationId=currentLocationId,wallId=wall.id;
+    const sectors=wallFinishSectors(wall,currentLocationData.objects),pose=structurePose(wall);
+    const direction=(x,z)=>Math.abs(x)>Math.abs(z)?(x>0?'восток':'запад'):(z>0?'юг':'север');
+    const sides=[-1,1].map(side=>({side,label:`Сторона на ${direction(side*pose.normal.x,side*pose.normal.z)}`}));
+    houseShellDialog?.close();
+    const dialog=document.createElement('dialog');
+    houseShellDialog=dialog;
+    dialog.className='modal-content location-building-dialog location-wall-decorator';
+    dialog.innerHTML=`<form class="location-wall-finish-form">
+        <header class="building-editor-header"><strong>Отделка стены</strong>
+            <small>Нажмите на участок нужной стороны. Выбор подсветится на карте.</small></header>
+        <div class="wall-finish-diagram" aria-label="План стены сверху">
+            <div class="wall-finish-directions"><span data-wall-start></span><span data-wall-end></span></div>
+            <div data-wall-tiles></div>
+        </div>
+        <input type="hidden" name="target" value="0">
+        <fieldset class="finish-options">
+            <label>Что отделать<select class="form-control" name="finishMode">
+                <option value="whole">Всю высоту стены</option>
+                <option value="lower">Только низ стены</option>
+                <option value="stairwell">Подъездная отделка</option>
+            </select></label>
+            <div class="finish-options" data-whole-finish>
+                ${wallFinishFields('wall', 'Покрытие', 'По отделке комнаты или здания')}
+            </div>
+            <div class="finish-band-controls" data-band-finish hidden>
+                <label data-upper-paint>Цвет верха<input class="form-control" type="color" name="upperTint"></label>
+                <label>Цвет низа<input class="form-control" type="color" name="lowerTint"></label>
+                <label>Высота низа, м<input class="form-control" type="number" name="lowerHeight" min="0.01" max="${pose.height}" step="any"></label>
+            </div>
+        </fieldset>
+        <output aria-live="polite"></output>
+        <div class="finish-footer">${finishUndoButton}<button type="button" data-wall-close>Закрыть</button></div></form>`;
+    const form=dialog.querySelector('form'),tiles=form.querySelector('[data-wall-tiles]');
+    const {target,wall:material,finishMode,upperTint,lowerTint,lowerHeight}=form.elements;
+    const output=form.querySelector('output'),fields=form.querySelector('fieldset');
+    const plaster=STAIRWELL_WALL_FINISH;
+    const highlightScene=scene;
+    const marker=new THREE.Mesh(new THREE.BoxGeometry(1,.04,.045),
+        new THREE.MeshBasicMaterial({color:'#f5d579'}));
+    highlightScene?.add(marker);
+    let pending=false;
+    const choices=sides.flatMap(({side,label})=>sectors.map((sector,index)=>({...sector,side,label:`${label} · участок ${index+1}`})));
+    dialog.querySelector('[data-wall-start]').textContent=direction(-pose.axis.x,-pose.axis.z);
+    dialog.querySelector('[data-wall-end]').textContent=direction(pose.axis.x,pose.axis.z);
+    const getWall=()=>currentLocationData?.objects?.find(object=>object.id===wallId);
+    const currentFinish=(choice,lower=false)=>getWall()?.properties?.wall_finish_sections?.find(region=>
+        Number.isFinite(region.maxY)===lower&&region.side===choice.side
+        &&region.from<=(choice.from+choice.to)/2&&region.to>(choice.from+choice.to)/2);
+    const refreshFields=()=>{
+        refreshWallFinish(form,'wall');
+        form.querySelector('[data-whole-finish]').hidden=finishMode.value!=='whole';
+        form.querySelector('[data-band-finish]').hidden=finishMode.value==='whole';
+        form.querySelector('[data-upper-paint]').hidden=finishMode.value!=='stairwell';
+    };
+    const render=()=>{
+        const choice=choices[Number(target.value)],finish=currentFinish(choice);
+        const along=((choice.from+choice.to)/2-.5)*pose.width,across=choice.side*(pose.depth/2+.035);
+        const top=getTileHeight(wall.tile_x,wall.tile_y)+structureLevelOffset(wall)+(Number(wall.properties?.elevation)||0)+pose.height;
+        marker.position.set(pose.x+pose.axis.x*along+pose.normal.x*across,top+.023,pose.z+pose.axis.z*along+pose.normal.z*across);
+        marker.scale.x=(choice.to-choice.from)*pose.width;
+        marker.rotation.y=pose.angle;
+        tiles.replaceChildren(...sides.map(({side,label},row)=>{
+            const line=document.createElement('div');line.className='wall-finish-plan-row';
+            const name=document.createElement('small');name.textContent=label;line.append(name);
+            const strip=document.createElement('div');strip.className='wall-finish-plan-strip';
+            for(const [index,sector] of sectors.entries()) {
+                const key=row*sectors.length+index,current=currentFinish({...sector,side});
+                const button=document.createElement('button');button.type='button';button.textContent=index+1;
+                button.setAttribute('aria-label',choices[key].label);
+                button.setAttribute('aria-pressed',String(Number(target.value)===key));
+                button.style.flexGrow=sector.to-sector.from;
+                const upper=current?.tint||selectedLocationSurface('wall',current?.material)?.color||'#45463d';
+                const lower=currentFinish({...sector,side},true)?.tint;
+                button.style.setProperty('--sector-color',lower?`linear-gradient(${upper} 0 53%, ${lower} 53% 100%)`:upper);
+                button.onclick=()=>{if(!pending){target.value=key;render();}};strip.append(button);
+            }
+            line.append(strip);return line;
+        }));
+        material.value=finish?.material||'';
+        form.elements.wallTintEnabled.checked=Boolean(finish?.tint);
+        if(finish?.tint)form.elements.wallTint.value=finish.tint;
+        const lower=currentFinish(choice,true);
+        finishMode.value=lower?.preset==='stairwell'?'stairwell':lower?'lower':'whole';
+        upperTint.value=finish?.tint||plaster.tint;
+        lowerTint.value=lower?.tint||plaster.lowerTint;
+        lowerHeight.value=Math.min(lower?.maxY??plaster.lowerHeight,pose.height);
+        refreshFields();
+    };
+    bindFinishUndo(dialog,output,render);
+    followFinishSelection(dialog,wallId);
+    dialog.querySelector('[data-wall-close]').onclick=()=>{if(!pending)dialog.close();};
+    form.onsubmit=event=>event.preventDefault();
+    form.onchange=async ()=>{
+        if(pending||epoch!==houseSceneEpoch||locationId!==currentLocationId)return;
+        refreshFields();
+        const choice=choices[Number(target.value)],mode=finishMode.value;
+        const height=lowerHeight.valueAsNumber;
+        if(mode!=='whole'&&(!Number.isFinite(height)||!lowerHeight.validity.valid)){
+            lowerHeight.reportValidity();return;
+        }
+        const finish=mode==='stairwell'?{material:plaster.material,tint:upperTint.value}:readBuildingFinish(form,'wall');
+        const lower=mode==='whole'?null:{material:plaster.material,tint:lowerTint.value,maxY:height,preset:mode};
+        pending=true;fields.disabled=true;output.textContent='Сохраняется…';
+        try {
+            const saved=await runLocationObjectCommand(async()=>{
+                const current=getWall();
+                if(current?.type!=='wall')return false;
+                if(!wallFinishSectors(current,currentLocationData.objects).some(s=>s.from===choice.from&&s.to===choice.to))return false;
+                let sections=current.properties.wall_finish_sections;
+                if(mode!=='lower') sections=updateWallFinishSections(sections,{...choice,finish});
+                current.properties.wall_finish_sections=updateWallFinishSections(sections,{...choice,finish:lower,lower:true});
+                return true;
+            });
+            output.textContent=saved?'Отделка участка сохранена':'Не удалось сохранить. Проверьте, не изменилась ли стена.';
+            render();
+        } finally {pending=false;fields.disabled=false;}
+    };
+    dialog.addEventListener('keydown',event=>{if(event.key==='Escape'){event.preventDefault();if(!pending)dialog.close();}});
+    dialog.addEventListener('close',()=>{
+        highlightScene?.remove(marker);marker.geometry.dispose();marker.material.dispose();
+        dialog.remove();if(houseShellDialog===dialog)houseShellDialog=null;
+    },{once:true});
+    document.body.append(dialog);
+    render();dialog.show();
+}
+
+export async function editSelectedLocationFloorFinish() {
+    const floor=getSelectedEditorSource();
+    if(editorSelection?.kind!=='structure'||editorSelections.length!==1||floor?.type!=='floor')return false;
+    return editLocationInteriorFinishes(structureBuildingId(floor),structureLevel(floor),{objectId:floor.id});
+}
+
+export function editSelectedLocationStairFinish() {
+    const stair=getSelectedEditorSource();
+    if(!window.isGM||editorSelection?.kind!=='structure'||editorSelections.length!==1||stair?.type!=='stairs')return;
+    houseShellDialog?.close();
+    const dialog=document.createElement('dialog');
+    houseShellDialog=dialog;
+    dialog.className='modal-content location-building-dialog location-wall-decorator';
+    dialog.innerHTML=`<form class="location-wall-finish-form">
+        <header class="building-editor-header"><strong>Отделка ступеней</strong></header>
+        ${buildingMaterialSelect('floor','Покрытие ступеней','floor')}
+        <output aria-live="polite"></output>
+        <div class="finish-footer">${finishUndoButton}<button type="button" data-finish-close>Закрыть</button></div>
+    </form>`;
+    const select=dialog.querySelector('select'),status=dialog.querySelector('output');
+    const epoch=houseSceneEpoch;
+    const refresh=()=>{select.value=currentLocationData?.objects.find(object=>object.id===stair.id)?.properties?.surface_material||'';};
+    select.onchange=async()=>{
+        if(epoch!==houseSceneEpoch||getSelectedEditorSource()?.id!==stair.id){
+            refresh();status.textContent='Снова выберите лестницу на карте.';return;
+        }
+        select.disabled=true;
+        status.textContent='Сохраняется…';
+        try {
+            const saved=await setSelectedLocationSurface(select.value,undefined,null);
+            refresh();
+            status.textContent=saved?'Покрытие сохранено':'Не удалось сохранить покрытие';
+        } finally { select.disabled=false; }
+    };
+    dialog.querySelector('form').onsubmit=event=>event.preventDefault();
+    const close=()=>{if(!select.disabled)dialog.close();};
+    dialog.querySelector('[data-finish-close]').onclick=close;
+    dialog.addEventListener('keydown',event=>{if(event.key==='Escape'){event.preventDefault();close();}});
+    dialog.addEventListener('close',()=>{
+        dialog.remove();if(houseShellDialog===dialog)houseShellDialog=null;
+    },{once:true});
+    bindFinishUndo(dialog,status,refresh);
+    followFinishSelection(dialog,stair.id);
+    document.body.append(dialog);
+    refresh();dialog.show();
+}
+
+export async function editLocationInteriorFinishes(buildingId, level = locationViewLevel, {objectId} = {}) {
+    const onlySlab=objectId!=null;
+    if (!editMode || !window.isGM || !currentLocationData || (!buildingId&&!onlySlab)) return false;
     const epoch = houseSceneEpoch, locationId = currentLocationId;
     const { getFurnitureRooms } = await import('./locationFurnitureGenerator.js');
-    if (epoch !== houseSceneEpoch || locationId !== currentLocationId) return false;
-    const rooms = getFurnitureRooms(currentLocationData.objects, buildingId).filter(room => room.level === level);
+    if (epoch !== houseSceneEpoch || locationId !== currentLocationId
+        || onlySlab && getSelectedEditorSource()?.id!==objectId) return false;
+    const slab=onlySlab?currentLocationData.objects.find(o=>o.id===objectId):null;
+    if(onlySlab&&!slab)return false;
+    const slabPose=slab?floorVisualPose(slab,currentLocationData.objects):null;
+    const slabContainsCell=({x,z})=>{
+        if(!slabPose)return true;
+        const dx=x+.5-slabPose.x,dz=z+.5-slabPose.z;
+        return Math.abs(dx*slabPose.axis.x+dz*slabPose.axis.z)<slabPose.width/2+.5
+            &&Math.abs(dx*slabPose.normal.x+dz*slabPose.normal.z)<slabPose.depth/2+.5;
+    };
+    const currentFloorRooms=()=>buildingId?getFurnitureRooms(currentLocationData.objects,buildingId)
+        .filter(room=>room.level===level&&room.cells.some(slabContainsCell)):[];
+    const rooms=currentFloorRooms();
+    const groups = [...new Set(rooms.map(room => room.group).filter(Boolean))];
     houseShellDialog?.close();
     const dialog = document.createElement('dialog');
     houseShellDialog = dialog;
-    dialog.className = 'modal-content location-building-dialog';
-    dialog.innerHTML = `<form method="dialog" style="display:grid;gap:8px;">
-        <strong>Отделка · ${buildingLevelLabel(level)}</strong>
-        <label>Применить к<select class="form-control" name="scope">
-            <option value="floor">Всему этажу</option><option value="room" ${rooms.length ? '' : 'disabled'}>Одной комнате</option>
+    dialog.className = 'modal-content location-building-dialog location-wall-decorator';
+    dialog.innerHTML = `<form class="location-wall-finish-form">
+        <header class="building-editor-header"><strong>${onlySlab?'Отделка пола':'Отделка этажа'} · ${buildingLevelLabel(level)}</strong></header>
+        <label>Где меняем отделку<select class="form-control" name="scope">
+            <option value="floor">${onlySlab?'Весь выбранный пол':'Весь этаж'}</option>
+            ${rooms.length?'<option value="room">Отдельная комната</option>':''}
+            ${onlySlab?'<option value="area">Участок на плане</option>':''}
+            ${groups.some(group => group.startsWith('Квартира ')) ? '<option value="apartment">Квартира</option>' : ''}
+            ${groups.some(group => group.startsWith('Подъезд ')) ? '<option value="entrance">Подъезд</option>' : ''}
         </select></label>
+        <label hidden data-finish-group><span></span><select class="form-control" name="group"></select></label>
         <label hidden data-finish-room>Комната<select class="form-control" name="roomId"></select></label>
-        ${wallFinishFields('wall', 'Материал стен', 'Оставить текущий')}
+        ${onlySlab?'<section data-slab-area hidden><small data-area-hint></small><details><summary>Сетка участка</summary><div class="slab-finish-grid" aria-label="Клетки выбранного пола"></div></details></section>':''}
         <label data-finish-sides hidden>Поверхности стен<select class="form-control" name="sides">
             <option value="inside">Внутри этажа</option><option value="all">С обеих сторон</option>
         </select></label>
-        ${buildingMaterialSelect('floor', 'Материал пола', 'floor', 'Оставить текущий')}
-        <button value="apply" data-finish-apply disabled>Применить отделку</button>
-        <button value="cancel">Отмена</button></form>`;
+        <div class="finish-options" ${onlySlab?'hidden':''}>${wallFinishFields('wall', 'Стены', 'Выбрать покрытие')}</div>
+        ${buildingMaterialSelect('floor', 'Покрытие пола', 'floor', 'Выбрать покрытие')}
+        <output data-finish-status aria-live="polite"></output>
+        <div class="finish-footer">${finishUndoButton}<button type="button" data-finish-close>Закрыть</button></div></form>`;
     const form = dialog.querySelector('form');
     const { scope, roomId, sides } = form.elements;
-    roomId.replaceChildren(...rooms.map(({id, name}, index) => new Option(`${index + 1}. ${name}`, id)));
+    roomId.replaceChildren(...rooms.map(({id, name}) => new Option(name, id)));
     const selection = getSelectedLocationEditorAsset();
     const selectedRoom = rooms.find(room => room.cells.some(cell =>
         cell.x === Math.floor(selection?.x) && cell.z === Math.floor(selection?.z)));
     if (selectedRoom) roomId.value = selectedRoom.id;
+    if (onlySlab)scope.value='area';
     if (!rooms.length) sides.value = 'all';
+    let pending = false, anySaved = false;
+    const status = form.querySelector('[data-finish-status]');
+    const groupField = form.querySelector('[data-finish-group]');
+    const groupSelect = form.elements.namedItem('group');
+    const areaField=form.querySelector('[data-slab-area]'), floorCells=[];
+    const highlightScene=scene;
+    const areaGeometry=onlySlab?new THREE.PlaneGeometry(.94,.94).rotateX(-Math.PI/2):null;
+    const areaMaterial=onlySlab?new THREE.MeshBasicMaterial({color:'#f5d579',transparent:true,opacity:.45,depthWrite:false}):null;
+    let areaMarker=null;
+    let areaStart=null,areaEnd=null;
+    const areaCells=()=>areaStart?floorCells.filter(c=>
+        c.x>=Math.min(areaStart.x,areaEnd?.x??areaStart.x)&&c.x<=Math.max(areaStart.x,areaEnd?.x??areaStart.x)
+        &&c.z>=Math.min(areaStart.z,areaEnd?.z??areaStart.z)&&c.z<=Math.max(areaStart.z,areaEnd?.z??areaStart.z)):[];
     const refresh = () => {
         form.querySelector('[data-finish-room]').hidden = scope.value !== 'room';
+        if(areaField){
+            areaField.hidden=scope.value!=='area';
+            if(areaMarker)areaMarker.visible=!areaField.hidden;
+            areaField.querySelector('[data-area-hint]').textContent=areaEnd ? 'Участок выбран. Нажмите на пол, чтобы начать новый.'
+                : areaStart ? 'Нажмите на второй угол на полу.' : 'Нажмите на первый угол на полу.';
+        }
+        const groupPrefix = {apartment:'Квартира ',entrance:'Подъезд '}[scope.value];
+        groupField.hidden = !groupPrefix;
+        if (groupPrefix && groupSelect.dataset.scope !== scope.value) {
+            groupSelect.dataset.scope = scope.value;
+            groupField.firstElementChild.textContent = groupPrefix.trim();
+            groupSelect.replaceChildren(...groups.filter(group => group.startsWith(groupPrefix)).map(group => new Option(group, group)));
+            if (selectedRoom?.group?.startsWith(groupPrefix)) groupSelect.value = selectedRoom.group;
+        }
         refreshWallFinish(form, 'wall');
-        form.querySelector('[data-finish-sides]').hidden = scope.value === 'room' || !form.elements.wall.value;
-        form.querySelector('[data-finish-apply]').disabled = !(form.elements.wall.value || form.elements.floor.value);
+        form.querySelector('[data-finish-sides]').hidden = onlySlab || scope.value !== 'floor';
+        form.elements.floor.disabled = pending || scope.value==='area'&&!areaEnd;
     };
-    form.addEventListener('input', refresh);
+    const resetMaterials = () => {
+        form.elements.floor.value='';
+        form.elements.wall.value='';
+        form.elements.wallTintEnabled.checked=false;
+        refresh();
+    };
+    if(slabPose) {
+        const grid=areaField.querySelector('.slab-finish-grid');
+        const spanX=(Math.abs(slabPose.axis.x)*slabPose.width+Math.abs(slabPose.normal.x)*slabPose.depth)/2;
+        const spanZ=(Math.abs(slabPose.axis.z)*slabPose.width+Math.abs(slabPose.normal.z)*slabPose.depth)/2;
+        const originX=Math.floor(slabPose.x-spanX),originZ=Math.floor(slabPose.z-spanZ);
+        const endX=Math.ceil(slabPose.x+spanX),endZ=Math.ceil(slabPose.z+spanZ);
+        grid.style.setProperty('--slab-columns',endX-originX);
+        const slabY=getTileHeight(slab.tile_x,slab.tile_y)+structureLevelOffset(slab)
+            +Number(slab.properties?.elevation||0)+FLOOR_SURFACE_OFFSET;
+        const chooseCell=cell=>{
+            if(pending)return;
+            if(!areaStart||areaEnd){areaStart=cell;areaEnd=null;}else areaEnd=cell;
+            const selected=new Set(areaCells());
+            for(const item of floorCells)item.button.setAttribute('aria-pressed',String(selected.has(item)));
+            areaMarker.count=selected.size;
+            const transform=new THREE.Matrix4();
+            let index=0;
+            for(const item of selected) areaMarker.setMatrixAt(index++,transform.makeTranslation(item.x+.5,slabY+.026,item.z+.5));
+            areaMarker.instanceMatrix.needsUpdate=true;
+            areaMarker.computeBoundingSphere();
+            status.textContent='';resetMaterials();
+        };
+        for(let z=originZ;z<endZ;z++)for(let x=originX;x<endX;x++){
+            const cell={x,z};if(!slabContainsCell(cell))continue;
+            const button=document.createElement('button');button.type='button';
+            button.style.gridArea=`${z-originZ+1} / ${x-originX+1}`;
+            button.title=`Клетка ${x}, ${z}`;button.setAttribute('aria-label',button.title);button.setAttribute('aria-pressed','false');
+            cell.button=button;floorCells.push(cell);grid.append(button);
+            button.onclick=()=>chooseCell(cell);
+        }
+        areaMarker=new THREE.InstancedMesh(areaGeometry,areaMaterial,floorCells.length);
+        areaMarker.count=0;
+        highlightScene?.add(areaMarker);
+        floorFinishMapPicker={dialog, pick(clientX,clientY) {
+            if(scope.value!=='area'||pending)return false;
+            const point=getPointerWorldPoint(clientX,clientY,slabY);
+            const cell=point&&floorCells.find(({x,z})=>x===Math.floor(point.x)&&z===Math.floor(point.z));
+            if(!cell)return false;
+            chooseCell(cell);return true;
+        }};
+        followFinishSelection(dialog,objectId);
+    }
     refresh();
-    dialog.addEventListener('keydown', event => { if (event.key === 'Escape') { event.preventDefault(); dialog.close(); } });
+    bindFinishUndo(dialog,status,resetMaterials);
+    const close = () => { if (!pending) dialog.close(); };
+    form.querySelector('[data-finish-close]').onclick = close;
+    dialog.addEventListener('keydown', event => { if (event.key === 'Escape') { event.preventDefault(); close(); } });
+    form.addEventListener('submit', event => event.preventDefault());
+    form.addEventListener('change', async event => {
+        if (pending) return;
+        if (epoch !== houseSceneEpoch || locationId !== currentLocationId) return dialog.close();
+        if (['scope','roomId','group'].includes(event.target.name)) {
+            status.textContent='';resetMaterials();return;
+        }
+        refresh();
+        const changedWall=event.target.name!=='floor';
+        const options = {scope:scope.value, roomId:roomId.value, group:groupSelect.value,
+            wall:changedWall&&!onlySlab?readBuildingFinish(form,'wall'):null,
+            floor:changedWall?null:readBuildingFinish(form,'floor','floor'),
+            area:scope.value==='area'?areaCells().map(({x,z})=>({x,z})):null,
+            allWallFaces:scope.value === 'floor' && sides.value === 'all'};
+        if (!options.wall&&!options.floor) return;
+        pending = true;
+        status.textContent = 'Сохраняется…';
+        form.inert=true;
+        refresh();
+        let failure = 'Не удалось сохранить отделку.';
+        try {
+            const saved = await runLocationObjectCommand(async () => {
+                const currentRooms = currentFloorRooms();
+                const scoped = options.scope !== 'floor';
+                const target = options.area?[{cells:options.area}]:options.scope === 'floor' ? currentRooms : options.scope === 'room'
+                    ? currentRooms.filter(room => room.id === options.roomId)
+                    : currentRooms.filter(room => room.group === options.group);
+                if (scoped && !target.length) {
+                    failure = 'Выбранное помещение изменилось. Откройте окно отделки заново.';
+                    return false;
+                }
+                const changes = planInteriorFinishes(currentLocationData.objects, {...options, buildingId, level, objectId, rooms:target, scoped});
+                if (!changes.length) {
+                    failure = 'В выбранной области нет подходящих поверхностей.';
+                    return false;
+                }
+                for (const {object, properties} of changes) Object.assign(object.properties, properties);
+                return true;
+            });
+            anySaved ||= saved === true;
+            status.textContent = saved ? 'Отделка сохранена' : failure;
+        } finally {
+            pending = false;
+            form.inert=false;
+            refresh();
+        }
+    });
     document.body.appendChild(dialog);
-    const options = await new Promise(resolve => {
+    return new Promise(resolve => {
         dialog.addEventListener('close', () => {
-            resolve(dialog.returnValue === 'apply' ? {scope: scope.value, roomId: roomId.value,
-                wall: readBuildingFinish(form, 'wall'), floor: readBuildingFinish(form, 'floor', 'floor'),
-                allWallFaces: sides.value === 'all'} : null);
+            if(floorFinishMapPicker?.dialog===dialog)floorFinishMapPicker=null;
+            if(areaMarker){highlightScene?.remove(areaMarker);areaMarker.dispose();areaGeometry.dispose();areaMaterial.dispose();}
+            resolve(anySaved);
             dialog.remove();
             if (houseShellDialog === dialog) houseShellDialog = null;
         }, {once:true});
         dialog.show();
     });
-    if (!options || epoch !== houseSceneEpoch || locationId !== currentLocationId) return false;
-    const saved = await runLocationObjectCommand(async () => {
-        const currentRooms = getFurnitureRooms(currentLocationData.objects, buildingId).filter(room => room.level === level);
-        const room = options.scope === 'room' ? currentRooms.find(room => room.id === options.roomId) : null;
-        if (options.scope === 'room' && !room) {
-            showNotification('Комната изменилась. Откройте отделку заново.', 'system');
-            return false;
-        }
-        const changes = planInteriorFinishes(currentLocationData.objects, { ...options, buildingId, level, rooms: currentRooms, room });
-        if (!changes.length) {
-            showNotification('В выбранной области нет подходящих поверхностей.', 'system');
-            return false;
-        }
-        for (const {object, properties} of changes) Object.assign(object.properties, properties);
-        return true;
-    });
-    if (saved) showNotification('Отделка сохранена', 'success');
-    return saved;
 }
 
 export async function generateLocationFurniture(buildingId, level = locationViewLevel) {
@@ -16481,6 +17316,9 @@ function createEditorLampPreview(source, includeLight = true) {
 }
 
 function fadeEditorPreview(mesh) {
+    // VSM включает в карту и объекты, принимающие тень.
+    // Подвижный предпросмотр читает готовую карту только в цветовом проходе.
+    mesh.userData.skipSunShadowScan = true;
     mesh.traverse(child => {
         if (!child.isMesh) return;
         for (const material of (Array.isArray(child.material) ? child.material : [child.material])) {
@@ -16650,7 +17488,12 @@ function updateBuildPreview() {
         }
         return;
     }
-    if (editorMoveMode && editorSelections.length > 1) {
+    const movingSource = editorMoveMode && editorSelections.length === 1 && getSelectedEditorSource();
+    const translatePreview = movingSource && (editorSelection.kind === 'decor'
+        || editorSelection.kind === 'structure' && movingSource.type !== 'household_floor_rug'
+            && !['floor','wall','roof','ceiling','door','window','floor_opening','stairs','ladder','hatch','poster'].includes(movingSource.type)
+            && visualAssetForLocationObject(movingSource.type,movingSource.properties)?.mount !== 'wall');
+    if (editorMoveMode && (editorSelections.length > 1 || translatePreview)) {
         if (!editorMovePreviewPoint) {
             clearBuildPreview();
             return;
@@ -16663,7 +17506,7 @@ function updateBuildPreview() {
             buildPreviewKey = key;
             scene.add(buildPreviewMesh);
         }
-        const anchor = getSelectedLocationEditorAsset();
+        const anchor = getPrimaryLocationEditorAsset();
         if (!anchor) return;
         const dx = editorMovePreviewPoint.x - anchor.x;
         const dz = editorMovePreviewPoint.z - anchor.z;
@@ -17058,6 +17901,7 @@ function previewLocationRotationHold(yawStep) {
             if (editorHeldRotation !== state || state.data !== currentLocationData
                 || state.identity !== getLocationRotationContext()) return;
             state.preview = createEditorGroupMovePreview();
+            editorRotationPreviews.add(state.preview);
             state.scene.add(state.preview);
             renderLocationRotationHold(state);
         });
@@ -17077,16 +17921,31 @@ export function finishLocationRotationHold(commit) {
     editorHeldRotation = null;
     if (!state) return;
     const remove = () => {
-        if (state.preview) { state.scene.remove(state.preview); disposeLocationObject(state.preview); }
+        if (!state.preview) return;
+        editorRotationPreviews.delete(state.preview);
+        state.scene.remove(state.preview);
+        disposeLocationObject(state.preview);
     };
     if (!commit || state.data !== currentLocationData || state.identity !== getLocationRotationContext()) { remove(); return; }
     editorHotkeyRotationQueue = state.ready.then(() => {
         if (state.data !== currentLocationData || state.identity !== getLocationRotationContext()) return;
-        return updateSelectedLocationAssetGroup(asset => ({ rotation: asset.kind === 'lamp' && asset.lightKind !== 'spot'
-            ? asset.rotation : ((Number(asset.rotation) - state.yaw) % 360 + 360) % 360 }));
+        return saveLocationHotkeyRotation(state.yaw);
     }).catch(error => showNotification(error.message || 'Не удалось повернуть объект', 'system')).finally(remove);
 }
 window.finishLocationRotationHold = finishLocationRotationHold;
+
+function saveLocationHotkeyRotation(yaw) {
+    if (!yaw) return true;
+    const rotatedBearing = bearing => normalizedBearing(Number(bearing) - yaw);
+    const source = editorSelections.length === 1 && editorSelection?.kind === 'structure' && getSelectedEditorSource();
+    if (source && rigidLocationPropRoot(source)) {
+        const rotation = bearingToObjectRotation(rotatedBearing(objectRotationToBearing(source.properties?.rotation || 0)));
+        const after = {...source,properties:{...source.properties,rotation}};
+        return saveLocationObjectChange(source,after,'Не удалось повернуть объект');
+    }
+    return updateSelectedLocationAssetGroup(asset => ({rotation:asset.kind === 'lamp' && asset.lightKind !== 'spot'
+        ? asset.rotation : rotatedBearing(asset.rotation)}));
+}
 
 export function getLocationRotationContext() {
     if (!window.isGM || !window.locationEditMode || !currentLocationData) return null;
@@ -17137,8 +17996,7 @@ export function rotateLocationPlacement(direction, fraction = 1) {
         editorHotkeyRotationQueue = editorHotkeyRotationQueue.then(() => {
             if (selections.length !== editorSelections.length
                 || !selections.every((selection, index) => sameEditorSelection(selection, editorSelections[index]))) return;
-            return updateSelectedLocationAssetGroup(asset => ({ rotation: asset.kind === 'lamp' && asset.lightKind !== 'spot'
-                ? asset.rotation : ((Number(asset.rotation) - yawStep) % 360 + 360) % 360 }));
+            return saveLocationHotkeyRotation(yawStep);
         }).catch(error => showNotification(error.message || 'Не удалось повернуть объект', 'system'));
         return true;
     }
@@ -17153,8 +18011,67 @@ export function isLocationEditorTransformActive() {
     return Boolean(window.locationEditMode && (editorMoveMode || editorRotateMode || editorResizeMode || editorPaste));
 }
 
-// Grass cover depends on slab footprints and walls that trim them, not on
-// furniture or openings. Feed changed coverage into the existing 12m chunks.
+function solidGrassProp(object, decor = false) {
+    const p = decor ? object : object?.properties;
+    if (!object || structureLevel(object) !== 0 || Number(p?.elevation || 0) > .45) return false;
+    if (['floor','ceiling','roof','floor_opening','window','door','hatch','ladder','anomaly','ground_item','ground_stash','poster'].includes(object.type)) return false;
+    if (p?.gm_hidden || p?.is_ground_item || p?.is_ground_stash) return false;
+    const asset = visualAssetForLocationObject(object.type, p);
+    const category = asset && locationAssetCategory(asset);
+    return category?.subgroup !== 'Деревья' && category?.subgroup !== 'Мелкая растительность';
+}
+
+function grassPropPose(object, decor = false) {
+    if (!Number.isInteger(object?.tile_x) || !Number.isInteger(object?.tile_y) || !solidGrassProp(object, decor)) return null;
+    const p = decor ? object : object.properties || {};
+    const asset = visualAssetForLocationObject(object.type, p);
+    const dimensions = !decor && !p.dimensions && !asset
+        ? structurePose(object) : assetDimensions(object, decor ? 'decor' : 'structure', asset?.id || object.type);
+    const display = asset?.visual?.visualDimensions;
+    const width = display ? dimensions.width * display[0] / asset.dimensions[0] : dimensions.width;
+    const depth = display ? dimensions.depth * display[1] / asset.dimensions[1] : dimensions.depth;
+    if (!(width > 0 && depth > 0)) return null;
+    const size = p.tilt_x || p.tilt_z
+        ? tiltedStructureSize({...dimensions, width, depth}, Number(p.tilt_x || 0), Number(p.tilt_z || 0))
+        : {width, depth};
+    const pose = structurePose({...object, properties: {...p, dimensions: size,
+        ...(decor ? {offset_x: p.x, offset_z: p.z, rotation: THREE.MathUtils.degToRad(Number(p.rotation) || 0)} : {}),
+    }});
+    // У переносимого предмета трава может подходить почти к самому основанию.
+    if (object.type !== 'wall') pose.grassClearance = .08;
+    return pose;
+}
+
+// Оставляем генерацию травы в существующих чанках и обновляем только задетые основания.
+function propGrassChangedTiles(objects, oldObjects = [], decor = false) {
+    const tiles = currentLocationData?.tiles_data;
+    if (!tiles) return [];
+    const floors = decor ? [] : (currentLocationData.objects || []).filter(o => o.type === 'floor' && structureLevel(o) === 0);
+    const changed = new Map();
+    const footprints = list => new Map(list.flatMap(object => {
+        const p = grassPropPose(object, decor);
+        if (!p) return [];
+        const building = structureBuildingId(object);
+        if (building && floors.some(floor => structureBuildingId(floor) === building && (() => {
+            const slab = floorVisualPose(floor, currentLocationData.objects);
+            const {rx, rz} = grassFootprintBounds(p);
+            return [-1,1].every(x => [-1,1].every(z => grassFootprintDistance(slab, p.x + x * rx, p.z + z * rz) === 0));
+        })())) return [];
+        return [[JSON.stringify([p.x, p.z, p.width, p.depth, p.angle]), p]];
+    }));
+    const before = footprints(oldObjects), after = footprints(objects);
+    for (const [key, p] of [...before, ...after]) {
+        if (before.has(key) && after.has(key)) continue;
+        const {rx, rz} = grassFootprintBounds(p);
+        for (let z = Math.floor(p.z - rz); z <= Math.floor(p.z + rz); z++) {
+            for (let x = Math.floor(p.x - rx); x <= Math.floor(p.x + rx); x++) {
+                if (['grass','swamp','sand'].includes(tiles[z]?.[x]?.terrain)) changed.set(`${x}:${z}`, {x,z});
+            }
+        }
+    }
+    return [...changed.values()];
+}
+
 function buildingGrassChangedTiles(previous, next, changed) {
     const scopeKey = o => JSON.stringify([structureBuildingId(o), structureLevel(o)]);
     const walls = new Set(changed.filter(o => o.type === 'wall').map(scopeKey));
@@ -17216,8 +18133,9 @@ export function applyLocationObjectsChange({ location_id, objects = [], deleted_
     else { applyFogOfWar(); refreshLocationDarkness(); }
     for (const object of removedObjects) if (isObjectLightSource(object)) refreshObjectLightSource(false);
     for (const object of added) if (isObjectLightSource(object)) refreshObjectLightSource(false);
-    const grassTiles = buildingGrassChangedTiles(previousObjects, currentLocationData.objects, architecture);
-    if (grassTiles.length) rebuildGrassDetailMesh(grassTiles);
+    const buildingGrassTiles = buildingGrassChangedTiles(previousObjects, currentLocationData.objects, architecture);
+    const grassTiles = [...buildingGrassTiles,...propGrassChangedTiles(added, removedObjects)];
+    if (grassTiles.length) rebuildGrassDetailMesh(grassTiles,{footprintOnly:!buildingGrassTiles.length});
     refreshLocationFloorMenu();
     invalidateMovementMapCache();
     notifyEditorBuildingsChanged();
@@ -17265,6 +18183,7 @@ export function addLocationObject(object) {
     if (isGroundItem(object)) syncPortableLights();
     if (object.type === 'floor' || object.type === 'floor_opening') refreshGroundReliefAtFloors();
     if (object.type === 'floor') { refreshFloorRugHeights(); rebuildLocationGrid(); rebuildGrassDetailMesh(); rebuildLocationRoofs(); }
+    else { const tiles = propGrassChangedTiles([object]); if (tiles.length) rebuildGrassDetailMesh(tiles,{footprintOnly:true}); }
     if (['wall', 'door', 'window', 'stairs', 'ladder', 'hatch', 'floor_opening'].includes(object.type)) refreshArchitecturalMeshes([object]);
     if (fire) {
         refreshObjectLightSource();
@@ -17294,6 +18213,7 @@ export function removeLocationObject(objectId) {
     refreshLocationFloorMenu();
     if (removed?.type === 'floor' || removed?.type === 'floor_opening') refreshGroundReliefAtFloors();
     if (removed?.type === 'floor') { refreshFloorRugHeights(); rebuildLocationGrid(); rebuildGrassDetailMesh(); rebuildLocationRoofs(); }
+    else { const tiles = propGrassChangedTiles([], [removed]); if (tiles.length) rebuildGrassDetailMesh(tiles,{footprintOnly:true}); }
     if (['wall', 'door', 'window', 'stairs', 'ladder', 'hatch', 'floor_opening'].includes(removed?.type)) refreshArchitecturalMeshes([removed]);
     const fire = isObjectLightSource(removed);
     if (fire) refreshObjectLightSource();
@@ -17305,38 +18225,139 @@ export function removeLocationObject(objectId) {
 
 window.removeLocationObject = removeLocationObject;
 
-export function updateLocationObject(object) {
+function sameLocationObjectData(left, right) {
+    if (left === right) return true;
+    if (!left || !right || typeof left !== 'object' || typeof right !== 'object'
+        || Array.isArray(left) !== Array.isArray(right)) return false;
+    const keys = Object.keys(left);
+    return keys.length === Object.keys(right).length
+        && keys.every(key => Object.hasOwn(right, key) && sameLocationObjectData(left[key], right[key]));
+}
+
+function rigidLocationPropRoot(object) {
+    if (!object || object.properties?.structural_debris || isGroundItem(object)) return null;
+    if (['wall','floor','roof','ceiling','door','window','stairs','ladder','hatch','floor_opening'].includes(object.type)) return null;
+    const root = getLocationObjectMeshById(object.id);
+    if (!root?.userData.occlusionProp || !root.userData.eventStaticSunShadow
+        || visualAssetForLocationObject(object.type,object.properties)?.mount === 'wall') return null;
+    return root;
+}
+
+function transformRigidLocationProp(object, previous) {
+    if (!previous || previous.type !== object.type) return false;
+    const {tile_x:x,tile_y:z,properties={},revision,...data} = object;
+    const {tile_x:oldX,tile_y:oldZ,properties:oldProperties={},revision:oldRevision,...oldData} = previous;
+    if (!Number.isInteger(x) || !Number.isInteger(z)) return false;
+    const {offset_x:offsetX,offset_z:offsetZ,rotation,...style} = properties;
+    const {offset_x:oldOffsetX,offset_z:oldOffsetZ,rotation:oldRotation,...oldStyle} = oldProperties;
+    if (x === oldX && z === oldZ && offsetX === oldOffsetX && offsetZ === oldOffsetZ && rotation === oldRotation) return false;
+    if (!sameLocationObjectData(data,oldData) || !sameLocationObjectData(style,oldStyle)) return false;
+    const root = rigidLocationPropRoot(object);
+    if (!root || !sameLocationObjectData(root.userData.locationObject,previous)) return false;
+    const previousPosition = root.position.clone();
+    const previousShadowBounds = new THREE.Box3().setFromObject(root);
+    root.position.set(x + .5 + Number(offsetX || 0),
+        getTileHeight(x,z) + structureLevelOffset(object) + clampAssetElevation(properties.elevation),
+        z + .5 + Number(offsetZ || 0));
+    root.rotation.y = Number(rotation) || 0;
+    root.userData.locationObject = object;
+    root.userData.deferSunShadowPlacement = true;
+    try { root.updateMatrixWorld(true); }
+    finally { delete root.userData.deferSunShadowPlacement; }
+    const shadowBounds = new THREE.Box3().setFromObject(root);
+    locationShadowCache?.moveStatic(root,previousShadowBounds.union(shadowBounds));
+    const level = structureLevel(object);
+    root.visible = locationLevelVisible(level,structureBuildingId(object),root.position.x,root.position.z,object);
+    tintLocationMesh(root,darknessFactorAt(root.position.x,root.position.z,true,level));
+    locationRenderBatches?.updateRigidTransforms(root,previousPosition);
+    locationWaterReflection?.invalidate();
+    if (sunPoseMovementVersion === movementMapVersion-1) sunPoseMovementVersion = movementMapVersion;
+    if (sunProjectionVersion === movementMapVersion-1 && sunProjectionData === currentLocationData
+        && withinDefaultSunBounds(previous) && withinDefaultSunBounds(object)) sunProjectionVersion = movementMapVersion;
+    locationBuildingLod?.moveProp(root,locationObjectMeshes,movementMapVersion-1,movementMapVersion);
+    locationSceneryLod?.moveProp(root,shadowBounds,movementMapVersion-1,movementMapVersion);
+    if (fogIsActive()) applyFogOfWar();
+    else {
+        locationLabelOcclusionCache = null;
+        locationHoverNeedsCheck = true;
+    }
+    return true;
+}
+
+function rotateLocationDoor(object, previous) {
+    if (object.type !== 'door' || previous?.type !== 'door') return false;
+    const {is_open: open, ...properties} = object.properties || {};
+    const {is_open: wasOpen, ...previousProperties} = previous.properties || {};
+    if (Boolean(open) === Boolean(wasOpen)) return false;
+    if (!['tile_x', 'tile_y', 'name', 'weapon_support'].every(key => object[key] === previous[key])
+        || !sameLocationObjectData(properties, previousProperties)) return false;
+
+    const root = locationObjectMeshes.find(mesh => Number(mesh.userData.locationObjectId) === Number(object.id));
+    const leaf = root?.userData.doorLeaf;
+    if (!leaf || !sameLocationObjectData(root.userData.locationObject, previous)) return false;
+    leaf.rotation.y = open ? -Math.PI / 2 : 0;
+    leaf.updateMatrix();
+    root.updateMatrixWorld(true);
+    root.userData.locationObject = object;
+    if (root.userData.cacheRenderInputs) {
+        root.userData.solidTransformRevision++;
+        locationRenderBatches?.updateRigidTransforms(root);
+    }
+    locationShadowCache?.invalidateStatic(root, open ? 'открытие двери' : 'закрытие двери');
+    locationWaterReflection?.invalidate();
+    return true;
+}
+
+export function updateLocationObject(object, {refreshSelection = true} = {}) {
     if (!currentLocationData || object.properties?.stash_obscured) return;
     currentLocationData.objects = currentLocationData.objects || [];
     const index = currentLocationData.objects.findIndex(item => String(item.id) === String(object.id));
     const previous = index === -1 ? null : currentLocationData.objects[index];
     // REST and socket echoes can arrive in either order during consecutive numeric edits.
-    if (Number.isFinite(previous?.revision) && Number.isFinite(object.revision)
-        && object.revision < previous.revision) return;
+    if (Number.isFinite(previous?.revision) && Number.isFinite(object.revision)) {
+        if (object.revision < previous.revision) return;
+        if (object.revision === previous.revision && sameLocationObjectData(previous, object)
+            && locationObjectMeshes.some(mesh => Number(mesh.userData.locationObjectId) === Number(object.id)
+                && sameLocationObjectData(mesh.userData.locationObject, object))) return;
+    }
     if (index === -1) currentLocationData.objects.push(object);
     else currentLocationData.objects[index] = object;
     if (['wall', 'door', 'window', 'floor', 'roof', 'ceiling'].includes(object.type)
         || ['wall', 'door', 'window', 'floor', 'roof', 'ceiling'].includes(previous?.type)) queueTrueSightRefresh();
     if (objectEdit?.phase === 'preview') return;
+    invalidateMovementMapCache();
+    if (rotateLocationDoor(object, previous)) {
+        applyFogOfWar();
+        queueStaticLightFieldRefresh();
+        if (refreshSelection && editorSelection?.kind === 'structure' && editorSelection.id === object.id) notifyEditorSelection();
+        return;
+    }
     if ([object, previous].some(o => o?.properties?.[ASSET_RADIATION] || o?.type === 'floor')) invalidateLocationRadiation();
     const fire = isObjectLightSource(object) || isObjectLightSource(previous);
-    replaceLocationObjectMesh(object, !fire);
-    if (isGroundItem(object) || isGroundItem(previous)) syncPortableLights();
-    if (object.type === 'floor' || previous?.type === 'floor') {
-        refreshGroundReliefAtFloors();
-        refreshFloorRugHeights();
-        rebuildLocationGrid();
-        rebuildGrassDetailMesh();
-        rebuildLocationRoofs();
+    if (fire || !refreshWallSurface(object, previous)) {
+        const rigidTransform = !fire && transformRigidLocationProp(object,previous);
+        if (!rigidTransform) replaceLocationObjectMesh(object, !fire);
+        if (isGroundItem(object) || isGroundItem(previous)) syncPortableLights();
+        if (object.type === 'floor' || previous?.type === 'floor') {
+            refreshGroundReliefAtFloors();
+            refreshFloorRugHeights();
+            rebuildLocationGrid();
+            rebuildGrassDetailMesh();
+            rebuildLocationRoofs();
+        } else {
+            const tiles = propGrassChangedTiles([object], [previous]);
+            if (tiles.length) rebuildGrassDetailMesh(tiles,{footprintOnly:true,movedProp:rigidTransform ? object : null});
+        }
+        if (object.type === 'floor_opening' || previous?.type === 'floor_opening') refreshGroundReliefAtFloors();
+        if (['wall', 'door', 'window', 'stairs', 'ladder', 'hatch', 'floor_opening'].includes(object.type)) {
+            refreshArchitecturalMeshes([object, previous], new Set([Number(object.id)]));
+        }
     }
-    if (object.type === 'floor_opening' || previous?.type === 'floor_opening') refreshGroundReliefAtFloors();
-    if (['wall', 'door', 'window', 'stairs', 'ladder', 'hatch', 'floor_opening'].includes(object.type)) refreshArchitecturalMeshes([object, previous]);
     if (fire) {
         refreshObjectLightSource();
         if ((!activeLightingProfile?.dark_tiles?.length || !locationLightGroup) && fogIsActive()) applyFogOfWar();
     }
-    invalidateMovementMapCache();
-    if (typeof editorSelection !== 'undefined' && editorSelection?.kind === 'structure' && editorSelection.id === object.id) {
+    if (refreshSelection && typeof editorSelection !== 'undefined' && editorSelection?.kind === 'structure' && editorSelection.id === object.id) {
         updateEditorSelectionVisual();
         notifyEditorSelection();
     }
@@ -17441,6 +18462,14 @@ function takeReusableLampFixtures(group, sources) {
         reusable.set(index, fixture);
     }
     return reusable;
+}
+
+function withinDefaultSunBounds(object) {
+    const {x,z,width,depth,height} = structurePose(object);
+    const base = structureLevelOffset(object) + Number(object.properties?.elevation || 0);
+    const radius = Math.hypot(width,depth)/2+1;
+    return base >= 0 && base+height <= 24 && x-radius >= -4 && z-radius >= -4
+        && x+radius <= currentLocationData.grid_width+4 && z+radius <= currentLocationData.grid_height+4;
 }
 
 function updateLocationSunShadowProjection(force = false) {
@@ -17831,8 +18860,9 @@ function getPrimaryLocationEditorAsset() {
     const colors = vegetationColorValues(definition, properties);
     const signColor = source.properties?.visual_asset === 'information_sign'
         ? source.properties.color || findLocationAsset('information_sign').color : null;
-    const surfaceOptions = kind === 'structure' ? locationSurfaceOptions(source.type) : [];
-    const activeSurface = surfaceOptions.length ? finishedLocationSurface(source.type, properties) || definition : null;
+    const surfaceType=source.type==='stairs'?'floor':source.type;
+    const surfaceOptions = kind === 'structure' ? locationSurfaceOptions(surfaceType) : [];
+    const activeSurface = surfaceOptions.length ? finishedLocationSurface(surfaceType, properties) || definition : null;
     if (kind === 'structure') return {
         kind, label: source.properties?.roof_section?.fragment ? 'Остаток кровли'
             : source.properties?.roof_section ? `Корпус ${source.properties.roof_section.owner+1} · ${{flat:'Плоская кровля',shed:'Односкатная кровля',gable:'Двускатная кровля'}[source.properties.roof_section.bodies[source.properties.roof_section.owner]?.type]||'Кровля'}`
@@ -17852,7 +18882,7 @@ function getPrimaryLocationEditorAsset() {
         openingInfill: openingHasInfill(source),
         surface: surfaceOptions.length ? {
             options: surfaceOptions.map(({id, label, color, visual}) => ({id, label, color, tintable: Boolean(visual.tintLuminance)})),
-            material: selectedLocationSurface(source.type, locationSurfaceMaterialId(source.type, properties))?.id || '',
+            material: selectedLocationSurface(surfaceType, locationSurfaceMaterialId(surfaceType, properties))?.id || '',
             original: definition?.visual?.renderMode === 'pbr' ? definition.label : 'Исходный материал',
             originalTint: definition?.visual?.tintLuminance ? definition.color : null,
             tint: locationSurfaceTint(activeSurface, properties),
@@ -18344,6 +19374,15 @@ function sameEditorSelection(a, b) {
 function selectEditorAsset(clientX, clientY, additive = false) {
     if (editorSelection?.kind === 'lamp') applyLocationLighting();
     const picked = pickEditorAsset(clientX, clientY);
+    const finishObject=houseShellDialog?.open && houseShellDialog.dataset.finishObject;
+    if(finishObject){
+        if(editorHistory.state().busy)return true;
+        const source=picked?.kind==='structure'?getEditorSource(picked):null;
+        if(!source || !finishEditors[source.type])return Boolean(picked);
+        if(String(picked.id)===finishObject && floorFinishMapPicker?.dialog===houseShellDialog
+            && floorFinishMapPicker.pick(clientX,clientY))return true;
+        additive=false;
+    }
     if (additive && picked) {
         const index = editorSelections.findIndex(item => sameEditorSelection(item, picked));
         if (index >= 0) editorSelections.splice(index, 1);
@@ -18401,20 +19440,34 @@ function restoreEditorObjectData(snapshot) {
 export function applyLocationEditorObjectsChange(payload) {
     if (Number(payload.location_id) !== Number(currentLocationId) || !currentLocationData) return;
     if (deferObjectEvent(() => applyLocationEditorObjectsChange(payload))) return;
+    const previousObjects = currentLocationData.objects;
     applyLocationObjectsChange(payload);
+    let changed = previousObjects !== currentLocationData.objects;
     for (const object of payload.objects || []) {
         const old = currentLocationData.objects?.find(o => o.id === object.id);
-        if (old && !equal(old, object)) updateLocationObject(object);
+        if (old && !equal(old, object)) {
+            updateLocationObject(object,{refreshSelection:false});
+            changed = true;
+        }
     }
-    if (payload.updates?.length) applyLocationTilesUpdate(currentLocationId, payload.updates);
-    if (payload.cells?.length) applyLocationTilesUpdate(currentLocationId,
-        payload.cells.filter(i => !equal(currentLocationData.tiles_data[i.z]?.[i.x], i.state)));
+    if (payload.updates?.length) {
+        applyLocationTilesUpdate(currentLocationId,payload.updates);
+        changed = true;
+    }
+    const cells = payload.cells?.filter(i => !equal(currentLocationData.tiles_data[i.z]?.[i.x], i.state));
+    if (cells?.length) {
+        applyLocationTilesUpdate(currentLocationId,cells);
+        changed = true;
+    }
     if (payload.lighting) {
         applyLocationLighting(payload.lighting);
         window.dispatchEvent(new CustomEvent('location-editor-lighting-applied', { detail: { environment: payload.environment_changed } }));
+        changed = true;
     }
-    updateEditorSelectionVisual();
-    notifyEditorSelection();
+    if (changed) {
+        updateEditorSelectionVisual();
+        notifyEditorSelection();
+    }
 }
 function canonicalEditorChange(change, payload) {
     const saved = copy(change);
@@ -18436,7 +19489,7 @@ export function beginLocationBrushStroke(pointerId = null) {
     if (!currentLocationData || !window.isGM || objectEdit || editorHistory.state().busy) return false;
     let settle;
     const settled = new Promise(resolve => { settle = resolve; });
-    objectEdit = { phase: 'stroke', pointerId, locationId: currentLocationId, sceneData: currentLocationData,
+    objectEdit = { phase: 'stroke', pointerId, locationId: currentLocationId, sceneData: currentLocationData, level: locationViewLevel,
         cells: new Map(), objects: new Map(), darkBefore: copy(currentLocationData.lighting?.dark_tiles || []), events: [], settled, settle };
     processedTilesForObjects.clear();
     editorHistory.setBusy(true);
@@ -18450,7 +19503,7 @@ function touchStrokeCell(x, z) {
 export function paintLocationDarknessAtTile(x, z, radius, erase) {
     if (objectEdit?.phase !== 'stroke') return false;
     const old = currentLocationData.lighting.dark_tiles || [];
-    const next = paintDarkTiles(old, currentLocationData.grid_width, currentLocationData.grid_height, x, z, radius, erase);
+    const next = paintDarkTiles(old, currentLocationData.grid_width, currentLocationData.grid_height, x, z, radius, erase, objectEdit.level);
     if (next === old) return false;
     currentLocationData.lighting = { ...currentLocationData.lighting, dark_tiles: next };
     previewLocationDarkTiles(next);
@@ -18470,11 +19523,12 @@ export async function finishLocationBrushStroke(cancel = false) {
     const change = { objects: [...context.objects.values()].map(before => ({ id: before.id, before, after: null })), tiles: [],
         cells: [...context.cells.values()].map(i => ({ ...i, after: copy(currentLocationData.tiles_data[i.z][i.x]) }))
             .filter(i => !equal(i.before, i.after)), darkness: [] };
-    const darkBefore = new Set(context.darkBefore.map(i => `${i.x},${i.z}`));
-    const darkAfter = new Set((currentLocationData.lighting.dark_tiles || []).map(i => `${i.x},${i.z}`));
+    const darkKey = tile => `${tile.x},${tile.z},${tile.level ?? 0}`;
+    const darkBefore = new Set(context.darkBefore.map(darkKey));
+    const darkAfter = new Set((currentLocationData.lighting.dark_tiles || []).map(darkKey));
     for (const key of new Set([...darkBefore, ...darkAfter])) if (darkBefore.has(key) !== darkAfter.has(key)) {
-        const [x, z] = key.split(',').map(Number);
-        change.darkness.push({ x, z, before: darkBefore.has(key), after: darkAfter.has(key) });
+        const [x, z, level] = key.split(',').map(Number);
+        change.darkness.push({ x, z, ...(level ? {level} : {}), before: darkBefore.has(key), after: darkAfter.has(key) });
     }
     const rollback = () => {
         objectEdit = null;
@@ -18599,7 +19653,7 @@ async function runLocationObjectCommand(action) {
         }
     }
 }
-export async function replayLocationObjectHistory(forward = false) {
+export async function replayLocationObjectHistory(forward = false, {preserveSelection=false} = {}) {
     if (!window.isGM || !window.locationEditMode || !currentLocationData) return false;
     if (editorPaste) { cancelLocationPaste(); return false; }
     // Volume Scale remains selected after a confirmed drag. Its idle tool state
@@ -18619,7 +19673,12 @@ export async function replayLocationObjectHistory(forward = false) {
                 if (currentLocationData !== sceneData) return change;
                 objectEdit = null;
                 applyLocationEditorObjectsChange(payload);
-                clearEditorSelection();
+                if (preserveSelection) {
+                    editorSelections=editorSelections.filter(selection=>getEditorSource(selection));
+                    editorSelection=editorSelections.at(-1)||null;
+                    updateEditorSelectionVisual();
+                    notifyEditorSelection();
+                } else clearEditorSelection();
                 return canonicalEditorChange(change, payload);
             } finally {
                 if (objectEdit === context) objectEdit = null;
@@ -19251,28 +20310,52 @@ export async function saveSelectedLocationRadiation(input) {
     });
 }
 export async function setSelectedLocationSurface(material, condition, tint) {
-    return runLocationObjectCommand(async () => {
-        const source = getSelectedEditorSource();
-        if (editorSelection?.kind !== 'structure' || editorSelections.length !== 1
-            || !source || !locationSurfaceOptions(source.type).length
-            || (material && !selectedLocationSurface(source.type, material))
-            || (condition && !SURFACE_STATES.some(([id]) => id === condition))) return false;
-        const surface = material ? selectedLocationSurface(source.type, material)
-            : visualAssetForLocationObject(source.type, source.properties);
-        if (tint && !locationSurfaceTint(surface, {surface_tint: tint})) return false;
-        try {
-            const object = await editorUpdateObject(window.currentLobbyId, source.id, {
-                properties: {surface_material: material || null, surface_state: condition || null, surface_state_manual: true,
-                    ...(tint !== undefined ? {surface_tint: tint || null} : {})},
-            });
-            updateLocationObject(object);
-            notifyEditorSelection();
-            return true;
-        } catch (error) {
-            showNotification(error.message || 'Не удалось сохранить параметры поверхности', 'error');
-            return false;
+    if (!currentLocationData || !window.isGM) return false;
+    const source = getSelectedEditorSource();
+    const surfaceType = source?.type === 'stairs' ? 'floor' : source?.type;
+    if (editorSelection?.kind !== 'structure' || editorSelections.length !== 1
+        || !source || !locationSurfaceOptions(surfaceType).length
+        || (material && !selectedLocationSurface(surfaceType, material))
+        || (condition && !SURFACE_STATES.some(([id]) => id === condition))) return false;
+    const surface = material ? selectedLocationSurface(surfaceType, material)
+        : visualAssetForLocationObject(source.type, source.properties);
+    if (tint && !locationSurfaceTint(surface, {surface_tint: tint})) return false;
+    const after = {...source, properties:{...source.properties, surface_material: material || null,
+        ...(condition !== undefined ? {surface_state: condition || null, surface_state_manual: true} : {}),
+        ...(tint !== undefined ? {surface_tint: tint || null} : {})}};
+    return saveLocationObjectChange(source,after,'Не удалось сохранить параметры поверхности');
+}
+
+async function saveLocationObjectChange(source, after, errorMessage) {
+    if (!currentLocationData || !window.isGM) return false;
+    if (objectEdit || editorHistory.state().busy) {
+        showNotification('Дождитесь сохранения текущего действия', 'system');
+        return false;
+    }
+    if (equal(source, after)) return true;
+    const change = {objects:[{id:source.id,before:source,after}],tiles:[]};
+    const sceneData = currentLocationData, context = {phase:'save',events:[]};
+    objectEdit = context;
+    editorHistory.setBusy(true);
+    try {
+        const payload = await Server.editLocationObjects(window.currentLobbyId,currentLocationId,change);
+        if (currentLocationData !== sceneData) return false;
+        objectEdit = null;
+        const tracedAt = locationFrameDiagnostics?.running ? performance.now() : null;
+        applyLocationEditorObjectsChange(payload);
+        editorHistory.push(canonicalEditorChange(change,payload));
+        if (tracedAt !== null) locationFrameDiagnostics.appTask('Сохранённый предмет',tracedAt,performance.now());
+        return true;
+    } catch (error) {
+        showNotification(error.message || errorMessage, 'error');
+        return false;
+    } finally {
+        if (objectEdit === context) objectEdit = null;
+        if (currentLocationData === sceneData) {
+            for (const event of context.events) event();
+            editorHistory.setBusy(false);
         }
-    });
+    }
 }
 
 export async function setSelectedLocationCover({coverClass,maxHp,hp,protection}) {
@@ -19854,15 +20937,30 @@ async function commitEditorAssetMove(x, z) {
         return;
     }
     const source = getSelectedEditorSource();
-    if (await updateSelectedLocationAssetDetails({
-        x, z, rotation: current.rotation,
-        height: source.height, intensity: source.intensity,
-        distance: source.distance, elevation: current.elevation,
-    })) {
+    const saved = current.kind === 'structure' && rigidLocationPropRoot(source)
+        ? await saveLocationPropTranslation(source,x,z)
+        : await updateSelectedLocationAssetDetails({
+            x, z, rotation: current.rotation,
+            height: source.height, intensity: source.intensity,
+            distance: source.distance, elevation: current.elevation,
+        });
+    if (saved) {
         editorMoveMode = false;
         editorMovePreviewPoint = null;
     }
     updateBuildPreview();
+}
+
+function saveLocationPropTranslation(source, x, z) {
+    const {grid_width,grid_height} = currentLocationData;
+    if (!Number.isFinite(x) || !Number.isFinite(z) || x < 0 || z < 0 || x >= grid_width || z >= grid_height) {
+        showNotification('Координаты вне подлокации','system');
+        return false;
+    }
+    const tileX = Math.floor(x), tileZ = Math.floor(z);
+    const after = {...source,tile_x:tileX,tile_y:tileZ,properties:{...source.properties,
+        offset_x:x-tileX-.5,offset_z:z-tileZ-.5}};
+    return saveLocationObjectChange(source,after,'Не удалось переместить объект');
 }
 
 async function placeSelectedLocationAsset(...args) {
@@ -20041,6 +21139,8 @@ export async function loadLocationInStages(data, { signal, onProgress } = {}) {
 
 function* buildLocationStages(data, waitForTerrainRelief = false, texture = null) {
     clearMovementPreview();
+    locationTerrainHull?.dispose();
+    locationTerrainHull = null;
     dragPreviewMaterial?.dispose();
     dragPreviewMaterial = null;
     locationCrowFlight?.dispose();
@@ -20063,6 +21163,7 @@ function* buildLocationStages(data, waitForTerrainRelief = false, texture = null
     tileCubes = [];
     objectMeshes = [];
     anomalyEffectMeshes = [];
+    locationAnimationRoots = null;
     locationObjectMeshes = [];
     darknessEditorOverlay = null;
     cancelLocationPaste();
@@ -20130,6 +21231,7 @@ function* buildLocationStages(data, waitForTerrainRelief = false, texture = null
     locationGridMesh = null;
     clearAllCharacters();
     disposeSceneObjects(child => child.isLight || child === highlightBox || child === locationLightGroup
+        || child === locationStaticLayer?.group || child.userData.locationSceneryDrawRoot
         || child.userData.locationWeather || child === locationDirectionalLight?.target);
     pendingGrenadeMeshes.clear();
     clearUnusedLocationModels();
@@ -20146,6 +21248,7 @@ function* buildLocationStages(data, waitForTerrainRelief = false, texture = null
     const centerZ = gridHeight / 2;
     locationDarknessTexture?.dispose();
     locationDarknessFactors = null;
+    locationStoreyDarkness.clear();
     locationDarknessTexture = new THREE.DataTexture(
         new Uint8Array(gridWidth * gridHeight * 4).fill(255),
         gridWidth, gridHeight, THREE.RGBAFormat, THREE.UnsignedByteType,
@@ -20259,6 +21362,10 @@ function* buildLocationStages(data, waitForTerrainRelief = false, texture = null
     waterTileMesh.geometry.getAttribute('waterCornerDrops').needsUpdate = true;
     tileCubes = [locationTileMesh, waterTileMesh];
     scene.add(locationTileMesh, waterTileMesh);
+    locationTileMesh.userData.locationTerrainSides = true;
+    if (!renderer.isUnavailableRenderer && new URLSearchParams(window.location.search).get('terrain_hull') !== 'original') {
+        locationTerrainHull = createLocationTerrainHull(THREE, scene, locationTileMesh, data.tiles_data);
+    }
     markLoadStage('tileMeshesMs');
     yield { percent: 40, detail: 'Собираем рельеф и текстуры.', ready: texture?.ready };
     loadStageAt = performance.now();
@@ -20482,7 +21589,7 @@ function flushPendingTerrainRefresh() {
         } else rebuildLocationGrid();
     }
     else if (work.terrainColor) updateLocationGridColors(indices);
-    if (work.grass) rebuildGrassDetailMesh(changed);
+    if (work.grass || work.grassFootprint) rebuildGrassDetailMesh(changed,{footprintOnly:!work.grass});
     if (work.roofs) rebuildLocationRoofs();
     if (work.fogGeometry && !localSculpt) clearFogOverlay();
     if (work.lighting) {
@@ -20598,6 +21705,7 @@ function rebuildSmoothTerrainMesh(reuseMaterial = false) {
     }
     geometry.setAttribute('uv', new THREE.Float32BufferAttribute(terrainUvs, 2));
     geometry.setAttribute('normal', new THREE.Float32BufferAttribute(data.normals, 3));
+    prepareLocationTerrainShadowPatch(THREE,geometry);
     if (reusableMesh) {
         reusableMesh.geometry.dispose();
         reusableMesh.geometry = geometry;
@@ -20728,7 +21836,8 @@ function rebuildLocationTerrainSurface(preserveTexture = false, reuseMaterial = 
         topByVertex: smoothTerrainMesh.geometry.attributes.terrainTop.array,
         tileByFace: smoothTerrainMesh.userData.tileByFace,
     } : null;
-    const { positions, normals, uvs, indices } = buildTerrainSurfaceData(tiles, smoothData, undefined, locationGroundReliefLimit());
+    const { positions, normals, uvs, indices, lodIndices } = buildTerrainSurfaceData(tiles, smoothData, undefined,
+        locationGroundReliefLimit(), width >= 32 || height >= 32);
     if (!positions.length) {
         if (reusableMesh) {
             scene.remove(reusableMesh);
@@ -20742,15 +21851,25 @@ function rebuildLocationTerrainSurface(preserveTexture = false, reuseMaterial = 
     geometry.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
     geometry.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
     geometry.setIndex(indices);
+    prepareLocationTerrainShadowPatch(THREE,geometry);
+    let lodGeometry = null;
+    if (lodIndices && lodIndices.length < indices.length) {
+        lodGeometry = new THREE.BufferGeometry();
+        for (const [name, attribute] of Object.entries(geometry.attributes)) lodGeometry.setAttribute(name, attribute);
+        lodGeometry.setIndex(lodIndices);
+    }
     if (reusableMesh) {
+        reusableMesh.userData.terrainLodGeometry?.dispose();
         reusableMesh.geometry.dispose();
         reusableMesh.geometry = geometry;
+        reusableMesh.userData.terrainLodGeometry = lodGeometry;
         return;
     }
     // A slope-dependent bias can pull this cap in front of nearby floors at grazing angles.
     const material = createLocationGroundMaterial(true);
     if (locationStaticLightField) locationStaticLightField.attach(material, 0);
     terrainSurfaceMesh = new THREE.Mesh(geometry, material);
+    terrainSurfaceMesh.userData.terrainLodGeometry = lodGeometry;
     terrainSurfaceMesh.raycast = () => {};
     terrainSurfaceMesh.receiveShadow = true;
     scene.add(terrainSurfaceMesh);
@@ -21013,8 +22132,8 @@ export function getLocationGrassDiagnostics() {
     };
 }
 
-function rebuildGrassDetailMesh(changedTiles = null) {
-    updateRoofVisibility.lastState = null;
+function rebuildGrassDetailMesh(changedTiles = null, {footprintOnly = false, movedProp = null} = {}) {
+    if (!footprintOnly) updateRoofVisibility.lastState = null;
     const partial = Boolean(changedTiles?.length && naturalGrassAssets
         && grassDetailGroup?.userData.naturalGrassChunks);
     if (grassDetailGroup && !partial) {
@@ -21023,6 +22142,7 @@ function rebuildGrassDetailMesh(changedTiles = null) {
         grassDetailGroup = null;
     }
     if (!scene || !currentLocationData) return;
+    const tracedAt = locationFrameDiagnostics?.running ? performance.now() : null;
     const tiles = currentLocationData.tiles_data;
     const settings = resolvedLightingProfile || currentLocationData.lighting;
     const naturalDetail = settings?.natural_detail ?? null;
@@ -21054,40 +22174,58 @@ function rebuildGrassDetailMesh(changedTiles = null) {
             console.warn('Grass ground unavailable; using procedural soil fallback', error);
         });
     }
-    const objects = currentLocationData.objects || [];
-    const floors = objects.filter(object => object.type === 'floor')
-        .map(object => floorVisualPose(object, objects));
-    const isCoveredByFloor = (x, z, radius) => floors.some(floor => {
-        const dx = x - floor.x;
-        const dz = z - floor.z;
-        // Distance to the rotated slab, rather than a few samples around
-        // the root: leaves can otherwise enter through its edges and corners.
-        const along = Math.abs(dx * floor.axis.x + dz * floor.axis.z) - floor.width / 2;
-        const across = Math.abs(dx * floor.normal.x + dz * floor.normal.z) - floor.depth / 2;
-        return along < 0 && across < 0
-            || radius > 0 && Math.hypot(Math.max(0, along), Math.max(0, across)) <= radius;
-    });
+    let coverage = grassDetailGroup?.userData.grassCover;
+    if (partial && footprintOnly && movedProp && coverage?.data === currentLocationData) {
+        const pose = grassPropPose(movedProp);
+        coverage.covered.replace(coverage.props.get(movedProp.id),pose);
+        if (pose) coverage.props.set(movedProp.id,pose);
+        else coverage.props.delete(movedProp.id);
+    } else {
+        const objects = currentLocationData.objects || [];
+        const footprints = objects.filter(object => object.type === 'floor' && structureLevel(object) === 0)
+            .map(object => floorVisualPose(object, objects));
+        const props = new Map();
+        for (const object of objects) {
+            const pose = grassPropPose(object);
+            if (!pose) continue;
+            props.set(object.id,pose);
+            footprints.push(pose);
+        }
+        tiles.forEach((row, z) => row.forEach((tile, x) => {
+            for (const object of tile.objects || []) {
+                const pose = grassPropPose({...object, tile_x:x, tile_y:z}, true);
+                if (pose) footprints.push(pose);
+            }
+        }));
+        coverage = {data:currentLocationData,covered:createGrassCoverQuery(footprints),props};
+    }
     const isCovered = (x, z, radius = 0) =>
         !(naturalDetail ?? tiles[Math.floor(z)]?.[Math.floor(x)]?.natural_detail ?? true)
-        || isCoveredByFloor(x, z, radius);
+        || coverage.covered(x, z, radius);
     const getHeight = createTerrainSurfaceHeightSampler(tiles);
-    const details = createGrassDetailGroup(THREE, tiles, getHeight, isCovered, true, naturalDetail, {
+    // Трава хранится в чанках. Мелкие предметы вдали от песка и болота
+    // не меняют камешки, лужи и камыши, которые собираются отдельно.
+    const rebuildOtherDetails = !partial || !footprintOnly || changedTiles.some(({x,z}) =>
+        [z-1,z,z+1].some(row => [x-1,x,x+1].some(col =>
+            ['sand','swamp'].includes(tiles[row]?.[col]?.terrain))));
+    const details = rebuildOtherDetails ? createGrassDetailGroup(THREE, tiles, getHeight, isCovered, true, naturalDetail, {
         addModels: addNaturalSwampModels,
         createPoolMaterial: () => createWaterMaterial({ profileLayer: locationWaterProfiles, mudOverlay: true }),
-    });
+    }) : null;
     if (partial) {
-        // Other ground decor keeps its existing full refresh; preserve natural chunks.
-        for (const child of [...grassDetailGroup.children]) {
-            if (child.userData.naturalGrassKind) continue;
-            grassDetailGroup.remove(child);
-            disposeObject(child);
+        const newDetails = details ? [...details.children] : [];
+        if (details) {
+            for (const child of [...grassDetailGroup.children]) {
+                if (child.userData.naturalGrassKind || child.userData.naturalGrassDrawKind) continue;
+                grassDetailGroup.remove(child);
+                disposeObject(child);
+            }
+            grassDetailGroup.userData.detailCounts = details.userData.detailCounts;
+            grassDetailGroup.userData.naturalGrassBaseTufts = details.userData.detailCounts.tufts;
+            for (const child of newDetails) grassDetailGroup.add(child);
         }
-        grassDetailGroup.userData.detailCounts = details.userData.detailCounts;
-        grassDetailGroup.userData.naturalGrassBaseTufts = details.userData.detailCounts.tufts;
-        const newDetails = [...details.children];
-        for (const child of newDetails) grassDetailGroup.add(child);
         const updated = updateNaturalGrassInstances(THREE, grassDetailGroup, tiles,
-            naturalGrassAssets, getHeight, isCovered, changedTiles);
+            naturalGrassAssets, getHeight, isCovered, changedTiles,Boolean(movedProp));
         naturalGrassBuild = updated.build;
         for (const root of [...newDetails, ...updated.meshes]) attachStaticLightFieldToRoot(root, 0);
     } else {
@@ -21099,6 +22237,7 @@ function rebuildGrassDetailMesh(changedTiles = null) {
         attachStaticLightFieldToRoot(grassDetailGroup, 0);
         scene.add(grassDetailGroup);
     }
+    grassDetailGroup.userData.grassCover = coverage;
     if (naturalGrassAssets) {
         const triangles = naturalGrassBuild.triangles;
         triangles.understory = grassDetailGroup.userData.detailCounts.understoryTriangles;
@@ -21122,6 +22261,7 @@ function rebuildGrassDetailMesh(changedTiles = null) {
         });
         naturalGrassReported = true;
     }
+    if (tracedAt !== null) locationFrameDiagnostics.appTask('Трава и декор грунта',tracedAt,performance.now());
 }
 
 function updateTileInstance(cell, x, z, tile) {
@@ -21274,6 +22414,7 @@ export function applyLocationTilesUpdate(locationId, updates) {
     let terrainChanged = false;
     let reliefChanged = false;
     let grassSubtypeChanged = false;
+    const grassCoverChanged = [];
     let waterTopologyChanged = false;
     let waterShoreChanged = false;
     let waterDetailChanged = false;
@@ -21308,6 +22449,10 @@ export function applyLocationTilesUpdate(locationId, updates) {
             tile.objects?.some(obj => ['campfire', 'anomaly'].includes(obj.type))
             || (upd.state?.objects || upd.objects)?.some(obj => ['campfire', 'anomaly'].includes(obj.type))
         )) lightChanged = true;
+        if (objectsChanged) {
+            const atTile = items => (items || []).map(object => ({...object, tile_x:upd.x, tile_y:upd.z}));
+            grassCoverChanged.push(...propGrassChangedTiles(atTile(upd.state?.objects ?? upd.objects), atTile(previousObjects), true));
+        }
         if (upd.terrain !== undefined) tile.terrain = upd.terrain;
         if (upd.grass_subtype !== undefined) {
             if (tile.terrain === 'grass') tile.grass_subtype = upd.grass_subtype;
@@ -21371,6 +22516,7 @@ export function applyLocationTilesUpdate(locationId, updates) {
         selection: heightChanged || updates.some(update => update.objects !== undefined || update.state !== undefined),
         height: heightChanged,
     });
+    if (grassCoverChanged.length) queueTerrainRefresh(grassCoverChanged, { grassFootprint: true });
     invalidateMovementMapCache();
 }
 
@@ -22382,6 +23528,36 @@ export function setupLocationEditing() {
     const locInfo = document.getElementById('location-tile-info');
     locationActive = true;
     let lastBrushTile = null;
+    let tileLight = null, tileLightTimer;
+    const clearTileLight = () => {
+        clearTimeout(tileLightTimer);
+        tileLight=null;
+    };
+    const tileLightLine = (x,z) => {
+        if(!window.isGM||!window.locationEditMode){clearTileLight();return '';}
+        const locationId=currentLocationId,lighting=currentLocationData.lighting,time=window.lobbyGameTimeMinutes,level=locationViewLevel;
+        if(tileLight?.x!==x||tileLight.z!==z||tileLight.locationId!==locationId||tileLight.time!==time||tileLight.level!==level
+            ||tileLight.lighting!==lighting||performance.now()-tileLight.receivedAt>5000){
+            clearTileLight();
+            const sample={x,z,locationId,lighting,time,level,text:'',receivedAt:Infinity};
+            tileLight=sample;
+            tileLightTimer=setTimeout(async()=>{
+                if(!locationActive||currentLocationId!==locationId||tileLight!==sample||locationViewLevel!==level)return;
+                try {
+                    const {level:light,dark}=await Server.getLocationTileLight(window.currentLobbyId,locationId,x,z,level);
+                    sample.text=`Игровой свет · ${(light*100).toLocaleString('ru-RU',{maximumFractionDigits:1})}% · ${dark?'темнота':'светло'}`;
+                } catch {
+                    sample.text='Игровой свет · нет данных';
+                }
+                sample.receivedAt=performance.now();
+                if(locationActive&&currentLocationId===locationId&&tileLight===sample&&locationViewLevel===level){
+                    const line=locInfo.querySelector('[data-tile-light]');
+                    if(line)line.textContent=sample.text;
+                }
+            },200);
+        }
+        return `<div data-tile-light>${tileLight.text}</div>`;
+    };
     const removeSecondaryClick=installSecondaryClick(canvas, {
         contextRoots: () => [canvas.parentElement, combatActionMenu, structureActionMenu, structureRotationMenu],
     });
@@ -22445,6 +23621,7 @@ export function setupLocationEditing() {
             if (!coords || coords.x < 0 || coords.z < 0
                 || coords.x >= currentLocationData.grid_width || coords.z >= currentLocationData.grid_height) {
                 locInfo.style.display = 'none';
+                clearTileLight();
                 hideHighlight();
                 hoveredTileCoords = null;
                 hoveredPointerClient = null;
@@ -22464,6 +23641,7 @@ export function setupLocationEditing() {
                 ${window.locationEditorTool==='terrain'&&terrainBrushMode()!=='terrain'&&locationViewLevel===0
                     ? `Проходимость: ${tile.difficult_surface===true?'×2 вручную':tile.difficult_surface===false?'×1 вручную':'автоматически'}<br>` : ''}
                 ${locationTileRadiationLine(tile.radiation, x, z)}
+                ${tileLightLine(x,z)}
             `;
             locInfo.style.display = 'block';
             if (houseDrawStart && houseDrawPointerId === e.pointerId) {
@@ -22502,6 +23680,7 @@ export function setupLocationEditing() {
             updateBuildPreview();
         } else {
             locInfo.style.display = 'none';
+            clearTileLight();
             hideHighlight();
             hoveredTileCoords = null;
             hoveredPointerClient = null;
@@ -22509,12 +23688,29 @@ export function setupLocationEditing() {
             clearBuildPreview();
         }
     };
-    const onPointerMoveProfiled = (event) => {
+    const runTileHover = (event) => {
         const profile = locationPointerProfile;
         if (!profile) return onPointerMove(event);
-        profile.count('pointerEvents');
-        if (window.locationEditMode) profile.count('editorEvents');
         return profile.measure('pointerHandlerMs', () => onPointerMove(event));
+    };
+    const passiveTileHover = createFrameHover(runTileHover,{intervalMs:32,
+        busy:()=>!locationActive || document.hidden || locationCameraKeys.size>0 || isDraggingCharacter});
+    const onPointerMoveProfiled = (event) => {
+        locationPointerProfile?.count('pointerEvents');
+        if (window.locationEditMode) locationPointerProfile?.count('editorEvents');
+        const activeTool = window.locationEditMode || pendingCharacterPlacement || pendingObjectMoveId
+            || pendingStationPlacement || pendingCombatAction || pendingFacingSelection || armedMoveCharacterId
+            || pendingStructureAction || objectEdit || houseDrawStart;
+        if (!activeTool && (event.buttons & 6 || locationCameraKeys.size)) {
+            passiveTileHover.clear();
+            return;
+        }
+        if (!activeTool && !event.buttons) {
+            passiveTileHover.push(event);
+            return;
+        }
+        passiveTileHover.clear();
+        return runTileHover(event);
     };
     window.addEventListener('pointermove', onPointerMoveProfiled);
     handlers.window.pointerMove = onPointerMoveProfiled;
@@ -22888,6 +24084,7 @@ export function setupLocationEditing() {
     handlers.canvas.wheel = onWheel;
 
     eventCleanup = () => {
+        passiveTileHover.clear();
         canvas.removeEventListener('lostpointercapture', onStrokeLost);
         window.removeEventListener('blur', onStrokeLost);
         canvas.removeEventListener('pointercancel', onPointerUp);
@@ -23718,9 +24915,17 @@ export function destroyLocationScene() {
     locationSceneLoading = false;
     locationRenderBatches?.dispose();
     locationRenderBatches = null;
+    locationStaticLayer?.dispose();
+    locationStaticLayer = null;
+    locationTerrainHull?.dispose();
+    locationTerrainHull = null;
+    locationSceneryLod?.dispose();
+    locationSceneryLod = null;
+    locationBuildingLod = null;
     locationPropOcclusion = null;
     locationStoreyFade?.dispose();
     locationStoreyFade = null;
+    prepareLocationStoreyFade.structures = null;
     locationShadowPass?.dispose();
     locationShadowPass = null;
     updateRoofVisibility.lastState = null;
@@ -23897,6 +25102,7 @@ export function destroyLocationScene() {
         locationGridMesh = null;
         objectMeshes = [];
         anomalyEffectMeshes = [];
+        locationAnimationRoots = null;
         combatAreaMeshes = [];
         pendingGrenadeMeshes.clear();
         crystalCloudMeshes.clear();
@@ -23926,6 +25132,7 @@ export function destroyLocationScene() {
     locationDarknessTexture?.dispose();
     locationDarknessTexture = null;
     locationDarknessFactors = null;
+    locationStoreyDarkness.clear();
     activeLightingProfile = null;
     selectedLocationAsset = null;
     editorSelection = null;

@@ -30,7 +30,7 @@ test('manual covering panels follow roof cutaway and stay pickable while editing
         const object={type,tile_x:4,tile_y:4,properties:{dimensions:{width:2,depth:2,height:.12},elevation:2.4}};
         const views=new Map(),mesh={position:{x:4.5,y:3.4,z:4.5},userData:{locationObject:object},traverse:fn=>fn(child)};
         const context=vm.createContext({firstPersonView:null,...architecture,...roof,currentLocationData:{objects:[]},camera:{position:{x:4.5,y:4,z:4.5,distanceTo:()=>4}},
-            controls:{target:{x:4.5,y:1,z:4.5}},locationObjectMeshes:[mesh],roofMeshes:[],locationObjectPickCache:{key:null},
+            controls:{target:{x:4.5,y:1,z:4.5}},locationObjectMeshes:[mesh],roofMeshes:[],locationObjectPickCache:{key:null},locationRenderBatches:null,
             updateStoreyTerrainVisibility(){},applyFogOfWar(){},applyLocationFloorVisibility(){},
             updateLocationLampFixtureFloors(){},lampRenderSources:[],
             locationViewLevel:0, editMode:false,locationRoofMode:'auto',locationBuildingViewsDirty:false,getLocationBuildingViews:()=>views});

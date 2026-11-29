@@ -7,6 +7,37 @@ const vm = require('node:vm');
 const read = name => fs.readFileSync(path.join(__dirname, '../app/static/js', name), 'utf8');
 const load = async name => import(`data:text/javascript;base64,${Buffer.from(read(name)).toString('base64')}`);
 
+test('солнечный участок берёт исходные треугольники грунта только из пересечённых блоков', async () => {
+    const THREE = await import('../app/static/js/threeRuntime.js');
+    const {prepareLocationTerrainShadowPatch} = await load('locationTerrain.js');
+    for (const indexed of [false,true]) {
+        const geometry = new THREE.BufferGeometry();
+        const vertices = new Float32Array(384*32*3);
+        for (let i=0;i<vertices.length;i+=3) vertices[i] = Math.floor(i/(384*3))*4;
+        geometry.setAttribute('position',new THREE.BufferAttribute(vertices,3));
+        if (indexed) geometry.setIndex(new THREE.BufferAttribute(Uint16Array.from({length:vertices.length/3},(_,i)=>i),1));
+        const mesh = new THREE.Mesh(geometry);
+        const clip = {intersectsBox:box=>box.min.x<=4&&box.max.x>=4};
+        prepareLocationTerrainShadowPatch(THREE,geometry);
+        const draw = geometry.userData.drawSunPatch;
+        draw(mesh,clip,()=>{
+            assert.equal(mesh.geometry,geometry);
+            const range=geometry.userData.locationIndexRanges;
+            assert.equal(range.count,1);
+            assert.equal(range.starts[0],384*(indexed?2:1));
+            assert.equal(range.counts[0],384);
+        },true);
+        assert.equal(geometry.userData.locationIndexRanges,undefined);
+        draw(mesh,clip,()=>{
+            assert.equal(mesh.geometry.attributes.position,geometry.attributes.position);
+            assert.equal(mesh.geometry.drawRange.count,384);
+            assert.equal(mesh.geometry.index.getX(0),384);
+        },false);
+        assert.equal(mesh.geometry,geometry);
+        geometry.dispose();
+    }
+});
+
 test('кубы рельефа сохраняют координаты, цвет и береговые параметры при смене слоя', async () => {
     const { createTerrainTileSlots } = await load('locationTerrain.js');
     const T = await import('../app/static/js/threeRuntime.js');
@@ -55,6 +86,47 @@ test('кубы рельефа сохраняют координаты, цвет 
     assert.equal(water.count, 0);
     assert.equal(water.visible, false);
     assert.equal(pick(9, water), undefined);
+});
+
+test('В цветовом проходе грунт сохраняет внешние стенки, берег и исходные кубы для глубины', async () => {
+    const {createLocationTerrainHull, createTerrainTileSlots} = await load('locationTerrain.js');
+    const T = await import('../app/static/js/threeRuntime.js');
+    const tiles = Array.from({length:5}, () => Array.from({length:5}, () => ({terrain:'grass'})));
+    const scene = new T.Scene(), geometry = new T.BoxGeometry(), material = new T.MeshStandardMaterial();
+    const land = new T.InstancedMesh(geometry, Array(6).fill(material), 25);
+    land.instanceColor = new T.InstancedBufferAttribute(new Float32Array(25 * 3), 3);
+    land.terrainTileSlots = createTerrainTileSlots(land);
+    scene.add(land);
+    for (let z = 0; z < 5; z++) for (let x = 0; x < 5; x++) {
+        const slot = land.terrainTileSlots.add(z*5+x, x, z);
+        land.setMatrixAt(slot, new T.Matrix4().makeTranslation(x+.5, .5, z+.5));
+        land.setColorAt(slot, new T.Color(x/4, z/4, .5));
+    }
+    const hull = createLocationTerrainHull(T, scene, land, tiles);
+    const color = scene.children.find(node => node.userData.locationTerrainSides);
+    try {
+        hull.draw(() => {
+            assert.equal(color.count, 16);
+            assert.equal(color.geometry.index.count, 24);
+            assert.equal(land.visible, false);
+            hull.withOriginals(() => {
+                assert.equal(land.count, 25);
+                assert.equal(land.visible, true);
+                assert.equal(color.visible, false);
+            });
+            assert.ok(color.visible && !land.visible);
+        });
+        tiles[2][2].terrain = 'water';
+        land.terrainTileSlots.remove(12);
+        land.instanceMatrix.needsUpdate = true;
+        land.instanceColor.needsUpdate = true;
+        assert.throws(() => hull.draw(() => {
+            assert.equal(color.count, 20);
+            assert.deepEqual(Array.from(color.instanceColor.array.slice(0, 3)), [0, 0, .5]);
+            throw new Error('test draw');
+        }), /test draw/);
+        assert.ok(land.visible && !color.visible);
+    } finally { hull.dispose(); land.dispose(); geometry.dispose(); material.dispose(); }
 });
 
 test('рельеф колей остаётся визуальным и сходится с соседним покрытием', async () => {
@@ -298,7 +370,7 @@ test('fast brush movement fills intermediate cells and combines work before rend
     const drawAt = scene.indexOf('drawStartedAt = profiling ? performance.now()', frameStart);
     assert.ok(frameStart >= 0 && refreshAt > frameStart && drawAt > refreshAt);
     assert.match(scene.slice(drawAt, scene.indexOf('drawFinishedAt =', drawAt)),
-        /(?:withOccludedProps\(hiddenProps, renderView,|renderView\(\))/);
+        /(?:withOccludedProps\(hiddenProps, (?:drawView|renderView),|(?:drawView|renderView)\(\))/);
     assert.match(scene, /if \(work\.surface && !localSculpt\) \{\s*rebuildLocationTerrainSurface\(true, true\)/);
     assert.match(scene, /reusableMesh\.geometry\.dispose\(\);\s*reusableMesh\.geometry = geometry/);
 });

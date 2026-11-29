@@ -105,6 +105,22 @@ test('Стены, перегородки, полы и крыша принима�
     }
 });
 
+test('генератор сохраняет опору под перегородкой, а свободные проломы имеют разные контуры',async()=>{
+    const {A}=await modules();
+    const slab=x=>({type:'floor',tile_x:x,tile_y:6,properties:{
+        building_id:'test',level:1,building_generation:{version:1},surface_state:'breached',
+        surface_breach_variant:4,dimensions:{width:2,depth:2,height:.12},
+    }});
+    const opening=x=>({type:'floor_opening',tile_x:x,tile_y:6,properties:{building_id:'test',level:1,follows_slab_breach:true}});
+    const under=slab(6),separate=slab(10);
+    const wall={type:'wall',tile_x:6,tile_y:6,properties:{building_id:'test',level:1,dimensions:{width:4,depth:.2,height:2.4}}};
+    const saved=A.protectGeneratedFloorSupports([under,separate,opening(6),opening(10),wall]);
+    assert.ok(!A.surfaceHasBreach(under));
+    assert.ok(A.surfaceHasBreach(separate));
+    assert.deepEqual(saved.filter(o=>o.type==='floor_opening').map(o=>o.tile_x),[10]);
+    assert.equal(new Set([0,4,8,12].map(id=>JSON.stringify(A.slabBreachOutline(2,2,id)))).size,4);
+});
+
 test('Частично разрушенные перегородки старых планировок получают сколы, целые стены и перемычки сохраняются',async()=>{
     const {damagedWall}=await load();
     const wall=(condition,height)=>({type:'wall',properties:{visual_asset:'inner_wall',dimensions:{height},layout_generation:{version:1,condition,seed:'old'}}});

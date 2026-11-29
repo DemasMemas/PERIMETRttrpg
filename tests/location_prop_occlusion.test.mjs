@@ -3,10 +3,10 @@ import {test} from 'node:test';
 import * as THREE from '../app/static/js/threeRuntime.js';
 import {createLocationPropOcclusion} from '../app/static/js/locationPropOcclusion.js';
 
-function harness() {
+function harness(budget = Infinity, options) {
     const scene = new THREE.Scene();
     const camera = new THREE.PerspectiveCamera(45, 16 / 9, .1, 100);
-    const visibility = createLocationPropOcclusion(THREE, Infinity);
+    const visibility = createLocationPropOcclusion(THREE, budget, options);
     const roofs = [], props = [];
     const material = new THREE.MeshBasicMaterial();
     camera.up.set(0, 0, -1);
@@ -45,6 +45,28 @@ test('Крыша из соседних секций закрывает пред�
     view.prop(.4, .5, .6, -1.6, 5, .0);
     assert.equal(view.sample().size, 0);
     assert.deepEqual(view.sample(), new Set([underSeam]));
+});
+
+test('Порции расчёта сохраняют видимость через пролом и отменяются с движением камеры', () => {
+    let clock = 0;
+    const view = harness(2, {now: () => clock++});
+    view.roof(2, .1, 5, -2, 2.5, 0);
+    view.roof(1, .1, 5, -0.5, 2.5, 0);
+    view.roof(2, .1, 5, 2, 2.5, 0);
+    const underSeam = view.prop(.65, .6, .6, -1.3, .5, .2);
+    view.prop(1.0, .6, .6, .85, .5, 0);
+    assert.equal(view.sample().size, 0);
+    assert.equal(view.sample().size, 0);
+    view.camera.position.x += 15;
+    assert.equal(view.sample().size, 0);
+    view.camera.position.x -= 15;
+    assert.equal(view.sample().size, 0);
+    let result;
+    for (let i = 0; i < 400; i++) {
+        result = view.sample();
+        if (result.size) break;
+    }
+    assert.deepEqual(result, new Set([underSeam]));
 });
 
 test('Сдвиг камеры, прозрачность и отключение крыши сбрасывают результат', () => {
@@ -91,4 +113,19 @@ test('Сплошная часть стены закрывает мебель, п
     view.prop(.5, .6, .5, 0, .5, 0);
     view.sample();
     assert.deepEqual(view.sample(), new Set([behindWall]));
+});
+
+test('Сплошное перекрытие скрывает нижний пол и мебель, соседний пролом остаётся открытым', () => {
+    const view = harness();
+    const slab = view.prop(3, .16, 4, -2, 3, 0);
+    slab.userData.locationObject = {type: 'floor'};
+    const hiddenFloor = view.prop(1, .16, 1, -2, 0, 0);
+    hiddenFloor.userData.locationObject = {type: 'floor'};
+    const hiddenFurniture = view.prop(.4, .5, .4, -2, .5, 0);
+    const visibleInBreach = view.prop(.4, .5, .4, 1, .5, 0);
+    view.sample();
+    const hidden = view.sample();
+    assert.deepEqual(hidden, new Set([hiddenFloor, hiddenFurniture]));
+    assert.equal(hidden.has(slab), false);
+    assert.equal(hidden.has(visibleInBreach), false);
 });

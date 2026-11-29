@@ -3216,6 +3216,7 @@ function setVisible(chunk, visible, naturalVisible = false, structureVisible = f
 
 export function setEditMode(enabled) {
     editMode = enabled;
+    if (!enabled) highlightBox.visible = false;
     if (!enabled) removePreviewObject();
     if (!enabled && controlsDisabled) {
         controls.enabled = true;
@@ -3358,10 +3359,10 @@ function performRaycast(clientX, clientY) {
                 const worldZ = chunkY * CHUNK_SIZE + tileY + 0.5;
                 const height = tileData.height || 1.0;
 
-                const areaSize = window.worldEditorTool === 'objects' && !window.isWorldVegetationBrush?.()
-                    ? 1 : 2 * currentBrushRadius + 1;
                 if(editMode&&window.worldEditorTool==='sculpt')updateWorldSculptHighlight(globalX,globalZ,currentBrushRadius);
-                else {
+                else if (editMode && (['terrain', 'height', 'radiation', 'erase'].includes(window.worldEditorTool)
+                    || window.worldEditorTool === 'objects' && window.isWorldVegetationBrush?.())) {
+                    const areaSize = 2 * currentBrushRadius + 1;
                     highlightBox.geometry=highlightBoxGeo;
                     highlightBox.scale.set(areaSize, 0.1, areaSize);
                     highlightBox.position.set(worldX, height + 0.1, worldZ);

@@ -47,6 +47,40 @@ test('door and wall edits update the existing atlas and preserve fractional sour
     c.dispose();
 });
 
+test('geometry from another storey or building cannot change the wall aperture', async () => {
+    const {locationStaticLightFieldInputs} = await integration;
+    const base = [wall(),door(true)];
+    const foreignDoor = {...door(false),id:3,properties:{...door(false).properties,building_id:'annex'}};
+    const foreignFloor = {...door(false),id:4,properties:{...door(false).properties,level:1}};
+    const without = locationStaticLightFieldInputs(data(base),[lamp()],()=>0);
+    const withOtherGeometry = locationStaticLightFieldInputs(data([...base,foreignDoor,foreignFloor]),[lamp()],()=>0);
+    for (const {level,x1,x2,z1,z2,bottomY,topY} of without.walls) {
+        assert.ok(withOtherGeometry.walls.some(wall=>wall.level===level&&wall.x1===x1&&wall.x2===x2
+            && wall.z1===z1&&wall.z2===z2&&wall.bottomY===bottomY&&wall.topY===topY));
+    }
+    assert.equal(withOtherGeometry.walls.length, without.walls.length + 2);
+});
+
+test('worker applies only the most recent light field and releases resources on exit', async () => {
+    const {createLocationDirectionalLightField} = await integration;
+    const sent = [], worker = {postMessage:job=>sent.push(job),terminate(){this.terminated=true;}};
+    const field = createLocationDirectionalLightField(three, data([wall(),door(false)]),[lamp()],()=>0,
+        Infinity,{createWorker:()=>worker});
+    assert.equal(field.update(data([wall(),door(true)]),[lamp({x:4})]),true);
+    assert.equal(field.update(data([wall(),door(false)]),[lamp({x:5})]),true);
+    assert.equal(sent.length,1);
+    const pixels = field.field.pixels.slice().fill(30);
+    worker.onmessage({data:{revision:sent[0].revision,pixels,stats:{},hasLight:true}});
+    assert.equal(field.inputs.lamps[0].x,3);
+    assert.equal(sent.length,2);
+    worker.onmessage({data:{revision:sent[1].revision,pixels,stats:{},hasLight:true}});
+    assert.equal(field.inputs.lamps[0].x,5);
+    assert.equal(field.field.pixels[0],30);
+    assert.equal(field.stats.offThread,true);
+    field.dispose();
+    assert.equal(worker.terminated,true);
+});
+
 test('basements, decor and explicit lamp levels are present; adding a floor requests a new atlas', async () => {
     const { createLocationDirectionalLightField, locationStaticLightFieldInputs } = await integration;
     const input = { ...data([{ type: 'wall', tile_x: 1, tile_y: 1,
@@ -101,7 +135,7 @@ test('refresh failure retains the last valid field; only scene disposal detaches
     let disposed = 0, detached = 0, notices = 0;
     const field = { update() { throw Error('refresh failed'); }, detach() { detached++; }, dispose() { disposed++; } };
     const context = { locationStaticLightField: field, portableLightRenderer: null, currentLocationData: data([]),
-        locationStaticLightFieldRefreshTimer: 9, getLocationStaticFieldSources: () => [],
+        locationStaticLightFieldRefreshTimer: 9, locationFrameDiagnostics: null, getLocationStaticFieldSources: () => [],
         console: { error() {} }, showNotification() { notices++; }, clearTimeout() {},
         forEachStaticLightFieldMaterial: fn => fn({}), performance };
     vm.runInNewContext(source.slice(start, end), context);

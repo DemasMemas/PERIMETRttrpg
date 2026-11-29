@@ -277,7 +277,12 @@ test('подготовка фонарей сохраняет объединен�
         this.setExport(specifier==='./api.js'?'Server':'rememberEquipmentChoice',{});
     }));await portable.evaluate();
     const batchModule=new vm.SourceTextModule(fs.readFileSync(path.join(__dirname,'../app/static/js/locationRenderBatches.js'),'utf8'));
-    await batchModule.link(async()=>new vm.SyntheticModule(['isFireObject'],function(){this.setExport('isFireObject',()=>false);}));await batchModule.evaluate();
+    await batchModule.link(specifier => {
+        if (specifier === './locationStoreyFade.js') {
+            return new vm.SourceTextModule(fs.readFileSync(path.join(__dirname,'../app/static/js/locationStoreyFade.js'),'utf8'));
+        }
+        return new vm.SyntheticModule(['isFireObject'],function(){this.setExport('isFireObject',()=>false);});
+    });await batchModule.evaluate();
     const T=three.namespace,scene=new T.Scene(),roots=[];
     for(let i=0;i<3;i++){
         const root=new T.Group(),material=new T.MeshStandardMaterial({color:i===0?'red':'green'});

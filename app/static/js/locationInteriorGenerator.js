@@ -1,4 +1,5 @@
-import { structurePose, structureLevel, structureBuildingId } from './locationArchitecture.js';
+import { doorOnWall, doorFrameStyle, doorTrimLayout, openingHasInfill, openingHostWall,
+    structurePose, structureLevel, structureBuildingId, surfaceHasBreach } from './locationArchitecture.js';
 
 export function partitionMeetsWindow(partition, window) {
     const p=structurePose(partition), w=structurePose(window);
@@ -7,6 +8,43 @@ export function partitionMeetsWindow(partition, window) {
     const dx=w.x-p.x,dz=w.z-p.z;
     return Math.abs(dx*p.axis.x+dz*p.axis.z)<(p.width+w.depth)/2+.08
         && Math.abs(dx*w.axis.x+dz*w.axis.z)<(w.width+p.depth)/2+.08;
+}
+
+function fitGeneratedDoorSwings(objects, kept) {
+    const walls = [...kept, ...objects].filter(object => object.type === 'wall');
+    const wallPoses = walls.map(structurePose);
+    for (const door of objects) {
+        if (door.type !== 'door' || !door.properties.is_open || !openingHasInfill(door)) continue;
+        const pose = structurePose(door);
+        const host = openingHostWall(door, walls);
+        if (!host) continue;
+        const trim = doorTrimLayout(pose.width, pose.height, doorFrameStyle(door, [host]));
+        const nearby = wallPoses.filter((wall, index) => walls[index] !== host
+            && wall.height > .12 && Math.hypot(wall.x - pose.x, wall.z - pose.z) < wall.width / 2 + pose.width + .2);
+        const clearsWalls = sign => {
+            const hingeX = pose.x + sign * pose.axis.x * trim.pivotX;
+            const hingeZ = pose.z + sign * pose.axis.z * trim.pivotX;
+            for (let step = 1; step <= 6; step++) {
+                const angle = step * Math.PI / 12;
+                const x = sign * (pose.axis.x * Math.cos(angle) + pose.normal.x * Math.sin(angle));
+                const z = sign * (pose.axis.z * Math.cos(angle) + pose.normal.z * Math.sin(angle));
+                for (const reach of [.08, .28, .48, .68, .86, 1]) {
+                    const px = hingeX + x * trim.panelWidth * reach;
+                    const pz = hingeZ + z * trim.panelWidth * reach;
+                    const clearance = reach >= .68 && reach <= .86 ? .105 : .06;
+                    if (nearby.some(wall => {
+                        const dx = px - wall.x, dz = pz - wall.z;
+                        return Math.abs(dx * wall.axis.x + dz * wall.axis.z) < wall.width / 2 + clearance
+                            && Math.abs(dx * wall.normal.x + dz * wall.normal.z) < wall.depth / 2 + clearance;
+                    })) return false;
+                }
+            }
+            return true;
+        };
+        if (clearsWalls(1)) continue;
+        if (clearsWalls(-1)) door.properties.rotation = (pose.angle + Math.PI) % (2 * Math.PI);
+        else door.properties.is_open = false;
+    }
 }
 
 // Plans only partitions. Slabs, shafts, stairs, exterior walls and hand placed
@@ -93,6 +131,7 @@ export function planBuildingInterior(source, { buildingId, level = 0, seed = '0'
         ||{poor:4,ordinary:6,rich:8})[wealth];
     const residential=level>=0&&buildingType==='residential';
     const hasHall=level>=0&&!['warehouse','garage'].includes(buildingType);
+    const straightHall=residential&&!holes.length&&!circulation.length&&cells.length===(maxX-minX)*(maxZ-minZ);
     const hall=new Set(), cellMap=new Map(cells.map(c=>[key(c.x,c.z),c]));
     if(hasHall) {
         const entrance=peers.find(o=>o.type==='door'&&structureLevel(o)===0&&o.properties?.building_generation);
@@ -121,12 +160,15 @@ export function planBuildingInterior(source, { buildingId, level = 0, seed = '0'
             const lanes=offsets.map(offset=>center+offset).filter(lane=>lane>=sideMin+3&&lane+2<=sideMax-3);
             const conflicts=lane=>windowPoses.filter(w=>Math.abs(w.axis[side])>.9
                 && [lane-.2,lane+2.2].some(edge=>Math.abs(w[side]-edge)<w.width/2+.18)).length;
-            const lane = lanes.sort((a,b)=>conflicts(a)-conflicts(b)||Math.abs(a-center)-Math.abs(b-center))[0]??center;
+            const entranceLane=lanes.filter(lane=>start[side]>=lane&&start[side]<lane+2);
+            const lane = (straightHall&&entranceLane.length?entranceLane:lanes)
+                .sort((a,b)=>conflicts(a)-conflicts(b)||Math.abs(a-center)-Math.abs(b-center))[0]??center;
             const middle=lane+1;
             const step = start[axis] < (near+far)/2 ? 1 : -1;
             const spineStart = nearest({[axis]:start[axis]+.5,[side]:middle});
             reservePath(spineStart,0);
-            for(let t=start[axis]; step>0?t<far-1:t>near; t+=step) {
+            const edgeInset=straightHall?0:1;
+            for(let t=start[axis]; step>0?t<far-edgeInset:t>=near+edgeInset; t+=step) {
                 for(const s of [lane,lane+1]) {
                     const cell=cellMap.get(alongZ?key(s,t):key(t,s));
                     if(cell && parents.has(key(cell.x,cell.z))) {
@@ -137,11 +179,18 @@ export function planBuildingInterior(source, { buildingId, level = 0, seed = '0'
             }
         }
         for(const goal of goals)reservePath(goal,cells.length<64||residential?0:1);
-        for(const c of cells)if(Math.abs(c.x-start.x)<=1&&Math.abs(c.z-start.z)<=1)hall.add(key(c.x,c.z));
+        if(!straightHall)for(const c of cells)if(Math.abs(c.x-start.x)<=1&&Math.abs(c.z-start.z)<=1)hall.add(key(c.x,c.z));
+        // Одиночная ниша в коридоре оставляет три коротких возврата одной перегородки.
+        const notches = cells.filter(c => !hall.has(key(c.x,c.z)) && neighbors(c).filter(k => hall.has(k)).length >= 3);
+        for (const c of notches) hall.add(key(c.x,c.z));
     }
     const rooms = components(cells.filter(c=>!hall.has(key(c.x,c.z)))).map(cells=>({cells}));
-    for(const room of [...rooms])if(hasHall&&room.cells.length<9) {
-        for(const c of room.cells)hall.add(key(c.x,c.z));
+    if (hasHall) for (const room of [...rooms]) {
+        const footprint = new Set(room.cells.map(c => key(c.x,c.z)));
+        const hasUsableWidth = room.cells.some(({x,z}) => [[1,0],[0,1],[1,1]]
+            .every(([dx,dz]) => footprint.has(key(x+dx,z+dz))));
+        if (room.cells.length >= 9 && hasUsableWidth) continue;
+        for(const c of room.cells) hall.add(key(c.x,c.z));
         rooms.splice(rooms.indexOf(room),1);
     }
     const cuts=[];
@@ -325,11 +374,17 @@ export function planBuildingInterior(source, { buildingId, level = 0, seed = '0'
     for (const run of activeRuns) {
             const {axis,at,door}=run;
             const cross = axis === 'x', along=cross?'z':'x';
-            // Смещённые внутрь коридорные перегородки стыкуются в одной точке.
-            // Короткие возвраты замыкают угол, даже если дверь находится в соседнем пролёте.
-            const crossing=activeRuns.filter(other=>other.axis!==axis && at>=other.start-.23 && at<=other.end+.23);
-            const start=Math.min(run.start,...crossing.filter(other=>Math.abs(other.at-run.start)<=.23).map(other=>other.at));
-            const end=Math.max(run.end,...crossing.filter(other=>Math.abs(other.at-run.end)<=.23).map(other=>other.at));
+            // Стыкуем по границе клеток. Сохраняем перекрытие границы для проходов и укрытий.
+            // Видимый торец подрезается по поверхности соседней стены в wallVisualPlan.
+            const gridLine = Math.round(at);
+            const crossing = activeRuns.filter(other => other.axis !== axis && gridLine >= other.start && gridLine <= other.end);
+            const joinedEnd = (edge, outward) => {
+                const matches = crossing.filter(other => Math.round(other.at) === edge);
+                const positions = [edge, ...matches.map(other => other.at)];
+                return outward < 0 ? Math.min(...positions) : Math.max(...positions);
+            };
+            const start = joinedEnd(run.start, -1);
+            const end = joinedEnd(run.end, 1);
             const rotation=cross?-Math.PI/2:0;
             const damageKey=`damage:${axis}:${at}:${run.start+.5}`;
             const roll=(random(damageKey)+random(`${run.end}:${damageKey}:wall`)*13)%1;
@@ -447,8 +502,57 @@ export function planBuildingInterior(source, { buildingId, level = 0, seed = '0'
     }
     const conflictingWindows = adjustGeneratedWindows ? kept.filter(o=>o.type==='window' && o.properties?.building_generation
         && objects.some(partition=>partition.type==='wall' && partitionMeetsWindow(partition,o))) : [];
+    fitGeneratedDoorSwings(objects, kept);
     if(objects.length) objects[0].properties.layout_rooms=roomPlan;
     return {objects,rooms:roomPlan,connections,generation,conflictingWindows,replacedIds:previous.map(o=>o.id).filter(Number.isInteger)};
+}
+
+// Сдвигаем окна вдоль того же фасада. Сначала пробуем сохранить общий ряд на всех этажах.
+export function fitGeneratedWindows(objects, conflicts) {
+    const result=[...objects],rest=new Set(conflicts);
+    const stepOffsets=Array.from({length:12},(_,i)=>(Math.floor(i/2)+1)*.5*(i%2?-1:1));
+    const move=(window, offset)=>{
+        const pose=structurePose(window),x=pose.x+offset*pose.axis.x,z=pose.z+offset*pose.axis.z;
+        const tile_x=Math.abs(pose.axis.x)>.01?Math.floor(x):window.tile_x;
+        const tile_y=Math.abs(pose.axis.z)>.01?Math.floor(z):window.tile_y;
+        return {...window,tile_x,tile_y,properties:{...window.properties,offset_x:x-tile_x-.5,offset_z:z-tile_y-.5}};
+    };
+    const fits=(window,skip)=>{
+        const peers=result.filter(o=>o&&!skip.has(o)&&structureLevel(o)===structureLevel(window)
+            &&structureBuildingId(o)===structureBuildingId(window));
+        return peers.some(wall=>{
+            if(wall.type!=='wall'||!wall.properties.exterior_wall||surfaceHasBreach(wall)||wall.properties.structural_damage)return false;
+            const opening=doorOnWall(window,wall),pose=structurePose(wall);
+            if(!opening||Math.abs(opening.along)+opening.width/2+.12>pose.width/2)return false;
+            return !peers.some(other=>{
+                if(other.type==='wall')return partitionMeetsWindow(other,window);
+                if(!['door','window'].includes(other.type))return false;
+                const adjacent=doorOnWall(other,wall);
+                return adjacent&&Math.abs(adjacent.along-opening.along)<(adjacent.width+opening.width)/2+.15;
+            });
+        });
+    };
+    const shift=group=>{
+        const skip=new Set(group);
+        for(const offset of stepOffsets) {
+            const moved=group.map(window=>move(window,offset));
+            if(!moved.every(window=>fits(window,skip)))continue;
+            group.forEach((window,index)=>{result[result.indexOf(window)]=moved[index];rest.delete(window);});
+            return true;
+        }
+        return false;
+    };
+    for(const window of rest) {
+        const pose=structurePose(window);
+        const aligned=result.filter(other=>{
+            if(other?.type!=='window'||!other.properties.building_generation||structureBuildingId(other)!==structureBuildingId(window))return false;
+            const p=structurePose(other);
+            return Math.hypot(p.x-pose.x,p.z-pose.z)<.02&&Math.abs(p.axis.x*pose.axis.x+p.axis.z*pose.axis.z)>.999;
+        });
+        if((aligned.length>1&&shift(aligned))||shift([window]))continue;
+        result[result.indexOf(window)]=null;
+    }
+    return result.filter(Boolean);
 }
 
 function planApartmentFloor({kept,previous,cells,spec,minX,minZ,buildingId,level,elevation,
@@ -477,41 +581,49 @@ function planApartmentFloor({kept,previous,cells,spec,minX,minZ,buildingId,level
     };
     const room=(id,name,left,front,right,back)=>{
         const inside=cells.filter(c=>c.x>=minX+left&&c.x<minX+right&&c.z>=minZ+front&&c.z<minZ+back);
-        if(inside.length)rooms.push({id:`apartments-${level}-${id}`,name,cells:inside});
+        const finishCells=[];
+        if(id.startsWith('entrance-'))for(let z=front;z<back;z++)for(let x=left;x<right;x++){
+            finishCells.push({x:minX+x,z:minZ+z});
+        }
+        if(inside.length)rooms.push({id:`apartments-${level}-${id}`,name,cells:inside,
+            ...(finishCells.length?{finishCells}:{})});
     };
     for(let index=0;index<entranceCount;index++) {
         const x=index*sectionWidth,end=x+sectionWidth, stairs=x+4, bathroom=end-2;
+        const rearStart=depth===12?7:8;
         const frontNumber=1+index*2+level*entranceCount*2, rearNumber=frontNumber+1;
         const vertical=-Math.PI/2;
         if(index>0)boundary(x,depth/2,depth,vertical);
         // Верхняя и нижняя площадки выходят в один подъезд. Из разных
         // концов площадки ведут самостоятельные двери в обе квартиры.
-        boundary(stairs,4,8,vertical,[stairs,1.5],`Квартира №${frontNumber}`,Math.PI/2);
-        boundary((x+end)/2,8,sectionWidth,0,[x+3,8],`Квартира №${rearNumber}`);
-        room(`entrance-${index}`,`Подъезд ${index+1} · коридор`,x,0,stairs,8);
+        boundary(stairs,rearStart/2,rearStart,vertical,[stairs,1.5],`Квартира №${frontNumber}`,Math.PI/2);
+        boundary((x+end)/2,rearStart,sectionWidth,0,[x+3,rearStart],`Квартира №${rearNumber}`);
+        room(`entrance-${index}`,`Подъезд ${index+1} · коридор`,x,0,stairs,rearStart);
 
         boundary(bathroom,2,4,vertical,[bathroom,2.5],'Дверь санузла',Math.PI/2);
         boundary((stairs+end)/2,4,end-stairs,0,[stairs+1.5,4]);
         room(`hall-${frontNumber}`,`Квартира №${frontNumber} · Прихожая`,stairs,0,bathroom,4);
         room(`bath-${frontNumber}`,`Квартира №${frontNumber} · Санузел`,bathroom,0,end,4);
         if(end-stairs>=6) {
-            boundary(end-3,6,4,vertical,[end-3,6],'Дверь спальни',Math.PI/2);
-            room(`living-${frontNumber}`,`Квартира №${frontNumber} · Кухня-гостиная`,stairs,4,end-3,8);
-            room(`bedroom-${frontNumber}`,`Квартира №${frontNumber} · Спальня`,end-3,4,end,8);
+            boundary(end-3,(4+rearStart)/2,rearStart-4,vertical,[end-3,5.5],'Дверь спальни',Math.PI/2);
+            room(`living-${frontNumber}`,`Квартира №${frontNumber} · Кухня-гостиная`,stairs,4,end-3,rearStart);
+            room(`bedroom-${frontNumber}`,`Квартира №${frontNumber} · Спальня`,end-3,4,end,rearStart);
         } else {
-            room(`living-${frontNumber}`,`Квартира №${frontNumber} · Жилая комната с кухней`,stairs,4,end,8);
+            room(`living-${frontNumber}`,`Квартира №${frontNumber} · Жилая комната с кухней`,stairs,4,end,rearStart);
         }
 
-        boundary(x+2,9,2,vertical,[x+2,9]);
-        boundary(stairs,9,2,vertical,[stairs,9],'Дверь кухни',Math.PI/2);
-        boundary((x+end)/2,10,sectionWidth,0,[x+3,10]);
-        room(`bath-${rearNumber}`,`Квартира №${rearNumber} · Санузел`,x,8,x+2,10);
-        room(`hall-${rearNumber}`,`Квартира №${rearNumber} · Прихожая`,x+2,8,stairs,10);
-        room(`kitchen-${rearNumber}`,`Квартира №${rearNumber} · Кухня`,stairs,8,end,10);
-        room(`living-${rearNumber}`,`Квартира №${rearNumber} · Спальня`,x,10,end,depth);
+        const rearServiceEnd=rearStart+3,serviceCenter=rearStart+1.5;
+        boundary(x+2,serviceCenter,3,vertical,[x+2,rearStart+1.5]);
+        boundary(stairs,serviceCenter,3,vertical,[stairs,rearStart+1.5],'Дверь кухни',Math.PI/2);
+        boundary((x+end)/2,rearServiceEnd,sectionWidth,0,[x+3,rearServiceEnd]);
+        room(`bath-${rearNumber}`,`Квартира №${rearNumber} · Санузел`,x,rearStart,x+2,rearServiceEnd);
+        room(`hall-${rearNumber}`,`Квартира №${rearNumber} · Прихожая`,x+2,rearStart,stairs,rearServiceEnd);
+        room(`kitchen-${rearNumber}`,`Квартира №${rearNumber} · Кухня`,stairs,rearStart,end,rearServiceEnd);
+        room(`living-${rearNumber}`,`Квартира №${rearNumber} · Спальня`,x,rearServiceEnd,end,depth);
     }
     const conflictingWindows=adjustGeneratedWindows?kept.filter(o=>o.type==='window'&&o.properties?.building_generation
         &&objects.some(p=>p.type==='wall'&&partitionMeetsWindow(p,o))):[];
+    fitGeneratedDoorSwings(objects, kept);
     if(objects.length)objects[0].properties.layout_rooms=rooms;
     return {objects,rooms,connections,generation,conflictingWindows,replacedIds:previous.map(o=>o.id).filter(Number.isInteger)};
 }

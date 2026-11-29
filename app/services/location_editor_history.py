@@ -138,12 +138,16 @@ def apply_object_edit(location_id, lobby_id, data):
                 or ('radiation' in after and (type(after['radiation']) not in (int, float) or not 0 <= after['radiation'] <= 10))):
             raise ValidationError('Invalid terrain snapshot')
         next_tiles[z][x] = deepcopy(after)
-    if not isinstance(darkness, list) or len(darkness) > location.grid_width * location.grid_height:
+    from app.services.location_lighting import valid_darkness_level
+    if not isinstance(darkness, list) or len(darkness) > 101 * location.grid_width * location.grid_height:
         raise ValidationError('Invalid darkness edit')
-    dark = {(t['x'], t['z']) for t in next_lighting.get('dark_tiles', [])}
-    seen_dark = set()
+    dark = {(t['x'], t['z'], t.get('level', 0)) for t in next_lighting.get('dark_tiles', [])}
+    seen_dark = {}
     for item in darkness:
-        cell = coordinates(item, seen_dark)
+        level = item.get('level', 0) if isinstance(item, dict) else None
+        if not valid_darkness_level(level):
+            raise ValidationError('Invalid darkness level')
+        cell = (*coordinates(item, seen_dark.setdefault(level, set())), level)
         if type(item.get('before')) is not bool or type(item.get('after')) is not bool:
             raise ValidationError('Expected darkness booleans')
         if (cell in dark) != item['before']:
@@ -151,7 +155,10 @@ def apply_object_edit(location_id, lobby_id, data):
         if item['after']: dark.add(cell)
         else: dark.discard(cell)
     if darkness:
-        next_lighting['dark_tiles'] = [{'x': x, 'z': z} for x, z in sorted(dark, key=lambda c: (c[1], c[0]))]
+        next_lighting['dark_tiles'] = [
+            {'x': x, 'z': z, **({'level': level} if level else {})}
+            for x, z, level in sorted(dark, key=lambda c: (c[2], c[1], c[0]))
+        ]
     if 'environment' in data:
         env = data['environment']
         protected = {'local_lights', 'dark_tiles'}

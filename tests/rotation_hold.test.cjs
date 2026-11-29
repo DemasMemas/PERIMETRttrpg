@@ -65,7 +65,9 @@ async function localPreviewHarness(){
  const calls=[],meshes=[],removed=[],data={id:1},scene={add:m=>meshes.push(m),remove:m=>removed.push(m)};
  const c=vm.createContext({window:{isGM:true,locationEditMode:true,locationEditorTool:'select'},currentLocationData:data,houseSceneEpoch:1,
   selectedLocationAsset:null,editorSelections:[{kind:'structure',id:7}],editorRotateMode:false,editorMoveMode:false,editorResizeMode:false,
-  editorHeldRotation:null,editorHotkeyRotationQueue:Promise.resolve(),scene,
+  editorHeldRotation:null,editorRotationPreviews:new Set(),editorHotkeyRotationQueue:Promise.resolve(),scene,
+  editorSelection:{kind:'structure',id:7},getSelectedEditorSource:()=>({id:7,type:'wall'}),
+  rigidLocationPropRoot:()=>null,normalizedBearing:angle=>(angle%360+360)%360,
   createEditorGroupMovePreview:()=>({children:[{rotation:{y:0},userData:{editorMoveOrigin:{rotation:0}}}]}),
   updateSelectedLocationAssetGroup:async transform=>{calls.push(transform({kind:'structure',rotation:30}));return true;},
   disposeLocationObject:m=>m.disposed=true,showNotification:()=>{}});

@@ -8,6 +8,33 @@ const source = fs.readFileSync(path.join(__dirname, '../app/static/js/locationGr
 const scene = fs.readFileSync(path.join(__dirname, '../app/static/js/locationScene.js'), 'utf8');
 const water = fs.readFileSync(path.join(__dirname, '../app/static/js/waterSurface.js'), 'utf8');
 const moduleUrl = `data:text/javascript;base64,${Buffer.from(source).toString('base64')}`;
+test('Трава учитывает поворот предмета и ширину куста на границе чанков', async () => {
+    const { createGrassCoverQuery } = await import(moduleUrl);
+    const covered = createGrassCoverQuery([{
+        x: 11.85, z: 11.85, width: 1.8, depth: .3,
+        axis: { x: 0, z: 1 }, normal: { x: 1, z: 0 },
+    }]);
+    assert.ok(covered(11.85, 12.68));
+    assert.equal(covered(12.21, 12.36), false);
+    assert.ok(covered(12.21, 12.36, .24));
+    assert.equal(covered(12.75, 12.36, .24), false);
+});
+
+test('У предметов трава подходит к основанию, отступ от пола сохраняется', async () => {
+    const {createGrassCoverQuery,grassFootprintBounds} = await import(moduleUrl);
+    const floor = {x:11.75,z:4,width:.5,depth:.5,axis:{x:1,z:0},normal:{x:0,z:1}};
+    const prop = {...floor,grassClearance:.08};
+    const nearProp = createGrassCoverQuery([prop]);
+    assert.equal(grassFootprintBounds(prop).rx,.33);
+    assert.equal(nearProp(12.06,4,.59),true);
+    assert.equal(nearProp(12.2,4,.59),false);
+    assert.equal(createGrassCoverQuery([floor])(12.2,4,.59),true);
+    const moved = {...prop,x:20};
+    nearProp.replace(prop,moved);
+    assert.equal(nearProp(prop.x,prop.z),false);
+    assert.equal(nearProp(moved.x,moved.z),true);
+});
+
 test('grass blending cannot place roots in hard paving',async()=>{
     const {acceptsDetail,grassPlacements}=await import(moduleUrl);
     for(const terrain of ['concrete','granite_tiles','metal','wood_floor']){
@@ -80,7 +107,17 @@ test('sand pebbles are sparse, irregular, deterministic, and absent from floors'
     const rock = Array.from({ length: 20 }, () => Array.from({ length: 20 }, () => ({ terrain: 'rock' })));
     assert.deepEqual(grassPlacements(rock), { tufts: [], flowers: [] });
     assert.deepEqual(grassPlacements(rock, () => false, false, false), { tufts: [], flowers: [] });
-    assert.match(source, /new THREE\.InstancedMesh\(new THREE\.IcosahedronGeometry/);
+    const THREE = await import('../app/static/js/threeRuntime.js');
+    const {createGrassDetailGroup} = await import(moduleUrl);
+    const terrain = Array.from({length: 54}, () => Array.from({length: 54}, () => ({terrain: 'sand'})));
+    const detail = createGrassDetailGroup(THREE, terrain, () => 2, () => false);
+    const chunks = detail.children.filter(mesh => mesh.isInstancedMesh && mesh.geometry.type === 'IcosahedronGeometry');
+    assert.ok(chunks.length > 1);
+    assert.ok(chunks.every(mesh => mesh.frustumCulled && mesh.boundingSphere));
+    assert.equal(chunks.reduce((sum, mesh) => sum + mesh.count, 0), detail.userData.detailCounts.pebbles);
+    chunks.forEach(mesh => mesh.dispose());
+    chunks[0].geometry.dispose();
+    chunks[0].material.dispose();
     assert.doesNotMatch(source, /new THREE\.CircleGeometry|new THREE\.LineSegments/);
 });
 

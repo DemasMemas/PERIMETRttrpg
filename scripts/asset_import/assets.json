@@ -11,17 +11,6 @@
       "groundClearance": 0.008
     },
     {
-      "id": "art_wooden_crate",
-      "label": "Старый деревянный ящик",
-      "artStatus": "reference-only",
-      "baseType": "box",
-      "source": { "provider": "polyhaven", "id": "wooden_crate_02", "resolution": "1k" },
-      "dimensions": [0.8, 0.8, 0.7],
-      "orientation": 0,
-      "pivot": "bottom-center",
-      "groundClearance": 0.008
-    },
-    {
       "id": "art_chainlink_fence",
       "label": "Сетчатый забор",
       "baseType": "fence",

@@ -5847,6 +5847,91 @@ input[type=range]::-webkit-slider-thumb {
 .location-building-dialog button:focus-visible,
 .location-building-dialog .form-control:focus-visible { outline: 2px solid var(--username-color); }
 
+.building-editor-header {
+  grid-column: 1 / -1;
+  display: grid;
+  gap: 5px;
+  padding: 11px 13px;
+  border-radius: 8px;
+  border: 1px solid var(--panel-border);
+  background: color-mix(in srgb, var(--username-color) 9%, var(--input-bg));
+}
+.building-editor-header > strong { font-size: 1.12rem; }
+.building-editor-header > small, .building-editor-page > small,
+.building-wall-action > small, .building-work-cards button small { color: var(--text-secondary); line-height: 1.45; }
+.location-asset-library > .location-building-management { gap: 12px; }
+.building-work-cards {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+  gap: 8px;
+}
+.building-work-cards button {
+  text-align: left;
+  display: grid;
+  align-content: start;
+  gap: 4px;
+  min-height: 61px;
+  padding: 10px 12px;
+}
+.building-work-cards button small { font-size: .78rem; }
+.location-asset-inspector .building-editor-header { display: flex; align-items: center; justify-content: space-between; }
+.building-wall-action { display: flex; align-items: center; flex-wrap: wrap; gap: 7px 12px; padding: 10px 0; }
+.building-wall-action[hidden] { display: none; }
+.building-wall-action button { color: var(--text-color); border: 1px solid var(--panel-border); border-radius: 7px; padding: 8px 11px; font: inherit; cursor: pointer; }
+.building-inspector-group { padding: 9px 12px; border: 1px solid var(--panel-border); border-radius: 8px; }
+.building-inspector-group > summary { cursor: pointer; font-weight: 600; }
+.building-inspector-group > label { margin-top: 8px; }
+.location-building-shell-dialog { width: min(650px, calc(100vw - 40px)); }
+.location-new-building-form { gap: 12px; }
+.location-new-building-fields { display: block; }
+.building-section-nav { display: grid; grid-template-columns: repeat(4, minmax(0,1fr)); gap: 6px; }
+.building-section-nav button[aria-pressed="true"], .building-primary-action:not(:disabled) {
+  background: color-mix(in srgb, var(--username-color) 21%, var(--input-bg));
+  border-color: color-mix(in srgb, var(--username-color) 62%, var(--panel-border));
+}
+.building-editor-page {
+  display: grid;
+  grid-template-columns: repeat(2,minmax(0,1fr));
+  gap: 11px 12px;
+  padding: 12px;
+  border: 1px solid var(--panel-border);
+  border-radius: 8px;
+  background: var(--input-bg);
+}
+.building-editor-page > small, .building-editor-page > [data-wall-finish] { grid-column: 1 / -1; }
+.building-editor-footer { display: flex; justify-content: flex-end; gap: 8px; padding-top: 8px; border-top: 1px solid var(--panel-border); }
+.building-editor-footer button { min-height: 36px; }
+.location-new-building-form > output, .location-wall-finish-form > output { line-height: 1.4; color: var(--username-color); }
+.location-wall-decorator { width: min(348px, calc(100vw - 40px)); }
+body:has(.location-wall-decorator[open]) #panel-tools { visibility: hidden; }
+.location-wall-decorator .building-editor-header { padding: 6px 0 2px; border: 0; background: none; }
+.location-wall-finish-form { display: grid; gap: 8px; }
+.finish-options { display: grid; gap: 8px; border: 0; padding: 0; margin: 0; min-width: 0; }
+.finish-band-controls { display: grid; grid-template-columns: repeat(auto-fit, minmax(90px, 1fr)); gap: 6px; }
+.finish-band-controls input { box-sizing: border-box; width: 100%; }
+.finish-band-controls input[type="color"], .location-wall-decorator input[type="color"] { min-height: 36px; padding: 3px 5px; }
+.finish-footer { display: flex; justify-content: space-between; gap: 8px; }
+.location-wall-finish-form output:empty { display: none; }
+.wall-finish-diagram { padding: 10px; border: 1px solid var(--panel-border); border-radius: 8px; overflow: auto; }
+.wall-finish-directions { display: flex; justify-content: space-between; color: var(--text-secondary); font-size: .78rem; }
+.wall-finish-plan-row { display: grid; gap: 4px; margin: 6px 0; }
+.wall-finish-plan-strip { display: flex; gap: 3px; }
+.wall-finish-plan-strip button { flex: 1 1 0; min-width: 28px; padding: 3px; background: var(--sector-color); }
+.wall-finish-plan-strip button[aria-pressed="true"] { outline: 2px solid #f5d579; outline-offset: -2px; }
+.building-editor-wall-fields { display: grid; gap: 8px; }
+.slab-finish-grid {
+  display: grid;
+  grid-template-columns: repeat(var(--slab-columns),minmax(16px,1fr));
+  gap: 2px;
+  padding: 6px;
+  overflow: auto;
+  max-height: 190px;
+  background: var(--input-bg);
+}
+.slab-finish-grid button { min-width: 16px; aspect-ratio: 1; border-radius: 3px; padding: 0; }
+.slab-finish-grid button[aria-pressed="true"] { background: var(--username-color); border-color: var(--text-color); }
+
 /* Пошаговое создание игрового персонажа */
 .creation-modal { z-index:11000; }
 .modal-content.creation-dialog { width:min(1180px,96vw); max-width:96vw; height:min(860px,94vh); max-height:94vh; padding:0; display:grid; grid-template-columns:190px minmax(0,1fr); grid-template-rows:auto auto minmax(0,1fr); overflow:hidden; position:relative; box-shadow:0 20px 70px #0008; }

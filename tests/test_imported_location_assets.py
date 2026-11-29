@@ -23,7 +23,7 @@ def glb_json(path):
 
 
 def test_art_models_are_embedded_and_compatible():
-    for asset_id in ("art_rusty_barrel", "art_wooden_crate", "art_chainlink_fence"):
+    for asset_id in ("art_rusty_barrel", "art_chainlink_fence"):
         path = ART / f"{asset_id}.glb"
         meta = json.loads((ART / f"{asset_id}.json").read_text(encoding="utf8"))
         doc = glb_json(path)

@@ -54,7 +54,6 @@ test('весь каталог показывает игровые названи
     }
     for (const [type,visual,name,expected] of [
         ['barrel','art_rusty_barrel','Ржавая бочка PBR','Ржавая бочка'],
-        ['box','art_wooden_crate','Складской ящик 12','Старый деревянный ящик'],
         ['fence','art_chainlink_fence','Секция ограды 0','Сетчатый забор'],
         ['floor','art_dirty_earth','Грунтовая площадка 3','Грязная земля'],
         ['wall','art_worn_plaster','Северная стена дома','Северная стена дома'],
@@ -133,7 +132,7 @@ test('у всех видимых ассетов вне природы есть �
 test('artistic variants keep the existing gameplay type and stable visual id', () => {
     for (const [id, type] of [
         ['art_rusty_barrel', 'barrel'],
-        ['art_wooden_crate', 'box'],
+        ['door_entrance', 'door'], ['door_steel', 'door'], ['door_grille', 'door'], ['door_sealed', 'door'],
         ['art_chainlink_fence', 'fence'],
         ['art_worn_plaster', 'wall'],
         ['art_dirty_earth', 'floor'],

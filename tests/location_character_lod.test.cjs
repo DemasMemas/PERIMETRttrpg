@@ -106,6 +106,30 @@ test('дальний меш рисуется только основной ка�
     }
 });
 
+test('одинаковое изображение одежды занимает один слот, сохраняя разные UV', async () => {
+    const { T, rig, parts, mergeDistantAppearance } = await setup();
+    parts[0].name = 'top_test';
+    parts[1].name = 'bottom_test';
+    const texture = new T.Texture({width:4,height:4});
+    const clone = texture.clone();
+    clone.offset.x = .25;
+    parts[0].material.map = texture;
+    parts[1].material.map = clone;
+    const [lod] = mergeDistantAppearance(T,rig,1,true);
+    assert.ok(lod);
+    const n = parts[0].geometry.attributes.position.count;
+    const uv = lod.mesh.geometry.attributes.uv;
+    assert.equal(lod.mesh.material.map,texture);
+    assert.equal(lod.mesh.geometry.attributes.equipmentFinish.getZ(n),1);
+    assert.equal(uv.getX(0)+.25,uv.getX(n));
+    clone.wrapS = T.RepeatWrapping;
+    assert.equal(mergeDistantAppearance(T,rig,1,true).length,0);
+    lod.mesh.geometry.dispose();
+    lod.mesh.material.dispose();
+    texture.dispose();
+    clone.dispose();
+});
+
 test('тело, одежда и броня объединяются с исходными индексами, цветами и двумя текстурами', async () => {
     const { T, scene, rig, pack, parts, mergeDistantAppearance } = await setup();
     const source = parts[0];
@@ -160,4 +184,35 @@ test('тело, одежда и броня объединяются с исхо�
     plate.material.map = null;
     assert.equal(lod.isCurrent(), false);
     assert.ok(pack.children.every(mesh => mesh.visible));
+});
+
+test('непрозрачное снаряжение сохраняет подгонку и стороны в общем меше',async()=>{
+    const {T,rig,parts,scene,mergeDistantAppearance} = await setup();
+    const [helmet,vest] = parts;
+    helmet.name = 'gear_helmet_test';
+    vest.name = 'gear_vest_test';
+    helmet.material.side = T.DoubleSide;
+    vest.material.side = T.FrontSide;
+    const base = helmet.geometry.getAttribute('position');
+    const morph = new T.Float32BufferAttribute(new Float32Array(base.array.length),3);
+    morph.setX(0,.04);
+    helmet.geometry.morphAttributes.position = [morph];
+    helmet.geometry.morphTargetsRelative = true;
+    helmet.morphTargetDictionary = {bare_head_strap:0};
+    helmet.morphTargetInfluences = [.5];
+    scene.updateMatrixWorld(true);
+
+    const [lod] = mergeDistantAppearance(T,rig,4,true);
+    assert.equal(lod.mesh.material.side,T.DoubleSide);
+    assert.deepEqual(lod.sources,parts);
+    assert.ok(Math.abs(lod.mesh.geometry.getAttribute('position').getX(0)-base.getX(0)-.02)<1e-6);
+    const side = lod.mesh.geometry.getAttribute('equipmentFinish');
+    assert.equal(side.getW(0),T.DoubleSide);
+    assert.equal(side.getW(base.count),T.FrontSide);
+    helmet.morphTargetInfluences[0] = 1;
+    assert.equal(lod.isCurrent(),false);
+
+    helmet.material.transparent = true;
+    assert.equal(mergeDistantAppearance(T,rig,4,true).length,0);
+    lod.mesh.geometry.dispose();lod.mesh.material.dispose();
 });

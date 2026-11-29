@@ -147,9 +147,16 @@ def test_gm_can_save_location_lighting_without_regenerating_tiles(client, create
     assert stored.lighting['local_lights'][0]['azimuth'] == 45
     assert stored.lighting['dark_tiles'] == [{'x': 2, 'z': 2}]
     assert client.get(url, headers=auth_headers(gm)).get_json()['lighting'] == stored.lighting
+    light_url = f'{url}/tile-light'
+    assert client.get(f'{light_url}?x=2&z=2', headers=auth_headers(gm)).get_json() == {'level': 1.0, 'dark': False}
+    assert client.get(f'{light_url}?x=2&z=2', headers=auth_headers(player)).status_code == 403
+    assert client.get(f'{light_url}?x=7&z=2', headers=auth_headers(gm)).status_code == 400
+    no_lamp = {**lighting, 'local_lights': []}
+    assert client.put(url, headers=auth_headers(gm), json={'lighting': no_lamp}).status_code == 200
+    assert client.get(f'{light_url}?x=2&z=2', headers=auth_headers(gm)).get_json() == {'level': 0.07, 'dark': True}
     invalid = client.put(url, headers=auth_headers(gm), json={'lighting': {'mode': 'manual', 'ambient_intensity': 9}})
     assert invalid.status_code == 400
-    assert db.session.get(Location, location_id).lighting == stored.lighting
+    assert db.session.get(Location, location_id).lighting['local_lights'] == []
 
 
 def test_visual_test_scene_is_created_only_once_in_selected_lobby(client, create_user, auth_headers):

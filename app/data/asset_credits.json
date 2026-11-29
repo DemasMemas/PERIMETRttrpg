@@ -691,5 +691,137 @@
     "license_url": "https://creativecommons.org/publicdomain/zero/1.0/",
     "modifications": "Карты 1K, повтор 2 м. Карты затенения, шероховатости и металличности упакованы в общую карту. Скорректирован цвет.",
     "status": "in_use"
+  },
+  {
+    "id": "household-television-zokia",
+    "name": "Television 01 · ZOKIA",
+    "author": "Gabriel Radić",
+    "category": "3D-модель",
+    "source_url": "https://polyhaven.com/a/Television_01",
+    "license": "CC0",
+    "license_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+    "modifications": "Надписи на двух участках цветовой карты и карты свойств материала заменены на ZOKIA. Текстуры упакованы в GLB.",
+    "status": "in_use"
+  },
+  {
+    "id": "street-old-tyre",
+    "name": "Old Tyre",
+    "author": "MP",
+    "category": "3D-модель",
+    "source_url": "https://polyhaven.com/a/old_tyre",
+    "license": "CC0",
+    "license_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+    "modifications": "Облегчены геометрия и текстуры. Шина положена на грунт.",
+    "status": "in_use"
+  },
+  {
+    "id": "street-tyre-stack",
+    "name": "Old Tyre (стопка из четырёх шин)",
+    "author": "MP",
+    "category": "3D-модель",
+    "source_url": "https://polyhaven.com/a/old_tyre",
+    "license": "CC0",
+    "license_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+    "modifications": "Четыре облегчённые копии отдельной шины с небольшими смещениями. Объединены в один меш с исходным материалом.",
+    "status": "in_use"
+  },
+  {
+    "id": "street-rusty-can",
+    "name": "Can Rusted",
+    "author": "Rahul Chaudhary",
+    "category": "3D-модель",
+    "source_url": "https://polyhaven.com/a/can_rusted",
+    "license": "CC0",
+    "license_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+    "modifications": "Уменьшены геометрия и карты, подогнаны габариты. Нарисована русскоязычная этикетка с сохранением потёртостей и пятен коррозии.",
+    "status": "in_use"
+  },
+  {
+    "id": "street-metal-bin",
+    "name": "Metal Trash Can",
+    "author": "GurJas Studios",
+    "category": "3D-модель",
+    "source_url": "https://polyhaven.com/a/metal_trash_can",
+    "license": "CC0",
+    "license_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+    "modifications": "Выбран ржавый вариант с открытым верхом, облегчены геометрия и текстуры.",
+    "status": "in_use"
+  },
+  {
+    "id": "street-utility-box",
+    "name": "Utility Box 01",
+    "author": "James Ray Cock",
+    "category": "3D-модель",
+    "source_url": "https://polyhaven.com/a/utility_box_01",
+    "license": "CC0",
+    "license_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+    "modifications": "Уменьшена сетка, габариты подогнаны под настенный электрощиток. Предупреждения на текстуре переведены на русский язык.",
+    "status": "in_use"
+  },
+  {
+    "id": "street-glass-bottle",
+    "name": "Wine Bottles 01",
+    "author": "Rico Cilliers, Jurita Burger",
+    "category": "3D-модель",
+    "source_url": "https://polyhaven.com/a/wine_bottles_01",
+    "license": "CC0",
+    "license_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+    "modifications": "Выбрана одна бутылка, снята этикетка, облегчена геометрия. Добавлены карты цвета и шероховатости запылённого стекла.",
+    "status": "in_use"
+  },
+  {
+    "id": "street-crushed-bottle",
+    "name": "Low Poly Dirty Plastic Bottle · Game Ready",
+    "author": "-Arthur- (оптимизация), RoutineStudio (исходная модель)",
+    "category": "3D-модель",
+    "source_url": "https://sketchfab.com/3d-models/low-poly-dirty-plastic-bottle-game-ready-8c86a495c46c4b30b0ea42a61b417d05",
+    "license": "CC BY 4.0",
+    "license_url": "https://creativecommons.org/licenses/by/4.0/",
+    "modifications": "Карты уменьшены до 512 пикселей по длинной стороне. Бутылка уложена на бок, цвет приглушён, пластик сделан непрозрачным. Исходник RoutineStudio — https://skfb.ly/6Uzt9.",
+    "status": "in_use"
+  },
+  {
+    "id": "street-shed-corrugated",
+    "name": "Urban Shanty Town Shed Metal Rusty",
+    "author": "Quixel Megascans",
+    "category": "3D-модель",
+    "source_url": "https://www.fab.com/listings/852bf5b1-c303-4cfc-9c32-96b95c11b49c",
+    "license": "Fab Standard License",
+    "license_url": "https://www.fab.com/eula?lang=en",
+    "modifications": "Использован Low с картами 1K. Уменьшена сетка, настроена точка установки.",
+    "status": "in_use"
+  },
+  {
+    "id": "street-shed-mixed",
+    "name": "Urban Shanty Town Shed Mixed Weathered",
+    "author": "Quixel Megascans",
+    "category": "3D-модель",
+    "source_url": "https://www.fab.com/listings/86778474-6b1e-40bd-bf95-33e6f81cbd32",
+    "license": "Fab Standard License",
+    "license_url": "https://www.fab.com/eula?lang=en",
+    "modifications": "Использован Low с картами 1K. Удалён выступ позади кабины, точка установки пересчитана по оставшемуся основанию.",
+    "status": "in_use"
+  },
+  {
+    "id": "street-broken-fence",
+    "name": "Urban Shanty Town Fence Wood Modular 02",
+    "author": "Quixel Megascans",
+    "category": "3D-модель",
+    "source_url": "https://www.fab.com/listings/cb94e859-2c2f-4e64-a5d1-b76b11636131",
+    "license": "Fab Standard License",
+    "license_url": "https://www.fab.com/eula?lang=en",
+    "modifications": "Части Low собраны в одну секцию. Уменьшена сетка, карты 1K упакованы в GLB.",
+    "status": "in_use"
+  },
+  {
+    "id": "street-truck-olive",
+    "name": "Urban Australian Desolation Vehicle Metal Rusty",
+    "author": "Quixel Megascans",
+    "category": "3D-модель",
+    "source_url": "https://www.fab.com/listings/614d49ee-df24-4492-b422-266d242ab70a",
+    "license": "Fab Standard License",
+    "license_url": "https://www.fab.com/eula?lang=en",
+    "modifications": "Кабина и крылья Low перекрашены в оливковый. Форма исходной модели сохранена, текстуры встроены в GLB.",
+    "status": "in_use"
   }
 ]

@@ -44,6 +44,44 @@ test('Два подъезда, одинаковые стены квартир и
     assert.notDeepEqual(props(0),props(1));assert.notDeepEqual(props(1),props(2));
 });
 
+test('в ветхих квартирах сохраняется кухонное оборудование и место подключения сантехники',async()=>{
+    const {A}=await modules();
+    const {source,rooms,plan}=await fixture({shellOptions:{width:20,depth:14,storeys:2,basements:0,
+        condition:'worn',buildingType:'apartments',roofType:'flat'}});
+    const wallSpans=source.filter(o=>o.type==='wall').map(o=>{
+        const level=A.structureLevel(o);
+        return {level,...A.wallVisualPlan(o,source.filter(peer=>A.structureLevel(peer)===level))};
+    });
+    for(const fixture of plan.objects.filter(o=>['household_sink','household_washbasin'].includes(o.type))) {
+        const sink=A.structurePose(fixture);
+        assert.ok(wallSpans.some(({level,pose,spans})=>{
+            if(level!==A.structureLevel(fixture))return false;
+            const facing=pose.normal.x*sink.normal.x+pose.normal.z*sink.normal.z;
+            if(Math.abs(facing)<.99)return false;
+            const dx=sink.x-pose.x,dz=sink.z-pose.z;
+            const gap=(dx*pose.normal.x+dz*pose.normal.z)*facing-(sink.depth+pose.depth)/2;
+            const along=dx*pose.axis.x+dz*pose.axis.z;
+            return gap>=0&&gap<.025&&spans.some(span=>span.bottom<.25&&span.top>=sink.height
+                &&along-sink.width/2>=span.start&&along+sink.width/2<=span.end);
+        }),`${fixture.type} · ${fixture.properties.furniture_generation.room_id}`);
+    }
+    for(const room of rooms.filter(r=>/Кухня|с кухней|Санузел/.test(r.name))) {
+        const equipment=plan.objects.filter(o=>o.properties.furniture_generation.room_id===room.id);
+        const has=type=>equipment.some(o=>o.type===`household_${type}`);
+        if(!room.name.endsWith('Санузел')) {
+            for(const item of ['cooker','refrigerator','sink'])assert.ok(has(item),`${room.id}: ${item}`);
+        } else {
+            assert.ok(has('toilet'), room.id);
+            assert.ok(has('washbasin')||equipment.some(o=>o.name==='Трубы под раковину'),room.id);
+            assert.ok(has('bathtub')||has('shower')||equipment.some(o=>o.name==='Трубы под ванну'),room.id);
+        }
+    }
+    assert.ok(plan.objects.some(o=>o.type==='household_cooker'&&o.properties.wall_gas_connection));
+    for(const type of ['household_kitchen_wall_cabinet','household_bath_mat','household_dropped_towel']) {
+        assert.ok(plan.objects.some(o=>o.type===type),type);
+    }
+});
+
 test('Мебель падает при генерации руин, а пролом не служит опорой для постера',async()=>{
     const {H,I,F,A}=await modules();
     let hasFallen=false;

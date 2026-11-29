@@ -1,6 +1,36 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 
+test('Текстура скелета обновляется при движении кости и смене bind-матрицы', async () => {
+    const T = await import('../app/static/js/threeRuntime.js');
+    const {cacheCharacterSkeletonUpdate} = await import('../app/static/js/characterVariantTraversal.js');
+    const bone = new T.Bone(), skeleton = new T.Skeleton([bone]);
+    let reused = 0;
+    skeleton.computeBoneTexture();
+    cacheCharacterSkeletonUpdate(skeleton, () => reused++);
+    try {
+        skeleton.update();
+        const initialVersion = skeleton.boneTexture.version;
+        const initialPalette = skeleton.boneMatrices.slice();
+        skeleton.update();
+        assert.equal(reused, 1);
+        assert.equal(skeleton.boneTexture.version, initialVersion);
+        assert.deepEqual(skeleton.boneMatrices, initialPalette);
+        bone.position.x = 2;
+        bone.updateMatrixWorld(true);
+        skeleton.update();
+        assert.equal(skeleton.boneMatrices[12], 2);
+        assert.equal(skeleton.boneTexture.version, initialVersion + 1);
+        skeleton.boneInverses[0].makeTranslation(-1, 0, 0);
+        skeleton.update();
+        assert.equal(skeleton.boneMatrices[12], 1);
+        skeleton.boneTexture.dispose();
+        skeleton.computeBoneTexture();
+        skeleton.update();
+        assert.equal(reused, 1);
+    } finally { skeleton.dispose(); }
+});
+
 test('компактный обход сохраняет кости, активную экипировку и теневые ветки', async () => {
     const T = await import('../app/static/js/threeRuntime.js');
     const { cacheCharacterVariantTraversal, createCharacterVariantTraversal } =

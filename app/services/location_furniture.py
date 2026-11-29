@@ -13,7 +13,8 @@ FURNITURE_TYPES = {
     'household_sink', 'household_washbasin', 'household_toilet',
     'household_bathtub', 'household_wood_stove', 'household_generator',
     'household_wood_crate', 'household_cardboard_box', 'household_jerrycan',
-    'household_floor_rug', 'household_wall_rug', 'household_wall_shelf',
+    'household_floor_rug', 'household_wall_rug', 'household_wall_shelf', 'household_bath_mat',
+    'household_dropped_towel', 'household_kitchen_wall_cabinet', 'household_pipe_outlets',
     'household_old_computer', 'household_desk_lamp', 'ceiling_bulb', 'poster',
 }
 FURNITURE_TYPES.update('household_' + name for name in (

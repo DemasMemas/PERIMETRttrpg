@@ -35,6 +35,32 @@ test('маска переиспользует стандартную альфу 
     assert.equal(pass.transparencyMaskMaterials.size, 0);
 });
 
+test('стёкла с одинаковой альфой используют одну маску и сохраняют правила глубины',async()=>{
+    const T = await import('../app/static/js/threeRuntime.js');
+    const source = fs.readFileSync(path.join(__dirname,'../app/static/js/locationContactShadows.js'),'utf8');
+    const install = new Function('DoubleSide','NormalBlending',source.slice(source.indexOf('function installContactShadowMaterialCache('))
+        +'\nreturn installContactShadowMaterialCache;')(T.DoubleSide,T.NormalBlending);
+    const pass = {transparencyMaskMaterial: material=>material};
+    const release = install(pass,T.MeshBasicMaterial);
+    const a = new T.MeshStandardMaterial({transparent:true,opacity:.42,side:T.DoubleSide,forceSinglePass:true});
+    const b = a.clone();
+    b.color.setHex(0xff0000);
+    const mask = pass.transparencyMaskMaterial(a);
+    assert.ok(mask.isMeshBasicMaterial);
+    assert.equal(pass.transparencyMaskMaterial(b),mask);
+    assert.equal(mask.opacity,.42);
+    b.depthFunc = T.LessDepth;
+    assert.notEqual(pass.transparencyMaskMaterial(b),mask);
+    const texture = new T.Texture();
+    b.alphaMap = texture;
+    assert.ok(pass.transparencyMaskMaterial(b).isMeshStandardMaterial);
+    let disposals = 0;
+    mask.addEventListener('dispose',()=>disposals++);
+    release();release();
+    assert.equal(disposals,1);
+    texture.dispose();a.dispose();b.dispose();
+});
+
 test('общая маска обновляется один раз в каждом проходе и видит изменение между ними', async () => {
     const THREE = await import('../app/static/js/threeRuntime.js');
     const vendor = fs.readFileSync(path.join(__dirname, '../app/static/vendor/n8ao-1.10.1/dist/N8AO.js'), 'utf8');
@@ -50,14 +76,18 @@ test('общая маска обновляется один раз в каждо
         scene.add(pane);
     }
     const seen = [];
-    const pass = {scene, configuration: {}, depthCopyPass: {render() {},
+    const depthTexture = {};
+    const copies = [], clears = [];
+    const pass = {scene, configuration: {}, reuseTransparencyDepth:true,
+        transparencyRenderTargetDWFalse:{depthTexture}, transparencyRenderTargetDWTrue:{depthTexture},
+        depthCopyPass: {render() { copies.push('copy'); },
         material: {uniforms: {depthTexture: {}, reverseDepthBuffer: {}}}},
         transparencyMaskMaterial(material) {
             seen.push(material.opacity);
             return {opacity: material.opacity};
         }};
     const renderer = {getClearColor: color => color, getClearAlpha: () => 1, setClearColor() {},
-        setRenderTarget() {}, clear() {}, render() {
+        setRenderTarget() {}, clear(_color, depth) { clears.push(depth); }, render() {
             assert.ok(scene.children.every(mesh => mesh.material === scene.children[0].material));
             assert.equal(scene.children[0].material.opacity, source.opacity);
             source.opacity = .6;
@@ -66,6 +96,12 @@ test('общая маска обновляется один раз в каждо
     assert.deepEqual(seen, [.2, .6]);
     assert.ok(scene.children.every(mesh => mesh.material === source && mesh.visible));
     assert.equal(pass.transparencyPassMaterials.size, 0);
+    assert.equal(copies.length, 2);
+    assert.deepEqual(clears, [true, true]);
+    source.depthWrite = false;
+    render.call(pass, renderer);
+    assert.equal(copies.length, 3);
+    assert.deepEqual(clears.slice(2), [true, false]);
 });
 
 function setup() {

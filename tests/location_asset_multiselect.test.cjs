@@ -65,7 +65,7 @@ test('anchored single-axis resize preserves the opposite edge after rotation and
 
 test('camera-relative Q/E rotation uses the same 15 degree yaw for previews and saved objects', async () => {
     const transforms = fs.readFileSync(path.join(__dirname, '../app/static/js/locationAssetTransforms.js'), 'utf8');
-    const { cameraYawStepDegrees, bearingToObjectRotation, objectRotationToBearing } = await import(
+    const { cameraYawStepDegrees, bearingToObjectRotation, objectRotationToBearing, normalizedBearing } = await import(
         `data:text/javascript;base64,${Buffer.from(transforms).toString('base64')}`);
     for (const azimuth of [0, Math.PI / 4, Math.PI / 2, Math.PI]) {
         const matrix = { elements: [] };
@@ -94,8 +94,9 @@ test('camera-relative Q/E rotation uses the same 15 degree yaw for previews and 
         setLocationBrushObjectRotation(value) { context.brushObjectRotation = value; },
         syncLocationPlacementAngle() {}, updateBuildPreview() {},
     });
-    Object.assign(context, { bearingToObjectRotation, objectRotationToBearing });
+    Object.assign(context, { bearingToObjectRotation, objectRotationToBearing, normalizedBearing });
     vm.runInContext(scene.match(/^export function setLocationAssetRotation\([\s\S]*?^\}/m)[0].replace('export ', ''), context);
+    vm.runInContext(section('function saveLocationHotkeyRotation(', 'export function getLocationRotationContext('), context);
     vm.runInContext(section('export function rotateLocationPlacement(', 'export function addLocationObject('), context);
     assert.equal(context.rotateLocationPlacement(1), true);
     assert.ok(Math.abs(context.structureRotation + Math.PI / 12) < 1e-8);
@@ -111,6 +112,8 @@ test('camera-relative Q/E rotation uses the same 15 degree yaw for previews and 
     context.window.locationEditorTool = 'select';
     const selection = { kind: 'structure', id: 7 };
     context.editorSelections = [selection];
+    context.editorSelection = selection;
+    context.getSelectedEditorSource = () => null;
     let savedRotation = 0;
     const saves = [];
     context.sameEditorSelection = (a, b) => a.kind === b.kind && a.id === b.id;
@@ -124,6 +127,16 @@ test('camera-relative Q/E rotation uses the same 15 degree yaw for previews and 
     await context.editorHotkeyRotationQueue;
     assert.deepEqual(saves, [15, 30]);
     assert.ok(Math.abs(bearingToObjectRotation(savedRotation) + Math.PI / 6) < 1e-8);
+    const original = {id:7,tile_x:4,tile_y:10,properties:{rotation:-Math.PI/6,elevation:1}};
+    context.getSelectedEditorSource = () => original;
+    context.rigidLocationPropRoot = () => ({});
+    let direct;
+    context.saveLocationObjectChange = (before, after) => { direct = {before, after}; };
+    await context.saveLocationHotkeyRotation(-15);
+    assert.equal(direct.before,original);
+    assert.equal(direct.after.tile_x,original.tile_x);
+    assert.equal(direct.after.properties.elevation,1);
+    assert.ok(Math.abs(direct.after.properties.rotation + Math.PI/4) < 1e-8);
     context.editorMoveMode = true;
     assert.equal(context.rotateLocationPlacement(1), true);
     await context.editorHotkeyRotationQueue;
@@ -530,6 +543,7 @@ test('shift-click adds and removes objects without discarding the rest', () => {
     const selections = [{ kind: 'structure', id: 1 }];
     const context = createSceneContext({
         editorSelection: selections[0], editorSelections: selections,
+        houseShellDialog: null,
         pickEditorAsset: x => ({ kind: 'structure', id: x }),
         applyLocationLighting() {}, notifyEditorResize() {},
         updateEditorSelectionVisual() {}, notifyEditorSelection() {},
@@ -615,6 +629,38 @@ test('canceling placement clears the structure ghost and does not recreate a cub
     context.updateBuildPreview();
     assert.equal(adds, 0);
     assert.equal(clears, 2);
+});
+
+test('предпросмотр переноса одного объекта перемещает готовый меш', () => {
+    const selection = {kind:'structure',id:19};
+    const origin = {x:2.5,z:3.5,groundOffset:.4};
+    const mesh = {position:{y:0},userData:{editorMoveOrigin:origin}};
+    const moves = [];
+    const ghost = {children:[mesh],position:{set:(...point)=>moves.push(point)}};
+    let created = 0;
+    let context;
+    context = createSceneContext({
+        window:{locationEditMode:true,locationEditorTool:'select'},
+        scene:{add() {}}, houseDrawMode:false, editorPaste:null,
+        editorMoveMode:true, editorRotateMode:false, editorResizeMode:false,
+        hoveredTileCoords:{x:4,z:3}, editorSelection:selection,editorSelections:[selection],
+        editorMovePreviewPoint:{x:4.5,z:3.5}, buildPreviewMesh:null,buildPreviewKey:null,
+        currentLocationData:{grid_width:10,grid_height:10},
+        getSelectedEditorSource:()=>({type:'household_trash_bin'}),
+        visualAssetForLocationObject:()=>null,
+        getPrimaryLocationEditorAsset:()=>origin,
+        getTileHeight:x=>x/2,
+        createEditorGroupMovePreview(){created++;return ghost;},
+        clearBuildPreview(){context.buildPreviewMesh = null;},
+    });
+    vm.runInContext(section('function updateBuildPreview()', 'async function placeStructureAtTile('), context);
+    context.updateBuildPreview();
+    context.editorMovePreviewPoint = {x:5.25,z:3.75};
+    context.updateBuildPreview();
+    assert.equal(created,1);
+    assert.equal(context.buildPreviewMesh,ghost);
+    assert.deepEqual(moves,[[2,0,0],[2.75,0,.25]]);
+    assert.equal(mesh.position.y,2.9);
 });
 
 test('group move preserves two decor objects originally sharing a tile', async () => {
@@ -820,7 +866,7 @@ test('group ghost geometry is reused while cursor moves', () => {
         currentLocationData: { grid_width: 10, grid_height: 10 },
         clearBuildPreview() { context.buildPreviewMesh = null; context.buildPreviewKey = null; },
         createEditorGroupMovePreview() { builds++; return ghost; },
-        getSelectedLocationEditorAsset: () => ({ x: 1.5, z: 1.5 }),
+        getPrimaryLocationEditorAsset: () => ({ x: 1.5, z: 1.5 }),
         getTileHeight: (x, z) => x + z,
     });
     vm.runInContext(section('function updateBuildPreview()', 'async function placeStructureAtTile('), context);

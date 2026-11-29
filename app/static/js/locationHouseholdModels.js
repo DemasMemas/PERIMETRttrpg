@@ -156,6 +156,34 @@ function geometryFor(T,id,cache,detail='full') {
     }else if(id==='wall_shelf'){
         B(0,.92,0,1,.16,1);for(const x of [-.36,.36]){B(x,.44,-.43,.07,.88,.08,iron,2);B(x,.6,-.05,.07,.06,.9,iron,2,.5)}
         B(0,.85,-.46,1,.3,.07,edge);
+    }else if(id==='kitchen_wall_cabinet'){
+        B(0,.5,-.03,.98,1,.92,edge);
+        B(0,.94,0,1,.11,.95,wood);B(0,.06,0,1,.11,.95,wood);
+        for(const x of [-.244,.244]){
+            B(x,.50,.459,.466,.77,.047,'#948066',0);
+            B(x,.50,.484,.373,.65,.012,'#a18d70',0);
+            B(x<0?-.077:.077,.29,.514,.032,.17,.039,iron,2);
+        }
+    }else if(id==='bath_mat'){
+        B(0,.39,0,1,.68,1,'#557069',1);
+        B(0,.74,0,.91,.22,.85,'#718e86',1);
+        for(const z of [-.27,.27])B(0,.88,z,.77,.08,.03,'#a8ab8d',1);
+    }else if(id==='dropped_towel'){
+        const vertices=[], uv=[], indices=[];
+        for(let j=0;j<=6;j++)for(let i=0;i<=8;i++){
+            const u=i/8,v=j/6;
+            const x=(u-.5)*(.88+.12*Math.sin(v*10)),z=(v-.5)*(.88+.12*Math.cos(u*9));
+            const y=.27+.21*Math.sin(u*15+v*3)*Math.sin(v*Math.PI)+.16*Math.cos(v*11+u*6);
+            vertices.push(x,y,z);uv.push(u,v);
+            if(i<8&&j<6){
+                const a=j*9+i;indices.push(a,a+9,a+1,a+1,a+9,a+10);
+            }
+        }
+        const towel=new T.BufferGeometry();
+        towel.setAttribute('position',new T.Float32BufferAttribute(vertices,3));
+        towel.setAttribute('uv',new T.Float32BufferAttribute(uv,2));
+        towel.setIndex(indices);towel.computeVertexNormals();
+        add(towel,0,0,0,1,1,1,'#a99887',1);
     }else if(id==='storage_rack'){
         for(const x of [-.46,.46])for(const z of [-.43,.43])B(x,.5,z,.045,1,.055,iron,2);
         for(const y of [.06,.36,.66,.96]){B(0,y,0,.94,.035,.96,'#8b795a');B(0,y-.03,.46,.94,.06,.035,iron,2)}
@@ -171,11 +199,25 @@ function geometryFor(T,id,cache,detail='full') {
     }else if(id==='refrigerator'){
         B(0,.5,0,.96,1,.9,enamel,2);for(const [y,h]of [[.26,.47],[.76,.47]]){B(0,y,.475,.93,h,.05,'#c1bfab',2);B(-.34,y+.02,.52,.035,.19,.035,iron,2)}
         B(0,.51,.509,.94,.015,.007,edge,2);B(.3,.04,.51,.1,.05,.01,'#7c6c4f',2);
-    }else if(id==='cooker'){
+    }else if(id==='cooker'||id==='cooker_plumbed'){
         B(0,.48,0,.95,.92,.96,enamel,2);B(0,.98,0,1,.04,1,iron,2);B(0,.42,.49,.79,.51,.035,iron,2);
         B(0,.42,.515,.62,.33,.02,'#383f3a',2);B(0,.71,.53,.69,.035,.055,'#8d9187',2);
         for(const x of [-.26,.26])for(const z of [-.26,.26]){C(x,1,z,.17,.012,dark);B(x,1.009,z,.42,.012,.026,iron,2);B(x,1.009,z,.026,.012,.42,iron,2)}
         for(const x of [-.3,-.1,.1,.3])C(x,.85,.51,.035,.04,dark,2,Math.PI/2);
+        if(id==='cooker_plumbed') {
+            B(.28,1.12,-.526,.038,.34,.038,'#ac8b52',2);
+            B(.28,1.276,-.552,.04,.04,.08,'#ac8b52',2);
+            B(.28,1.116,-.5,.075,.063,.046,'#8d794e',2);
+            B(.31,1.14,-.479,.104,.019,.028,'#664e39',2);
+        }
+    }else if(id==='pipe_outlets'){
+        for (const x of [-.35,.35]) {
+            C(x,.78,.03,.095,.62,'#9a8e6c',2,Math.PI/2);
+            C(x,.78,-.37,.19,.12,iron,2,Math.PI/2);
+            C(x,.78,.36,.07,.025,dark,2,Math.PI/2);
+        }
+        C(0,.21,.02,.22,.78,'#777974',2,Math.PI/2);
+        C(0,.21,.425,.15,.022,'#252925',2,Math.PI/2);
     }else if(id==='sink'){
         // Open cabinet carcass and a countertop with a real bowl opening.
         // A solid cabinet block/top would fill the recessed basin again.
@@ -257,7 +299,9 @@ function geometryFor(T,id,cache,detail='full') {
     geo.computeBoundingBox();
     const tree=/^(oak|birch|pine)_/.test(id);
     // Одинаковая точка опоры для ствола, листьев и тени на всех уровнях детализации.
-    const box=tree&&detail!=='full'?geometryFor(T,id,cache).userData.treeSourceBounds:geo.boundingBox;
+    const box=id==='cooker_plumbed'?geometryFor(T,'cooker',cache).userData.cookerSourceBounds
+        :tree&&detail!=='full'?geometryFor(T,id,cache).userData.treeSourceBounds:geo.boundingBox;
+    if(id==='cooker')geo.userData.cookerSourceBounds=box.clone();
     if(tree&&detail==='full')geo.userData.treeSourceBounds=box.clone();
     const size=box.getSize(new T.Vector3()),center=box.getCenter(new T.Vector3());
     geo.translate(-center.x,-box.min.y,-center.z);geo.scale(1/size.x,1/size.y,1/size.z);
@@ -335,9 +379,11 @@ export function createHouseholdModel(T,asset,dimensions,color,vegetationColors) 
         const glass=material.clone();glass.map=null;glass.transparent=true;glass.opacity=.22;glass.depthWrite=false;glass.roughness=.15;
         materials=[material,glass];
     }
-    const geometry=/^(oak|birch|pine)_/.test(id)?getTreeGeometry(T,id):geometryFor(T,id,cache);
+    const tree = /^(oak|birch|pine)_/.test(id);
+    const geometry = tree ? getTreeGeometry(T, id) : geometryFor(T, id, cache);
     const mesh=new T.Mesh(geometry,materials);
     mesh.scale.set(dimensions.width,dimensions.height,dimensions.depth);
+    if (tree) mesh.locationTreeLod = getTreeGeometry(T, id, 'middle');
     mesh.userData.householdAssetId=asset.id;return mesh;
 }
 

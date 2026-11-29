@@ -19,6 +19,7 @@ export function fireLightSource(object, includeUnlit = false) {
         z: Number(object.tile_y) + 0.5 + Number(properties.offset_z || 0) + Math.cos(rotation) * forward,
         tileX: Number(object.tile_x),
         tileZ: Number(object.tile_y),
+        level: Number(properties.level) || 0,
         height: height + Number(properties.elevation || 0),
         color: '#ffb064',
         intensity: object.properties?.is_lit === true ? (['torch', 'wall_torch'].includes(object.type) ? 1.8 : 2.4) : 0,

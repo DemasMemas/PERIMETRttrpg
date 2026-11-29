@@ -17,11 +17,11 @@ const builderStart = terrainSource.indexOf('export function buildTerrainSurfaceD
 const builder = terrainSource.slice(builderStart, terrainSource.indexOf('\n}', builderStart));
 const builderBody = builder.slice(builder.indexOf(') {') + 3)
     .replace('    const width = tiles[0].length, height = tiles.length;',
-        '    const bounds = { minX:0, minZ:0, maxX:width-1, maxZ:height-1 }; const limitRelief = undefined;')
+        '    const bounds = { minX:0, minZ:0, maxX:width-1, maxZ:height-1 }; const limitRelief = undefined; const collectLod = false;')
     .replace('tileHeight(tiles, x, z)', 'getTileHeight(x, z)')
-    .replace('    return { positions, normals, uvs, indices };', '');
+    .replace('    return { positions, normals, uvs, indices, lodIndices };', '');
 const surfaceSource = functionSource('rebuildLocationTerrainSurface').replace(
-    /    const \{ positions, normals, uvs, indices \} = buildTerrainSurfaceData\([^\n]+\);/, builderBody);
+    /    const \{ positions, normals, uvs, indices, lodIndices \} = buildTerrainSurfaceData\([^;]+\);/, builderBody);
 
 // Previous flat-tile vertex loop. The rest of the real surface builder (including
 // slope copying, attributes, indices and geometry replacement) runs unchanged.
@@ -106,6 +106,7 @@ async function surfaceHarness(tiles, previous = false) {
     const run = new Function('THREE', 'terrain', 'createTerrainSurfaceHeightSampler',
         'currentLocationData', 'smoothTerrainMesh', 'initialSurface', `
         const { isSmoothTerrainTile } = terrain;
+        const prepareLocationTerrainShadowPatch = () => {};
         const localTerrainRelief = () => null;
         const updateRoofVisibility = {};
         let terrainSurfaceMesh = initialSurface;
@@ -143,7 +144,7 @@ function assertSameGeometry(actual, expected) {
 const cases = [
     ['flat 20x20', () => flatTiles(20)],
     ['flat 40x40', () => flatTiles(40)],
-    ['flat 80x80 with 32-bit indices', () => flatTiles(80)],
+    ['flat 80x80', () => flatTiles(80)],
     ['one raised tile', () => { const t = flatTiles(20); t[10][10].height = 2; return t; }],
     ...[40, 80].map(size => [`one raised tile on ${size}x${size}`, () => {
         const t = flatTiles(size); t[10][10].height = 2; return t;
@@ -186,7 +187,7 @@ for (const [name, fixture] of cases) {
         assertSameGeometry(after.mesh()?.geometry, before.mesh()?.geometry);
         const flatCount = tiles.reduce((sum, row, z) => sum + row.filter((tile, x) =>
             tile.terrain !== 'water' && !after.terrain.isSmoothTerrainTile(tiles, x, z)).length, 0);
-        assert.equal(before.counts.samples, flatCount * 125);
+        assert.equal(before.counts.samples, flatCount * 20);
         assert.deepEqual(after.counts, { samplers: 0, samples: 0 });
         assert.equal(previousGeometry.disposeCount, 1);
         if (after.mesh()) {
@@ -208,4 +209,25 @@ test('local flat heights retain existing numeric normalization and defaults', as
         before.rebuild(); after.rebuild();
         assertSameGeometry(after.mesh().geometry, before.mesh().geometry);
     }
+});
+
+test('ровная клетка без микрорельефа использует два треугольника', async () => {
+    const {terrain} = await surfaceHarness(flatTiles(1));
+    const surface = terrain.buildTerrainSurfaceData(flatTiles(1));
+    assert.equal(surface.positions.length, 4 * 3);
+    assert.equal(surface.indices.length, 2 * 3);
+    assert.deepEqual(surface.uvs, [0, 0, 1, 0, 0, 1, 1, 1]);
+});
+
+test('дальний рельеф использует те же вершины и края плоской клетки', async () => {
+    const getTerrain = new Function('fetch', terrainSource.replaceAll('export ', '')
+        + ';return {loadLocalTerrainRelief,buildTerrainSurfaceData};');
+    const pixels = fs.readFileSync(path.join(directory,'../materials/terrain/local-relief.bin'));
+    const terrain = getTerrain(async ()=>({ok:true,arrayBuffer:async()=>Uint8Array.from(pixels).buffer}));
+    assert.equal(await terrain.loadLocalTerrainRelief([]),true);
+    const surface = terrain.buildTerrainSurfaceData(flatTiles(1),null,undefined,undefined,true);
+    assert.equal(surface.indices.length,96);
+    assert.equal(surface.lodIndices.length,24);
+    assert.ok(surface.lodIndices.every(index=>index>=0 && index<surface.positions.length/3));
+    assert.deepEqual([...new Set(surface.lodIndices)].sort((a,b)=>a-b),[0,2,4,10,12,14,20,22,24]);
 });

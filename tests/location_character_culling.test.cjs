@@ -53,6 +53,36 @@ test('запас сферы сохраняет крайние позы, рюкз
     culling.dispose();
 });
 
+test('отсечение мутанта сохраняет запас на прыжок и возвращает модель для теней',async()=>{
+    const {camera,add,culling}=await setup();
+    const edge=add('edge',9,0,-10,false),outside=add('outside',30,0,-10,false);
+    edge.userData.mutantModel=outside.userData.mutantModel=true;
+    culling.draw(camera,()=>{
+        assert.equal(edge.visible,true);
+        assert.equal(outside.visible,false);
+        culling.withOriginals(()=>assert.equal(outside.visible,true));
+    });
+    assert.equal(outside.visible,true);
+    culling.dispose();
+});
+
+test('локальная карта солнца отсекает только известных существ вне её проекции',async()=>{
+    const {THREE,add,culling}=await setup();
+    const sun=new THREE.OrthographicCamera(-1,1,1,-1,.1,100);
+    sun.position.set(0,.9,10);
+    sun.lookAt(0,.9,0);
+    sun.updateMatrixWorld();
+    const frustum=new THREE.Frustum().setFromProjectionMatrix(
+        new THREE.Matrix4().multiplyMatrices(sun.projectionMatrix,sun.matrixWorldInverse));
+    const near=add('near',4,0,0), far=add('far',12,0,0);
+    near.userData.characterId='near';
+    far.userData.characterId='far';
+    assert.equal(culling.intersectsShadowPatch(near,frustum),true);
+    assert.equal(culling.intersectsShadowPatch(far,frustum),false);
+    assert.equal(far.visible,true);
+    assert.equal(culling.intersectsShadowPatch(new THREE.Group(),frustum),true);
+});
+
 test('исходная видимость восстанавливается при исключении и выходе из сцены',async()=>{
     const {camera,add,culling}=await setup();
     const outside=add('outside',30,0,-10),hidden=add('hidden',30,0,-10,true,false);

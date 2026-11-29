@@ -444,7 +444,7 @@ const roofSheetTextureMeters = 2;
 const roofSheetPitch = roofSheetTextureMeters / 7;
 const roofSheetFolds = [.025, .442, .546, .921];
 
-export function createCorrugatedRoofGeometry(THREE, panels, {section, width, height, depth, profile, patternMeters}) {
+export function createCorrugatedRoofGeometry(THREE, panels, {section, width, height, depth, profile, patternMeters, flatProfile = false}) {
     const [originX, originZ] = section?.origin || [0, 0];
     const native = section?.nativeSize;
     const scaleX = native ? width / native.width : 1;
@@ -457,18 +457,27 @@ export function createCorrugatedRoofGeometry(THREE, panels, {section, width, hei
     const pitch = samples ? textureMeters : roofSheetPitch;
     const steps = samples ? samples.map((_, index) => index / samples.length) : roofSheetFolds;
     const base = section ? section.base + section.level * 2.4 : profileHeight + thickness - height;
-    const positions = [], uvs = [], colors = [];
+    const positions = [], uvs = [], colors = [], waveOffsets = [];
     const triangle = (a, b, c, shade) => {
-        for (const [x, y, z, u, v] of [a, b, c]) {
+        for (const [x, y, z, u, v, wave] of [a, b, c]) {
             positions.push(x, y, z);
             uvs.push(u, v);
             colors.push(shade, shade, shade);
+            waveOffsets.push(wave);
         }
     };
+    const alongXFor = body => ['east', 'west'].includes(section?.bodies[body]?.direction);
+    const edgeKey = (a, b, body) => [alongXFor(body), ...[a, b].map(p => p.map(v => Math.round(v * 1e6)).join(',')).sort()].join(':');
+    const edgeCounts = new Map();
+    for (const {points, body} of panels) {
+        for (let i = 0; i < points.length; i++) {
+            const key = edgeKey(points[i], points[(i + 1) % points.length], body);
+            edgeCounts.set(key, (edgeCounts.get(key) || 0) + 1);
+        }
+    }
 
     for (const {points, plane, body} of panels) {
-        const direction = section?.bodies[body]?.direction;
-        const alongX = direction === 'east' || direction === 'west';
+        const alongX = alongXFor(body);
         const pitchScale = alongX ? scaleZ : scaleX;
         const across = (x, z) => (alongX ? -z : x) * pitchScale;
         const slopeScale = alongX ? Math.hypot(scaleX, plane[0] * scaleY) : Math.hypot(scaleZ, plane[1] * scaleY);
@@ -479,7 +488,7 @@ export function createCorrugatedRoofGeometry(THREE, panels, {section, width, hei
         const uValues = polygon.map(([x, z]) => across(x, z) + originU);
         const minU = Math.min(...uValues), maxU = Math.max(...uValues);
         const folds = [minU];
-        for (let wave = Math.floor(minU / pitch); wave * pitch < maxU; wave++) {
+        for (let wave = Math.floor(minU / pitch); !flatProfile && wave * pitch < maxU; wave++) {
             for (const fold of steps) {
                 const u = (wave + fold) * pitch;
                 if (u > minU + EPS && u < maxU - EPS) folds.push(u);
@@ -504,9 +513,9 @@ export function createCorrugatedRoofGeometry(THREE, panels, {section, width, hei
                     (1 + low - phase) / (1 + low - fall)));
             }
             const drop = fragment ? Math.max(0, fragment.hinge - fragment.di * x - fragment.dj * z) * fragment.dropPerMeter : 0;
-            const y = (value(plane, x + originX, z + originZ) - base - drop) * scaleY
-                + profileHeight * waveHeight + (underside ? 0 : thickness);
-            return [x * scaleX, y, z * scaleZ, u / textureMeters, (along(x, z) + originV) / textureMeters];
+            const wave = flatProfile ? 0 : profileHeight * waveHeight;
+            const y = (value(plane, x + originX, z + originZ) - base - drop) * scaleY + wave + (underside ? 0 : thickness);
+            return [x * scaleX, y, z * scaleZ, u / textureMeters, (along(x, z) + originV) / textureMeters, wave];
         };
         const duX = across(1, 0), duZ = across(0, 1);
         // Полосы сходятся по общей фазе. Торцы добавляются только по контуру листа.
@@ -521,15 +530,16 @@ export function createCorrugatedRoofGeometry(THREE, panels, {section, width, hei
             }
         }
         for (let i = 0; i < polygon.length; i++) {
+            if (edgeCounts.get(edgeKey(points[i], points[(i + 1) % points.length], body)) > 1) continue;
             const a = polygon[i], b = polygon[(i + 1) % polygon.length];
             const distance = Math.hypot((b[0] - a[0]) * scaleX, (b[1] - a[1]) * scaleZ);
             const spanU = uValues[(i + 1) % polygon.length] - uValues[i];
             const cuts = Math.abs(spanU) < EPS ? [0, 1] :
                 [0, ...folds.map(u => (u - uValues[i]) / spanU).filter(t => t > EPS && t < 1 - EPS), 1].sort((a, b) => a - b);
             const rim = (t, underside) => {
-                const [x, y, z] = vertex([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t], underside);
+                const [x, y, z, , , wave] = vertex([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t], underside);
                 // Для среза берём узкую полосу текстуры с плоской стороны ребра.
-                return [x, y, z, .12 + (underside ? 0 : thickness / textureMeters), distance * t / textureMeters];
+                return [x, y, z, .12 + (underside ? 0 : thickness / textureMeters), distance * t / textureMeters, wave];
             };
             for (let j = 1; j < cuts.length; j++) {
                 const a0 = rim(cuts[j - 1], false), a1 = rim(cuts[j], false);
@@ -545,6 +555,7 @@ export function createCorrugatedRoofGeometry(THREE, panels, {section, width, hei
     geometry.setAttribute('uv', uv);
     geometry.setAttribute('uv2', uv.clone());
     geometry.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+    geometry.setAttribute('roofWaveOffset', new THREE.Float32BufferAttribute(waveOffsets, 1));
     geometry.computeVertexNormals();
     return geometry;
 }

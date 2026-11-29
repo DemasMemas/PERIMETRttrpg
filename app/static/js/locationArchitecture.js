@@ -84,7 +84,7 @@ export function storeyPlan({ buildingId, sourceLevel, targetLevel, mode = 'copy'
 }
 
 export const surfaceHasBreach = object => object?.properties?.surface_state === 'breached';
-export const surfaceBreachVariant = object => object?.properties?.surface_breach_variant ?? object?.id;
+export const surfaceBreachVariant = object => object?.properties?.surface_breach_variant ?? Math.abs(Number(object?.id) || 0) % 4;
 
 // Нормированные сечения проёма. Те же точки используются в location_navigation.py.
 const slabFracture = [
@@ -93,11 +93,20 @@ const slabFracture = [
     [.12, -.34, .19], [.21, -.22, .27], [.29, -.25, .18],
     [.35, -.12, .09], [.38, .015, .015],
 ];
+const slabFractures = [slabFracture,
+    [[-.43,-.02,-.02],[-.34,-.17,.10],[-.20,-.15,.21],[-.06,-.22,.13],[.04,-.18,.20],
+        [.17,-.14,.11],[.29,-.18,.08],[.42,-.05,-.05]],
+    [[-.28,.09,.09],[-.24,-.24,.21],[-.20,-.35,.32],[-.08,-.31,.41],[.01,-.27,.34],
+        [.15,-.19,.28],[.26,-.13,.16],[.34,-.05,-.05]],
+    [[-.41,-.14,-.14],[-.36,-.31,.02],[-.24,-.36,.08],[-.19,-.25,.19],[-.03,-.32,.20],
+        [.08,-.20,.30],[.15,-.24,.23],[.28,-.08,.30],[.36,.15,.15]],
+];
 
 function slabFractureProfile(width, depth, id) {
     const variant = Math.abs(Number(id) || 0) % 4;
+    const outline = slabFractures[Math.floor(Math.abs(Number(id) || 0) / 4) % slabFractures.length];
     const mirrored = variant >= 2;
-    const entries = mirrored ? [...slabFracture].reverse() : slabFracture;
+    const entries = mirrored ? [...outline].reverse() : outline;
     return entries.map(([x, low, high]) => [
         (mirrored ? -x : x) * width,
         (variant % 2 ? -high : low) * depth,
@@ -217,11 +226,50 @@ export function floorBreachSize(floor, pose) {
     return [pose.width*scale,pose.depth*scale];
 }
 
+export function protectGeneratedFloorSupports(objects) {
+    const repaired = new Set();
+    const mark = (level, x, z) => `${level}:${x.toFixed(3)}:${z.toFixed(3)}`;
+    const walls = objects.filter(object => ['wall', 'door'].includes(object.type) && !surfaceHasBreach(object))
+        .map(object => ({object, pose:structurePose(object)}));
+    for (const floor of objects) {
+        if (floor.type !== 'floor' || !floor.properties?.building_generation || !surfaceHasBreach(floor)) continue;
+        const level = structureLevel(floor), p = structurePose(floor);
+        const [width, depth] = floorBreachSize(floor, p);
+        const outline = slabBreachOutline(width, depth, surfaceBreachVariant(floor));
+        const minX = Math.min(...outline.map(([x])=>x)), maxX = Math.max(...outline.map(([x])=>x));
+        const minZ = Math.min(...outline.map(([,z])=>z)), maxZ = Math.max(...outline.map(([,z])=>z));
+        const x = p.x + (minX+maxX)/2*p.axis.x + (minZ+maxZ)/2*p.normal.x;
+        const z = p.z + (minX+maxX)/2*p.axis.z + (minZ+maxZ)/2*p.normal.z;
+        const underWall = walls.some(({object,pose})=>structureLevel(object)===level &&
+            structureBuildingId(object)===structureBuildingId(floor) &&
+            [p.axis,p.normal,pose.axis,pose.normal].every(axis=>{
+                const project = q => Math.abs(axis.x*q.x + axis.z*q.z);
+                const radius = project(p.axis)*(maxX-minX)/2 + project(p.normal)*(maxZ-minZ)/2
+                    + project(pose.axis)*pose.width/2 + project(pose.normal)*pose.depth/2;
+                return project({x:pose.x-x,z:pose.z-z}) < radius+.04;
+            }));
+        if (!underWall) continue;
+        delete floor.properties.surface_state;
+        delete floor.properties.surface_breach_variant;
+        delete floor.properties.surface_breach_scale;
+        repaired.add(mark(level,p.x,p.z));
+    }
+    return objects.filter(object=>{
+        if (object.properties?.follows_slab_breach) {
+            const p=structurePose(object);
+            return !repaired.has(mark(structureLevel(object),p.x,p.z));
+        }
+        const source=object.properties?.structural_debris;
+        return source?.source!=='floor'||!repaired.has(mark(source.source_level,source.source_x,source.source_z));
+    });
+}
+
 export function floorSlabParts(floor, objects, p = floorVisualPose(floor, objects)) {
     let parts = [{x:0,z:0,width:p.width,depth:p.depth}];
     for (const stair of objects || []) {
         if (!(['stairs','ladder'].includes(stair.type) && structureLevel(stair) + 1 === structureLevel(floor)
-            || ['hatch','floor_opening'].includes(stair.type) && structureLevel(stair) === structureLevel(floor))
+            || ['hatch','floor_opening'].includes(stair.type) && !stair.properties?.follows_slab_breach
+                && structureLevel(stair) === structureLevel(floor))
             || structureBuildingId(stair) !== structureBuildingId(floor)) continue;
         const s = structurePose(stair), corners = [];
         for (const a of [-1,1]) for (const b of [-1,1]) {
@@ -530,13 +578,17 @@ export function doorTrimLayout(width, height, frame, jamb = 0.09) {
     const openingHeight = frame.inWall ? Math.min(height, frame.bottom + frame.height) : height;
     const baseY = frame.inWall ? Math.max(0, frame.bottom) : 0;
     const inset = frame.inWall ? 0.006 : 0;
+    const lintelY = frame.inWall ? openingHeight - 0.06 - inset : frame.bottom + frame.height - 0.06;
+    const postBottom = frame.inWall ? baseY : frame.bottom;
+    // Верхние торцы стоек примыкают к перемычке, чтобы лицевые грани не накладывались.
+    const postHeight = Math.max(0.01, lintelY - 0.06 - postBottom);
     return {
         baseY,
         postX: frame.inWall ? width / 2 - jamb / 2 - inset : width / 2 + jamb / 2,
-        postHeight: frame.inWall ? openingHeight - baseY : frame.height,
-        postY: frame.inWall ? (baseY + openingHeight) / 2 : frame.bottom + frame.height / 2,
-        lintelWidth: frame.inWall ? width : width + 2 * jamb,
-        lintelY: frame.inWall ? openingHeight - 0.06 - inset : frame.bottom + frame.height - 0.06,
+        postHeight,
+        postY: postBottom + postHeight / 2,
+        lintelWidth: frame.inWall ? width - 2 * inset : width + 2 * jamb,
+        lintelY,
         pivotX: frame.inWall ? -width / 2 + jamb + 0.01 : -width / 2,
         panelWidth: frame.inWall ? Math.max(0.05, width - 2 * jamb - 0.02) : width,
         panelHeight: frame.inWall ? Math.max(0.05, openingHeight - baseY - 0.13) : height,
@@ -577,30 +629,147 @@ function intersection(a, b) {
     };
 }
 
+export function wallFinishSectors(wall, objects) {
+    const pose=structurePose(wall),level=structureLevel(wall);
+    const breaks=new Set([0,1]);
+    for(const other of objects) {
+        if(other===wall||other.type!=='wall'||structureLevel(other)!==level)continue;
+        const otherPose=structurePose(other), crossing=intersection(pose,otherPose);
+        if (!crossing||Math.abs(crossing.onB)>otherPose.width/2+pose.depth/2
+            ||Math.abs(crossing.onA)>=pose.width/2-.04) continue;
+        breaks.add(Math.round((crossing.onA/pose.width+.5)*1e5)/1e5);
+    }
+    const limits=[...breaks].sort((a,b)=>a-b);
+    return limits.slice(1).map((to,index)=>({from:limits[index],to}));
+}
+
 function wallTakesOuterCorner(wall, other, a, b) {
+    const exterior = Boolean(wall.properties?.exterior_wall);
+    if (exterior !== Boolean(other.properties?.exterior_wall)) return exterior;
     const horizontalDifference = Math.abs(a.axis.x) - Math.abs(b.axis.x);
     if (Math.abs(horizontalDifference) > 0.1) return horizontalDifference > 0;
     return String(wall.id ?? '') < String(other.id ?? '');
+}
+
+// Смещение перегородки от границы клетки оставляет до 20 см за осью соседней стены.
+const GENERATED_WALL_END_TOLERANCE = .23;
+
+function generatedWallEndsAt(wall, pose, along, neighbours) {
+    const side = Math.sign(along);
+    const end = pose.width / 2;
+    if (Math.abs(end - Math.abs(along)) > GENERATED_WALL_END_TOLERANCE) return false;
+    const elevation = Number(wall.properties?.elevation) || 0;
+    // Если за стыком есть ещё одно примыкание, этот отрезок соединяет обе стены.
+    return !neighbours.some(({other, pose: next}) => {
+        if (other === wall || !other.properties?.layout_generation
+            || Math.abs((Number(other.properties.elevation) || 0) - elevation) > .02) return false;
+        const crossing = intersection(pose, next);
+        if (!crossing || Math.abs(pose.axis.x * next.normal.x + pose.axis.z * next.normal.z) < .999) return false;
+        const distance = crossing.onA * side;
+        return distance > Math.abs(along) + .025 && Math.abs(end - distance) <= GENERATED_WALL_END_TOLERANCE
+            && Math.abs(crossing.onB) <= next.width / 2 + .02;
+    });
 }
 
 export function wallVisualPlan(wall, objects) {
     const pose = structurePose(wall);
     let start = -pose.width / 2;
     let end = pose.width / 2;
-    for (const other of objects || []) {
-        if (other === wall || other?.type !== 'wall' || !sameBuildingLevel(wall, other)
-            || (wall.id != null && other.id === wall.id)) continue;
-        const otherPose = structurePose(other);
+    const neighbours=(objects||[]).filter(other=>other!==wall&&other?.type==='wall'&&sameBuildingLevel(wall,other)
+        &&(wall.id==null||other.id!==wall.id)).map(other=>({other,pose:structurePose(other)}));
+    const continued=[false,false];
+    for(const {pose:otherPose} of neighbours) {
+        const dx=otherPose.x-pose.x,dz=otherPose.z-pose.z;
+        if(Math.abs(pose.axis.x*otherPose.axis.x+pose.axis.z*otherPose.axis.z)<.999
+            ||Math.abs(dx*pose.normal.x+dz*pose.normal.z)>.02)continue;
+        const along=dx*pose.axis.x+dz*pose.axis.z;
+        if(Math.abs(Math.abs(along)-(pose.width+otherPose.width)/2)<.04)continued[along>0?1:0]=true;
+    }
+    const joined=continued.slice();
+    for (const {other,pose:otherPose} of neighbours) {
         const meeting = intersection(pose, otherPose);
-        if (!meeting || Math.abs(Math.abs(meeting.onA) - pose.width / 2) > 0.7
-            || Math.abs(Math.abs(meeting.onB) - otherPose.width / 2) > 0.7) continue;
+        if (!meeting || Math.abs(Math.abs(meeting.onA) - pose.width / 2) > 0.7) continue;
         const sign = meeting.onA >= 0 ? 1 : -1;
+        const side = sign > 0 ? 1 : 0;
+        const reachesSide = Math.abs(meeting.onB) <= otherPose.width / 2 + .02;
+        const transverse = Math.abs(pose.axis.x*otherPose.normal.x + pose.axis.z*otherPose.normal.z);
+        // У несущего пролёта может остаться короткий участок стены за точкой примыкания.
+        // Пока он перекрывает толщину перегородки, это Т-стык, а не угол.
+        const generatedCorner = wall.properties?.layout_generation && other.properties?.layout_generation && transverse > .999;
+        const atOtherEnd = generatedCorner
+            ? generatedWallEndsAt(other, otherPose, meeting.onB, neighbours)
+            : otherPose.width / 2 - Math.abs(meeting.onB) < pose.depth / (2 * transverse) + .02;
+        const atThisEnd = generatedCorner
+            ? generatedWallEndsAt(wall, pose, meeting.onA, neighbours)
+            : pose.width / 2 - Math.abs(meeting.onA) < otherPose.depth / (2 * transverse) + .02;
+        const endsAtContinuedWall = atOtherEnd && neighbours.some(({pose:nextPose}) => {
+            if (nextPose===otherPose || Math.abs(otherPose.axis.x*nextPose.axis.x+otherPose.axis.z*nextPose.axis.z)<.999) return false;
+            const dx=nextPose.x-otherPose.x,dz=nextPose.z-otherPose.z;
+            const along=dx*otherPose.axis.x+dz*otherPose.axis.z;
+            return along*meeting.onB>0 && Math.abs(dx*otherPose.normal.x+dz*otherPose.normal.z)<.02
+                && Math.abs(Math.abs(along)-(otherPose.width+nextPose.width)/2)<.04;
+        });
+        if (reachesSide && (!atOtherEnd || endsAtContinuedWall)) {
+            if (generatedCorner && !atThisEnd) continue;
+            if (continued[side] && endsAtContinuedWall && wallTakesOuterCorner(wall, other, pose, otherPose)) continue;
+            const rise = (Number(other.properties?.elevation) || 0) - (Number(wall.properties?.elevation) || 0);
+            if (rise > .02 || otherPose.height + rise < pose.height - .02 || surfaceHasBreach(other)
+                || other.properties?.structural_damage) continue;
+            const openingAtJoint = (objects || []).some(item => {
+                if (!['door','window'].includes(item?.type)) return false;
+                const opening = doorOnWall(item, other);
+                return opening && Math.abs(opening.along - meeting.onB) < (opening.width + pose.depth / transverse) / 2;
+            });
+            if (openingAtJoint) continue;
+            // Торец перегородки входит на пару миллиметров в основную стену, не доходя до её видимой стороны.
+            const adjusted = meeting.onA-sign*(otherPose.depth/2-.002)/transverse;
+            const generatedJoint = wall.properties?.layout_generation && !joined[side];
+            const joinGap = generatedJoint ? .23 : .025;
+            if(sign>0 ? end>=adjusted-joinGap : start<=adjusted+joinGap) {
+                joined[side]=true;
+                if (sign > 0) end = generatedJoint ? adjusted : Math.min(end, adjusted);
+                else start = generatedJoint ? adjusted : Math.max(start, adjusted);
+            }
+            continue;
+        }
+        if (!atOtherEnd || !atThisEnd) continue;
+        joined[sign>0?1:0]=true;
+        if(continued[sign>0?1:0])continue;
         const outer = wallTakesOuterCorner(wall, other, pose, otherPose);
         const adjusted = meeting.onA + sign * (outer ? otherPose.depth / 2 : -otherPose.depth / 2);
         if (sign > 0) end = Math.min(end + 0.7, adjusted);
         else start = Math.max(start - 0.7, adjusted);
     }
     if (end - start < 0.1) { start = -pose.width / 2; end = pose.width / 2; }
+    const hiddenSpans=[];
+    // Целая стена имеет приоритет в объёме пересечения с обломками.
+    if (surfaceHasBreach(wall) || wall.properties?.structural_damage) {
+        for (const {other,pose:otherPose} of neighbours) {
+            if (surfaceHasBreach(other) || other.properties?.structural_damage
+                || otherPose.height+.02<pose.height
+                || Math.abs((Number(other.properties?.elevation)||0)-(Number(wall.properties?.elevation)||0))>.02) continue;
+            const crossing=intersection(pose,otherPose);
+            if(crossing){
+                const transverse=Math.abs(pose.axis.x*otherPose.normal.x+pose.axis.z*otherPose.normal.z);
+                if(Math.abs(crossing.onB)+pose.depth/(2*transverse)>otherPose.width/2+.001) continue;
+                const hasOpening=(objects||[]).some(item=>{
+                    if(!['window','door'].includes(item?.type))return false;
+                    const opening=doorOnWall(item,other);
+                    return opening&&Math.abs(opening.along-crossing.onB)<opening.width/2+pose.depth/(2*transverse);
+                });
+                if(!hasOpening){
+                    const reach=(otherPose.depth/2-.0002)/transverse;
+                    hiddenSpans.push([crossing.onA-reach,crossing.onA+reach]);
+                }
+                continue;
+            }
+            if (Math.abs(pose.axis.x*otherPose.axis.x+pose.axis.z*otherPose.axis.z)<.999
+                || Math.abs((otherPose.x-pose.x)*pose.normal.x+(otherPose.z-pose.z)*pose.normal.z)>.02
+                || otherPose.depth+.025<pose.depth) continue;
+            const along=(otherPose.x-pose.x)*pose.axis.x+(otherPose.z-pose.z)*pose.axis.z;
+            hiddenSpans.push([along-otherPose.width/2,along+otherPose.width/2]);
+        }
+    }
     const openings = (objects || []).filter(item => ['door', 'window'].includes(item?.type))
         .map(door => doorOnWall(door, wall))
         .filter(Boolean)
@@ -621,5 +790,9 @@ export function wallVisualPlan(wall, objects) {
         cursor = Math.max(cursor, opening.end);
     }
     if (cursor < end - 0.01) spans.push({ start: cursor, end, bottom: 0, top: pose.height });
-    return { pose, spans, openings };
+    const visible = hiddenSpans.reduce((parts,[first,last])=>parts.flatMap(span=>{
+        if (first>=span.end || last<=span.start) return [span];
+        return [{...span,end:first},{...span,start:last}].filter(piece=>piece.end-piece.start>.001);
+    }),spans);
+    return { pose, spans:visible, openings, joined };
 }

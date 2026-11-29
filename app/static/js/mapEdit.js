@@ -286,7 +286,7 @@ export function selectWorldEditorTool(tool, { autoExpand = true } = {}) {
     if (window.getWorldEditorHistoryState?.().kind==='brush') window.cancelWorldBrushStroke?.();
     const previousTool = window.worldEditorTool;
     if(tool!=='select')window.cancelWorldClipboard?.();
-    if(previousTool==='sculpt'&&tool!=='sculpt')updateWorldSculptHighlight(null);
+    if (previousTool !== tool) updateWorldSculptHighlight(null);
     if(tool!=='objects')window.cancelWorldRoadRoute?.();
     if(tool!=='objects')window.cancelWorldFenceLine?.();
     window.cancelCommonMapTool?.();

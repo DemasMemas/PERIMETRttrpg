@@ -1,6 +1,6 @@
 // В масках прозрачности не нужны ветки, которые N8AO всё равно скрывает.
 // Сохраняем иерархию и оригинальные объекты: слои, renderOrder и матрицы не меняются.
-export function installContactShadowMaskGraph(pass, colorRenderList = null) {
+export function installContactShadowMaskGraph(pass, colorRenderList = null, colorLights = null) {
     let owner = pass;
     const original = owner?.renderTransparency;
     if (typeof original !== 'function') return () => {};
@@ -48,10 +48,17 @@ export function installContactShadowMaskGraph(pass, colorRenderList = null) {
                 // Запоминаем объекты до того, как проход маски перезапишет список.
                 for (const items of [renderList.transparent, renderList.transmissive]) {
                     for (const { object } of items) {
-                        if (object.material?.transparent && !object.userData?.treatAsOpaque) mark(object);
+                        if (object.userData?.cannotReceiveAO
+                            || object.material?.transparent && !object.userData?.treatAsOpaque) mark(object);
                     }
                 }
-                scene.traverseVisible(collectDrawn);
+                const lights = colorLights?.();
+                if (lights && renderList.opaque) {
+                    for (const light of lights) mark(light);
+                    for (const {object} of renderList.opaque) {
+                        if (object.userData?.cannotReceiveAO) mark(object);
+                    }
+                } else scene.traverseVisible(collectDrawn);
             } else scene.traverseVisible(collect);
             for (const node of needed) {
                 const children = node.children;

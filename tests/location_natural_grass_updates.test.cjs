@@ -78,11 +78,12 @@ class Mesh extends Object3D {
 class InstancedMesh extends Mesh {
     constructor(geometry, material, count) {
         super(geometry, material); this.count = count; this.disposals = 0;
-        this.instanceMatrix = { array: new Float32Array(count * 16) };
+        this.instanceMatrix = { count, array: new Float32Array(count * 16) };
         this.instanceColor = { array: new Float32Array(count * 3) };
     }
     setMatrixAt(index, matrix) { this.instanceMatrix.array.set(matrix, index * 16); }
     setColorAt(index, color) { this.instanceColor.array.set([color.r, color.g, color.b], index * 3); }
+    computeBoundingSphere() {}
     dispose() { this.disposals++; }
 }
 const THREE = { Object3D, Group: Object3D, Mesh, InstancedMesh, Color,
@@ -94,17 +95,88 @@ const tilesFor = size => Array.from({ length: size }, () => Array.from({ length:
     ({ terrain: 'grass', height: 1 })));
 const meshes = h => h.context.grassDetailGroup.children.filter(mesh => mesh.userData.naturalGrassKind);
 
+test('крупный дальний участок сохраняет экземпляры и освобождает только собственные буферы',async()=>{
+    const T = await import('../app/static/js/threeRuntime.js');
+    const grass = await import('../app/static/js/locationNaturalGrass.js');
+    const group = new T.Group();
+    group.userData.detailCounts = {tufts:0};
+    const geometry = new T.BoxGeometry(.2,.5,.2), variant = geometry.clone(), material = new T.MeshStandardMaterial();
+    geometry.computeBoundingBox();variant.computeBoundingBox();
+    const assets = {low:{geometry,material,lod:[variant,variant],bottom:-.25,scale:1,spread:1}};
+    const point = (x,z)=>({x,z,kind:'low',size:1,width:1,depth:1,lean:0,turn:0,tone:.5});
+    grass.addNaturalGrassInstances(T,group,{plants:[point(1,1),point(13,1),point(25,1),point(25,13)]},assets,()=>0);
+    const sources = [...group.children];
+    group.updateMatrixWorld(true);
+    const camera = new T.PerspectiveCamera(50,1.5,.1,300);
+    camera.position.set(16,95,30);camera.lookAt(16,0,10);camera.updateMatrixWorld();
+    grass.updateNaturalGrassLod(group,camera,720,true);
+    let aggregate;
+    grass.withNaturalGrassDrawBatches(T,group,camera,()=>{
+        aggregate = group.children.find(mesh=>mesh.userData.naturalGrassDrawKind && mesh.visible);
+        assert.equal(aggregate.count,sources.length);
+        assert.ok(sources.every(mesh=>!mesh.visible));
+        assert.deepEqual([0,1,2,3].map(i=>aggregate.instanceMatrix.array[16*i+12]),[1,13,25,25]);
+        assert.equal(aggregate.material,sources[0].material);
+        assert.equal(aggregate.geometry,sources[0].geometry);
+    });
+    assert.ok(sources.every(mesh=>mesh.visible));
+    sources[0].visible = false;
+    grass.withNaturalGrassDrawBatches(T,group,camera,()=>assert.ok(!aggregate.visible && sources[1].visible));
+    let aggregateFreed = 0, sourceFreed = 0;
+    aggregate.addEventListener('dispose',()=>aggregateFreed++);
+    aggregate.geometry.addEventListener('dispose',()=>sourceFreed++);
+    grass.addNaturalGrassInstances(T,group,{plants:[point(61,1)]},assets,()=>0);
+    assert.equal(aggregateFreed,1);
+    assert.equal(sourceFreed,0);
+    grass.disposeNaturalGrassInstances(group);
+    geometry.dispose();variant.dispose();material.dispose();
+});
+
+test('перенос предмета сохраняет буфер травы в изменившемся участке',async()=>{
+    const T = await import('../app/static/js/threeRuntime.js');
+    const grass = await import('../app/static/js/locationNaturalGrass.js');
+    const group = new T.Group();
+    group.userData.detailCounts = {tufts:0};
+    const geometry = new T.BoxGeometry(.2,.5,.2), material = new T.MeshStandardMaterial();
+    geometry.computeBoundingBox();
+    const assets = {low:{geometry,material,bottom:-.25,scale:1,spread:1}};
+    const tiles = tilesFor(20);
+    const oldCover = () => false;
+    const newCover = (x,z) => x >= 3 && x < 4 && z >= 3 && z < 4;
+    grass.addNaturalGrassInstances(T,group,grass.naturalGrassPlacements(tiles,oldCover),assets,()=>0);
+    const old = group.userData.naturalGrassChunks.get('0,0').meshes[0];
+    const matrices = old.instanceMatrix, count = old.count;
+    const updated = grass.updateNaturalGrassInstances(T,group,tiles,assets,()=>0,newCover,[{x:3,z:3}],true);
+    assert.ok(updated.meshes.includes(old));
+    assert.equal(old.instanceMatrix,matrices);
+    assert.ok(old.count < count);
+    const expected = new T.Group();
+    expected.userData.detailCounts = {tufts:0};
+    grass.addNaturalGrassInstances(T,expected,grass.naturalGrassPlacements(tiles,newCover),assets,()=>0);
+    const reference = expected.userData.naturalGrassChunks.get('0,0').meshes[0];
+    assert.equal(old.count,reference.count);
+    assert.deepEqual(matrices.array.slice(0,old.count*16),reference.instanceMatrix.array.slice(0,old.count*16));
+    grass.disposeNaturalGrassInstances(group);
+    grass.disposeNaturalGrassInstances(expected);
+    geometry.dispose();
+    material.dispose();
+});
+
 async function harness(tiles, objects = [], kinds = ['low']) {
-    const [grass, terrain, detail, architecture, water] = await Promise.all([
+    const [grass, terrain, detail, architecture, water, variants, catalog, dimensions] = await Promise.all([
         import(moduleUrl('locationNaturalGrass.js')), import(moduleUrl('locationTerrain.js')),
         import(moduleUrl('locationGrassDetail.js')), import(moduleUrl('locationArchitecture.js')),
         import(moduleUrl('waterProfiles.js')),
+        import(moduleUrl('locationAssetVariants.js')), import(moduleUrl('locationAssetCatalog.js')),
+        import(moduleUrl('locationAssetDimensions.js')),
     ]);
     const assets = Object.fromEntries(kinds.map(kind => {
         const geometry = new Geometry(); geometry.index = { count: 160 * 3 };
         return [kind, { geometry, material: new Material(), bottom: -0.2, scale: 0.1, spread: 0.3 }];
     }));
-    const context = vm.createContext({ radiationOverlay:null, window:{dispatchEvent(){}},Event:class{},THREE, ...grass, ...terrain, ...detail, ...architecture,
+    const context = vm.createContext({ radiationOverlay:null, locationFrameDiagnostics:null,
+        window:{dispatchEvent(){}},Event:class{},THREE, ...grass, ...terrain, ...detail, ...architecture,
+        ...variants, ...catalog, ...dimensions,
         currentLocationData: { tiles_data: tiles, objects, grid_width: tiles[0].length, grid_height: tiles.length },
         scene: new Object3D(),
         grassDetailGroup: null, naturalGrassBuild: null, naturalGrassAssets: assets,
@@ -132,7 +204,7 @@ async function harness(tiles, objects = [], kinds = ['low']) {
     });
     for (const name of ['disposeObject', 'rebuildGrassDetailMesh', 'queueTerrainRefresh', 'flushPendingTerrainRefresh',
         'getTileHeight', 'terrainEditTouchesLight', 'terrainEditTouchesRoof', 'terrainEditTouchesWater',
-        'applyLocationTilesUpdate']) {
+        'applyLocationTilesUpdate', 'solidGrassProp', 'grassPropPose']) {
         vm.runInContext(functionSource(name), context);
     }
     context.rebuildGrassDetailMesh();

@@ -2,6 +2,12 @@
 
 import math
 
+LOCATION_DARKNESS_THRESHOLD = 0.12
+_FIXTURE_RANGE = {
+    'ceiling_bulb': 7, 'wall_bulb': 7, 'household_floor_lamp': 7, 'household_street_lamp': 12,
+}
+_FIRE_RANGE = {'torch': 5, 'wall_torch': 5, 'campfire': 6, 'fire_barrel': 6}
+LIGHT_GEOMETRY_TYPES = {'wall', 'door', 'window', *_FIXTURE_RANGE, *_FIRE_RANGE}
 
 def world_is_dark(minutes):
     minute = int(minutes or 0) % 1440
@@ -91,22 +97,44 @@ def _light_path_open(start, end, objects):
     return True
 
 
-def location_is_dark(lighting, x, z, minutes, objects=()):
-    """Return whether a standing observer's cell lacks usable light."""
+def _object_light(obj):
+    kind, props = _field(obj, 'type'), _field(obj, 'properties', {}) or {}
+    if kind in _FIXTURE_RANGE and props.get('is_on') is not False:
+        radius, intensity = _FIXTURE_RANGE[kind], 2.1
+    elif kind in _FIRE_RANGE and props.get('is_lit') is True:
+        radius = _FIRE_RANGE[kind]
+        intensity = 1.8 if kind in ('torch', 'wall_torch') else 2.4
+    else:
+        return None
+    pose = _pose(obj)
+    dims = props.get('dimensions') or {}
+    outward = _number(dims.get('depth'), .4) * .67 if kind == 'wall_bulb' else (
+        _number(dims.get('depth'), .42) * .55 if kind == 'wall_torch' else 0)
+    lateral = _number(dims.get('width'), 1) * .35 if kind == 'household_street_lamp' else 0
+    return {'x': pose['x'] + outward * pose['normal'][0] + lateral * pose['axis'][0],
+            'z': pose['z'] + outward * pose['normal'][1] + lateral * pose['axis'][1],
+            'distance': radius, 'intensity': intensity}
+
+
+def location_light_level(lighting, x, z, minutes, objects=(), *, level=0):
+    """Return the environmental light factor used by gameplay checks."""
     settings = lighting or {}
-    dark_tiles = settings.get('dark_tiles') or []
+    x, z = math.floor(x + 0.5), math.floor(z + 0.5)
+    dark_tiles = [tile for tile in settings.get('dark_tiles') or [] if tile.get('level', 0) == level]
     marked = any(tile.get('x') == x and tile.get('z') == z for tile in dark_tiles)
     ambient = _number(settings.get('ambient_intensity'), 0.55)
     directional = _number(settings.get('directional_intensity'), 1)
     manual = settings.get('mode') == 'manual'
     night = world_is_dark(minutes)
-    if not marked and not (night if not manual else ambient + directional < 0.12):
-        return False
-
-    daylight = min(1, ambient + directional) if manual else (0 if night else 1)
-    sources = list(settings.get('local_lights') or [])
+    daylight = 0 if level < 0 else min(1, max(0, ambient + directional)) if manual else (0 if night else 1)
+    if not marked and daylight >= LOCATION_DARKNESS_THRESHOLD:
+        return daylight
+    sources = [light for light in settings.get('local_lights') or [] if light.get('level', 0) == level]
     dark_set = {(tile.get('x'), tile.get('z')) for tile in dark_tiles}
-    objects = list(objects or [])
+    objects = [obj for obj in objects or ()
+               if (_field(obj, 'properties', {}) or {}).get('level', 0) == level]
+    sources.extend(source for obj in objects if (source := _object_light(obj)) is not None)
+    objects = [obj for obj in objects if _field(obj, 'type') in ('wall', 'door', 'window')]
     if marked and daylight > 0.01:
         for portal in objects:
             if _field(portal, 'type') not in {'door', 'window'} or not (_field(portal, 'properties', {}) or {}).get('is_open'):
@@ -130,4 +158,8 @@ def location_is_dark(lighting, x, z, minutes, objects=()):
             continue
         strength = min(1, max(0, _number(source.get('intensity')) / 3))
         illumination = max(illumination, strength * math.sqrt(1 - distance / radius))
-    return 0.07 + 0.93 * illumination < 0.12
+    return 0.07 + 0.93 * illumination
+
+
+def location_is_dark(lighting, x, z, minutes, objects=(), *, level=0):
+    return location_light_level(lighting, x, z, minutes, objects, level=level) < LOCATION_DARKNESS_THRESHOLD

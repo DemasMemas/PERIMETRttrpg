@@ -238,6 +238,7 @@ test('changing viewed floor updates fog, fixtures and roofs without changing pla
         document: { getElementById: () => null },
         clearEditorSelection() { calls.push('selection'); this.editorSelection = null; },
         applyFogOfWar: () => calls.push('fog'),
+        refreshDarknessEditorOverlay: () => calls.push('darkness'),
         updateLocationLampFixtureFloors: () => calls.push('fixtures'),
         updateRoofVisibility: () => calls.push('roofs'),
         refreshLocationFloorMenu: () => calls.push('menu'),
@@ -245,9 +246,9 @@ test('changing viewed floor updates fog, fixtures and roofs without changing pla
     vm.runInContext(functionSource('setLocationViewLevel', 'updateRoofVisibility'), context);
     context.setLocationViewLevel(2);
     assert.equal(context.locationViewLevel, 2);
-    assert.deepEqual(calls, ['selection', 'roofs', 'fog', 'fixtures', 'menu']);
+    assert.deepEqual(calls, ['darkness', 'selection', 'roofs', 'fog', 'fixtures', 'menu']);
     context.setLocationViewLevel(2);
-    assert.equal(calls.length, 5);
+    assert.equal(calls.length, 6);
     context.setLocationViewLevel(99);
     assert.equal(context.locationViewLevel, 2);
     context.setLocationViewLevel(-1);
@@ -262,7 +263,7 @@ test('GM floor menu synchronizes the existing placement level without editing sa
         locationViewLevel: 0, editorSelection: null, lampRenderSources: [],
         locationFloorCount: () => 3, locationMinimumLevel: () => 0, hideHighlight() {},
         document: { getElementById: () => placementLevel }, Event: class {},
-        applyFogOfWar() {}, updateLocationLampFixtureFloors() {},
+        applyFogOfWar() {}, updateLocationLampFixtureFloors() {}, refreshDarknessEditorOverlay() {},
         updateRoofVisibility() {}, refreshLocationFloorMenu() {},
     });
     vm.runInContext(functionSource('setLocationViewLevel', 'updateRoofVisibility'), context);

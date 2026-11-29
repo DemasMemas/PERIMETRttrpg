@@ -62,7 +62,7 @@ test('catalog, model, interactions and GM inspector expose all fire variants', (
         assert.match(scene, new RegExp(`${type}: \\['toggle_fire'\\]`));
     }
     assert.match(scene, /createFireObjectModel\(THREE, obj, \{ width, depth, height \}\)/);
-    assert.match(scene, /animateFireObjectModels\(locationObjectMeshes, frameTime\)/);
+    assert.match(scene, /animateFireObjectModels\(fires,frameTime\)/);
     assert.match(scene, /getLocationFireSources\(\)/);
     assert.match(scene, /export async function toggleSelectedLocationFire/);
     assert.match(editor, /data-asset-action="fire"/);
@@ -86,6 +86,24 @@ test('switching a placed fire refreshes the permanent field without rebuilding n
     assert.equal(queued, 1); assert.equal(darkness, 1);
     context.refreshObjectLightSource(false);
     assert.equal(queued, 2); assert.equal(darkness, 1);
+});
+
+test('список покадровых эффектов обновляется при замене объекта', () => {
+    const start = scene.indexOf('function locationAnimatedRoots()');
+    const end = scene.indexOf('\nfunction locationAnomalyRoots()',start);
+    const campfire = {userData:{fireFlames:[{}]}};
+    const anomaly = {userData:{locationObject:{type:'anomaly'}}};
+    const roots = [campfire,anomaly];
+    const context = createSceneContext({locationAnimationRoots:null,movementMapVersion:1,
+        locationObjectMeshes:roots,objectMeshes:[],anomalyEffectMeshes:[]});
+    vm.runInContext(scene.slice(start,end),context);
+    const before = context.locationAnimatedRoots();
+    assert.equal(before.fires[0],campfire);
+    assert.equal(before.anomalies[0],anomaly);
+    assert.equal(context.locationAnimatedRoots(),before);
+    roots[0] = {userData:{}};
+    context.movementMapVersion++;
+    assert.equal(context.locationAnimatedRoots().fires.length,0);
 });
 
 test('fire placement preview follows the cursor without rebuilding its model', async () => {
@@ -153,6 +171,7 @@ test('socket echo and POST response add one fire only once', () => {
         applyFogOfWar: () => { calls.fog++; },
         fogIsActive: () => true,
         invalidateMovementMapCache() {},
+        propGrassChangedTiles: () => [],
     });
     vm.runInContext(scene.slice(start, end).replace('export function', 'function'), context);
     const object = { id: 42, type: 'campfire' };
@@ -173,6 +192,7 @@ test('adding a fire recolors only dark tiles whose light changed', () => {
         currentLocationData: { grid_width: 2, grid_height: 2, objects: [],
             tiles_data: Array.from({ length: 2 }, () => Array.from({ length: 2 }, () => ({ terrain: 'grass' }))) },
         activeLightingProfile: profile, locationDarknessFactors: Float32Array.from([1, 0.2, 1, 1]),
+        locationStoreyDarkness: new Map(),
         locationDarknessTexture: null, locationTileMesh: { setColorAt(slot) { recolored.push(slot); },
             terrainTileSlots: { get: index => index === 1 ? 0 : -1 },
             instanceColor: {} }, waterTileMesh: null,

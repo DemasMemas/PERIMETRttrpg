@@ -7,7 +7,7 @@ from app.services.movement_geometry import WallBox, open_door_leaf_box, tree_tru
 
 SUPPORT_TYPES = {
     'window', 'box', 'chest', 'military_crate', 'household_wood_crate',
-    'art_wooden_crate', 'household_nightstand', 'table', 'household_dining_table',
+    'household_nightstand', 'table', 'household_dining_table',
     'household_coffee_table', 'household_school_desk', 'household_safe_small',
     'household_safe_large', 'household_sandbag', 'household_sandbag_wall',
     'sandbag', 'sandbag_wall', 'barricade_wood', 'barricade_metal',

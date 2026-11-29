@@ -34,7 +34,9 @@ test('intact rectangular shells compact slabs and walls without duplicating cove
     assert.equal(plan.objects.filter(o=>o.type==='floor').length,4);
     assert.equal(plan.objects.filter(o=>o.type==='roof').length,1);
     assert.equal(plan.objects.filter(o=>o.type==='wall'&&!o.properties.stairwell).length,16);
-    assert.equal(plan.objects.filter(o=>o.type==='wall'&&o.properties.stairwell).length,4);
+    assert.equal(plan.objects.filter(o=>o.type==='wall'&&o.properties.stairwell).length,0);
+    assert.deepEqual(plan.objects.filter(o=>o.type==='stairs').map(o=>o.properties.level),[0]);
+    assert.deepEqual(plan.objects.filter(o=>o.type==='ladder').map(o=>o.properties.level),[-2,-1]);
     assert.ok(plan.objects.filter(o=>o.type==='window').length<24);
     assert.ok(plan.objects.some(o=>o.type==='window'),'other rooms retain their windows');
     const {architecture}=await modules();
@@ -117,7 +119,7 @@ test('failed atomic shell creation preserves unrelated manual objects', async ()
         document:{querySelector:s=>({value:s==='[data-house-kind]'?'shell':'0'})},
         houseFootprint:house.houseFootprint,houseBuildingId:house.houseBuildingId,
         planBuildingShell:house.planBuildingShell,structureBuildingId:architecture.structureBuildingId,
-        structurePose:architecture.structurePose,
+        structurePose:architecture.structurePose,protectGeneratedFloorSupports:architecture.protectGeneratedFloorSupports,
         chooseBuildingShell:async footprint=>({...footprint,storeys:2,basements:1}),getTileHeight:()=>0,
         Server:{changeLocationObjects:async()=>{requests++;throw Error('save failed');}},
         applyLocationObjectsChange(){throw Error('Failed transaction must not update scene');},

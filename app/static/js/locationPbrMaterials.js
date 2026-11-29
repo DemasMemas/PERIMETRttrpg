@@ -3,6 +3,9 @@ import * as THREE from 'three';
 const loader = new THREE.TextureLoader();
 const textureCache = new Map();
 const compressedTextureCache = new WeakMap();
+let locationPbrRevision = 0;
+
+export function getLocationPbrRevision() { return locationPbrRevision; }
 
 function loadColorTexture(maps, renderer) {
     const loadOriginal = () => loadTexture(maps.color, true);
@@ -58,6 +61,7 @@ export function applyLocationSRGBOutput(material, renderer) {
             '#include <colorspace_fragment>\ngl_FragColor = sRGBTransferOETF(gl_FragColor);',
         );
     };
+    material.onBeforeCompile.locationBatch = { previousCompile, batchKey: 'srgb-output' };
     material.customProgramCacheKey = () => `${previousKey}:location-srgb-output`;
     material.needsUpdate = true;
 }
@@ -81,10 +85,9 @@ function addLocationHeightParallax(material, texture, maps) {
     const previousCompile = material.onBeforeCompile;
     const previousKey = material.customProgramCacheKey?.bind(material);
     material.onBeforeCompile = function(shader, renderer) {
-        const owner = this ?? material;
-        previousCompile?.call(owner, shader, renderer);
-        shader.uniforms.locationHeightMap = { value: owner.userData.locationHeightMap };
-        shader.uniforms.locationParallaxScale = { value: owner.userData.locationParallaxScale };
+        previousCompile?.call(this, shader, renderer);
+        shader.uniforms.locationHeightMap = { value: material.userData.locationHeightMap };
+        shader.uniforms.locationParallaxScale = { value: material.userData.locationParallaxScale };
         shader.uniforms.locationParallaxFade = { value: maps.heightFade || [12, 36] };
         shader.uniforms.locationHeightRange = { value: maps.heightRange || [0, 1] };
         shader.fragmentShader = shader.fragmentShader.replace(
@@ -195,6 +198,11 @@ function addLocationHeightParallax(material, texture, maps) {
                 reflectedLight.indirectDiffuse *= locationCavityShade;`);
         }
     };
+    material.onBeforeCompile.locationBatch = {
+        previousCompile,
+        batchKey: JSON.stringify(['parallax-v2', texture.id, material.userData.locationParallaxScale,
+            maps.heightFade || [12, 36], maps.heightRange || [0, 1]]),
+    };
     material.customProgramCacheKey = () => `${previousKey?.() || ''}:location-pbr-height-parallax-v2`;
     material.userData.locationParallaxHookInstalled = true;
     material.needsUpdate = true;
@@ -216,15 +224,42 @@ function applyLocationSurfaceTint(material, tint, luminance) {
             diffuseColor *= sampledDiffuseColor;`);
         shader.fragmentShader = shader.fragmentShader.replace('#include <map_fragment>', fragment);
     };
+    material.onBeforeCompile.locationBatch = { previousCompile, batchKey: JSON.stringify(['tint', tint, luminance]) };
     material.customProgramCacheKey = () => `${previousKey}:location-surface-tint`;
 }
 
-export function applyLocationSurfaceWear(material) {
-    const compile=material.onBeforeCompile.bind(material),programKey=material.customProgramCacheKey.bind(material);
-    const key=programKey();
-    material.customProgramCacheKey=()=>`${key}:location-surface-wear`;
+export function applyLocationRoofProfileFade(material) {
+    const previousCompile = material.onBeforeCompile;
+    const key = material.customProgramCacheKey();
+    material.customProgramCacheKey = () => `${key}:roof-profile-fade`;
+    material.onBeforeCompile = (shader, renderer) => {
+        previousCompile.call(material, shader, renderer);
+        shader.vertexShader = shader.vertexShader.replace('#include <common>', `#include <common>
+            attribute float roofWaveOffset;
+            varying float roofProfileFade;`)
+            .replace('#include <begin_vertex>', `#include <begin_vertex>
+                float roofDistance = -(modelViewMatrix * vec4(position, 1.)).z;
+                roofProfileFade = smoothstep(28., 64., roofDistance);
+                transformed.y -= roofWaveOffset * roofProfileFade;`);
+        shader.fragmentShader = shader.fragmentShader.replace('#include <common>', `#include <common>
+            varying float roofProfileFade;`)
+            .replace('#include <normal_fragment_maps>', `#include <normal_fragment_maps>
+                vec3 roofSurfaceNormal = normalize(cross(dFdx(vViewPosition), dFdy(vViewPosition)));
+                normal = normalize(mix(normal, roofSurfaceNormal, roofProfileFade));`)
+            .replace('#include <lights_physical_fragment>', `
+                roughnessFactor = mix(roughnessFactor, max(roughnessFactor, .75), roofProfileFade);
+                #include <lights_physical_fragment>`);
+    };
+    material.onBeforeCompile.locationBatch = { previousCompile, batchKey: 'roof-profile-fade', normal: true };
+    material.needsUpdate = true;
+}
+
+export function applyLocationSurfaceWear(material, {wallpaper = false} = {}) {
+    const previousCompile = material.onBeforeCompile;
+    const key = material.customProgramCacheKey();
+    material.customProgramCacheKey=()=>`${key}:location-surface-wear:${wallpaper}`;
     material.onBeforeCompile=(shader,renderer)=>{
-        compile(shader,renderer);
+        previousCompile.call(material, shader, renderer);
         shader.vertexShader=shader.vertexShader
             .replace('#include <common>', '#include <common>\nvarying vec3 wearPosition;\nvarying vec3 wearNormal;')
             .replace('#include <begin_vertex>', `#include <begin_vertex>
@@ -235,6 +270,10 @@ export function applyLocationSurfaceWear(material) {
             varying vec3 wearPosition;
             varying vec3 wearNormal;
             float wearHash(vec2 p) { return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453); }
+            float wearMask(float d, float inner, float outer) {
+                float span = min(fwidth(d) * .65, .12);
+                return 1. - smoothstep(inner - span, outer + span, d);
+            }
         `);
         shader.fragmentShader=shader.fragmentShader.replace('#include <color_fragment>',`#include <color_fragment>
             vec3 wearAxis = abs(wearNormal);
@@ -243,14 +282,53 @@ export function applyLocationSurfaceWear(material) {
             vec2 wearCell = floor(wearUv * 1.65);
             vec2 wearCenter = vec2(wearHash(wearCell + 8.7), wearHash(wearCell - 17.3)) * .64 + .18;
             vec2 wearOffset = fract(wearUv * 1.65) - wearCenter;
-            float wearSize = mix(.025,.10,wearHash(wearCell + 24.1));
-            float wearEdge = length(wearOffset * vec2(1.,1.65))
-                + (wearHash(floor(wearUv * 135.))-.5)*.018;
-            float wearChip = (1.-smoothstep(wearSize*.68,wearSize+.006,wearEdge))
-                * step(.83,wearHash(wearCell));
-            diffuseColor.rgb *= 1. + wearChip * .28;
+            float wearSize = mix(.04,.14,wearHash(wearCell + 24.1));
+            float wearEdge = length(wearOffset * vec2(1.,1.35))
+                + .009*sin(wearOffset.x*76. + wearOffset.y*29.)+.012*sin(wearOffset.y*53. - wearOffset.x*23.);
+            float wearChip = wearMask(wearEdge,wearSize*.76,wearSize+.008)
+                * step(.80,wearHash(wearCell));
+            float wearScratchAcross=abs(dot(wearOffset,vec2(.64,.77))+.012*sin(wearOffset.x*25.));
+            float wearScratchAlong=abs(dot(wearOffset,vec2(.77,-.64)));
+            float wearScratch=wearMask(wearScratchAcross,.002,.010)
+                *wearMask(wearScratchAlong,.11,.24)*step(.72,wearHash(wearCell+12.));
+            wearScratch *= 1.-smoothstep(.016,.075,fwidth(wearScratchAcross));
+            float wearDepth=wearChip*.0026+wearScratch*.00075;
+            diffuseColor.rgb *= 1. - wearChip * vec3(.23,.26,.29) - wearScratch * .17;
+            ${wallpaper?`
+                float paperPlane = wearAxis.x > .65 ? wearPosition.x : wearPosition.z;
+                vec2 paperUv = wearUv * .77;
+                vec2 paperCell = floor(paperUv);
+                vec2 paperSeed = paperCell + floor(paperPlane * 4. + .5) * vec2(.79, 1.23);
+                vec2 paperCenter = vec2(wearHash(paperSeed + 13.1), wearHash(paperSeed - 19.4));
+                vec2 paper = fract(paperUv) - mix(vec2(.29), vec2(.71), paperCenter);
+                float paperKind = wearHash(paperSeed + 24.6);
+                float paperAngle = (wearHash(paperSeed - 8.2) - .5) * 2.5;
+                vec2 paperDirection = vec2(cos(paperAngle), sin(paperAngle));
+                vec2 paperLocal = vec2(dot(paper, paperDirection), dot(paper, vec2(-paperDirection.y,paperDirection.x)));
+                float paperRadius = mix(.053, .192, wearHash(paperSeed + 32.1));
+                float paperAspect = mix(.78, 2.35, paperKind * paperKind);
+                float tear = length(paperLocal * vec2(paperAspect, 1.));
+                tear += paperRadius * (.13 * sin(paperLocal.y * 38. + paperKind * 21.)
+                     + .09 * sin(dot(paperLocal, vec2(61., 27.)) + paperAngle * 6.));
+                float torn = step(.65, wearHash(paperSeed - 41.1));
+                float exposed = wearMask(tear, paperRadius * .90, paperRadius) * torn;
+                float curl = max(0., wearMask(tear, paperRadius, paperRadius + .013) * torn - exposed);
+                float plaster = mix(.84, 1.06, paperCenter.y);
+                diffuseColor.rgb = mix(diffuseColor.rgb, vec3(.37,.32,.25) * plaster * (1. - wearChip*.22), exposed*.94);
+                diffuseColor.rgb *= 1. - curl * mix(.14, .34, paperKind);
+                wearDepth += exposed*.0015 - curl*.0028;
+            `:''}
+        `);
+        shader.fragmentShader=shader.fragmentShader.replace('#include <normal_fragment_maps>',`#include <normal_fragment_maps>
+            vec3 wearDx=dFdx(-vViewPosition), wearDy=dFdy(-vViewPosition);
+            vec3 wearCrossX=cross(wearDy,normal), wearCrossY=cross(normal,wearDx);
+            float wearDet=dot(wearDx,wearCrossX);
+            vec3 wearSlope=(dFdx(wearDepth)*wearCrossX+dFdy(wearDepth)*wearCrossY)*sign(wearDet);
+            normal=normalize(normal*max(abs(wearDet),1.e-8)+wearSlope);
         `);
     };
+    material.onBeforeCompile.locationBatch = { previousCompile, batchKey: `surface-wear:${wallpaper}`, normal: true };
+    material.needsUpdate = true;
 }
 
 export function applyLocationPbrMaterial(material, maps, renderer, {fallbackColor, tint, luminance, colorScale = 1} = {}) {
@@ -278,13 +356,17 @@ export function applyLocationPbrMaterial(material, maps, renderer, {fallbackColo
                 addLocationHeightParallax(material, material.userData.locationHeightPending, maps);
             }
             material.needsUpdate = true;
+            locationPbrRevision++;
         })
         .catch(error => console.warn('PBR maps unavailable; keeping procedural surface', error));
     if (maps.height) {
         loadTexture(maps.height).then(height => {
             if (!material.userData.pbrActive) return;
             material.userData.locationHeightPending = height;
-            if (material.userData.pbrMapsReady) addLocationHeightParallax(material, height, maps);
+            if (material.userData.pbrMapsReady) {
+                addLocationHeightParallax(material, height, maps);
+                locationPbrRevision++;
+            }
         }).catch(error => console.warn('PBR height map unavailable; keeping color and normal maps', error));
     }
     return true;

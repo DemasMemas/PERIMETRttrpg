@@ -98,7 +98,7 @@ def _candidates(actor, data):
                 and CombatService._is_in_facing_arc(actor, x, y))
 
     def unobstructed(target, height):
-        if (not daylight and CombatService._is_dark_at_position(location, math.floor(target.pos_x), math.floor(target.pos_y), objects=objects)
+        if (not daylight and CombatService._is_dark_at_character(location, target, objects=objects)
                 and not illumination(target, actors=people, objects=objects)['lit']):
             return False
         return not CombatService._cover_analysis(location.id, actor, target, objects=objects, point_height=height)['zones']

@@ -89,3 +89,26 @@ def test_location_darkness_uses_lamps_and_open_portals():
     assert not location_is_dark(settings, 2, 3, 23 * 60, [wall, door])
     assert location_is_dark({'mode': 'world'}, 2, 3, 23 * 60)
     assert not location_is_dark({'mode': 'world'}, 2, 3, 12 * 60)
+
+
+def test_checks_use_independent_light_at_the_same_coordinates_on_different_floors(monkeypatch):
+    settings = {'mode': 'world', 'dark_tiles': [{'x': 3, 'z': 4, 'level': 1}],
+                'local_lights': [{'x': 3.5, 'z': 4.5, 'distance': 6, 'intensity': 3}]}
+    location = SimpleNamespace(lighting=settings, lobby=SimpleNamespace(game_time_minutes=720))
+    ground = SimpleNamespace(pos_x=3, pos_y=4, floor_level=0)
+    upstairs = SimpleNamespace(pos_x=3, pos_y=4, floor_level=1)
+    basement = SimpleNamespace(pos_x=3, pos_y=4, floor_level=-1)
+    assert not CombatService._is_dark_at_character(location, ground, objects=[])
+    assert CombatService._is_dark_at_character(location, upstairs, objects=[])
+    assert CombatService._is_dark_at_character(location, basement, objects=[])
+
+    monkeypatch.setattr('app.services.combat.random.randint', lambda *_: 10)
+    for path in ('skills.physical.awareness.visual', 'skills.physical.shooting'):
+        bright = CombatService._narrative_skill_check({}, path, darkness=False)
+        dark = CombatService._narrative_skill_check({}, path, darkness=CombatService._is_dark_at_position(
+            location, 3, 4, level=-1, objects=[]))
+        assert dark['total'] < bright['total']
+
+    lamp = SimpleNamespace(type='ceiling_bulb', tile_x=3, tile_y=4, properties={'level': -1, 'is_on': True})
+    assert not CombatService._is_dark_at_character(location, basement, objects=[lamp])
+    assert CombatService._is_dark_at_character(location, upstairs, objects=[lamp])
