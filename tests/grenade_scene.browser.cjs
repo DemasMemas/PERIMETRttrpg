@@ -4,9 +4,9 @@ const {execFileSync}=require('node:child_process');
 module.exports=async({page,request,token,lobby,base,safeSession})=>{
     const root=path.resolve(__dirname,'..');
     const layout=JSON.parse(execFileSync(path.join(root,'.venv/Scripts/python.exe'),['-I','-B','-c',
-        'import sys,json;sys.path.insert(0,sys.argv[1]);from scripts.seed_grenade_test_location import scene_layout,SCENE_NAME,DESCRIPTION;tiles,objects=scene_layout();print(json.dumps(dict(name=SCENE_NAME,description=DESCRIPTION,tiles_data=tiles,objects=objects)))',root],
+        'import sys,json;sys.path.insert(0,sys.argv[1]);from pathlib import Path;sys.path.insert(0,str(Path(sys.path[0])/\"tests/helpers\"));from location_layouts import multi_level_layout;tiles,objects=multi_level_layout();print(json.dumps(dict(tiles_data=tiles,objects=objects)))',root],
         {cwd:root,windowsHide:true,encoding:'utf8',maxBuffer:8*1024*1024}));
-    const loc=await request(`/lobbies/${lobby.id}/locations`,{...layout,objects:undefined,type:'battle',
+    const loc=await request(`/lobbies/${lobby.id}/locations`,{...layout,name:'Укрытия и перекрытия',objects:undefined,type:'battle',
         grid_width:96,grid_height:96,world_tile_x:9,world_tile_z:9,spawn_points:[{x:80,y:72}],
         lighting:{mode:'manual',ambient_intensity:.65,directional_intensity:.8,directional_elevation:58,directional_azimuth:50}},token);
     await request(`/lobbies/${lobby.id}/locations/${loc.id}/objects/batch`,{objects:layout.objects},token);

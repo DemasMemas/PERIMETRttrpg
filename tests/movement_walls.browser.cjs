@@ -149,15 +149,15 @@ module.exports = async ({page,request,token,lobby,base,connect,debugPort,safeSes
         assert.equal(stairs.length,7);
         await require('./navigation_reported.browser.cjs')({page,peer,request,token,lobby,safeSession,location,actor,player});
         fs.writeFileSync(path.join(safeSession.artifacts,'wall-geometry.json'),JSON.stringify({
-            scene:'копия Припяти 72×72',wallSourceIndex:4,from:[5,5,0],to:[5,6,0],preview,event,
-            across:across.route,twoClients:true,reloaded:true,stairCoverage:'all_saved_pripyat_stairs',
+            scene:'копия локации 72×72',wallSourceIndex:4,from:[5,5,0],to:[5,6,0],preview,event,
+            across:across.route,twoClients:true,reloaded:true,stairCoverage:'all_saved_quarter_stairs',
             correction:corrected.current_character,
             backward:{before:beforeBackward.current_character,after:afterBackward.current_character},
             fractional:fractional.route,quarter:{before:quarterBefore.current_character,after:quarterAfter.current_character},
             cancelledAtTurnStart:{actionId:pendingId,remainingAp:cancelled.current_character.action_points_current,lateResume},
             stairsChecked:stairs.length,
         },null,2));
-        console.log('PASS: Припять, взгляд, дробный проход/ОП, два клиента, reload и окончательная отмена действия за углом');
+        console.log('PASS: Локация, взгляд, дробный проход/ОП, два клиента, reload и окончательная отмена действия за углом');
     } finally {
         peer?.close();
         if(context) await protocol.call('Target.disposeBrowserContext',{browserContextId:context.browserContextId});

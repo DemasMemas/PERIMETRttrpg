@@ -59,13 +59,13 @@ test('ГМ удаляет выбранный план с подтвержден�
             addEventListener(name,handler){this.listeners[name]=handler;},
             querySelector(){return {addEventListener(){}};}});
     }
-    const plan={id:7,request_id:'request-001',character_id:11,character_name:'Сталкер',
+    const plan={id:7,request_id:'request-001',character_id:11,character_name:'Путник',
         owner_id:3,start_minute:1920,window_minutes:120,activities:[],confirmed:false,revision:4};
     let plans=[plan],deleted=null,confirmed=false;
     const api=await planning({getTimePlans:async()=>({plans,owners:[],skills:{},is_gm:true}),
         async deleteTimePlan(lobby,id,payload){deleted={lobby,id,revision:payload.revision};plans=[];}},{
         document:{getElementById:id=>elements.get(id)},console,
-        window:{confirm(message){confirmed=true;assert.match(message,/Сталкер/);return true;}}});
+        window:{confirm(message){confirmed=true;assert.match(message,/Путник/);return true;}}});
     api.initTimePlanning(1,{on(){}});
     await new Promise(resolve=>setImmediate(resolve));
     assert.match(elements.get('time-plans-list').innerHTML,/Удалить план/);

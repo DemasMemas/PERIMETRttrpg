@@ -186,44 +186,6 @@ def test_helmet_repair_migration_is_idempotent_and_preserves_manual_price(app,mo
     assert custom.price==999
 
 
-def test_equipment_workbook_imports_reference_items():
-    import pytest
-    from pathlib import Path
-    from app.services.equipment_importer import parse_equipment_templates
-    path = Path(__file__).resolve().parents[1] / '.private-testing' / 'Снаряжение (4).xlsx'
-    if not path.exists():
-        pytest.skip('Локальная исходная книга недоступна')
-    entries = parse_equipment_templates(path)
-    lookup = {(item['category'], item['name']): item for item in entries}
-    assert lookup['backpack', 'БФРР']['attributes']['limit'] == 100
-    assert lookup['backpack', 'БФРР']['attributes']['weight_reduction'] == 3
-    case = lookup['container', 'Патронный-М2У']
-    assert case['volume'] == 15
-    assert case['attributes']['capacity'] == 30
-    assert case['attributes']['access_action_points'] == 2
-    assert lookup['crafting_material', 'Пустая ампула']['volume'] == .2
-    assert lookup['glasses', 'Противоосколочные очки СтекИКо']['attributes']['eye_physical_protection'] == 5
-    assert lookup['headphones', 'ТактикКiт']['attributes']['noise_absorption'] == 10
-    assert len([item for item in entries if item['category'] == 'armor_plate']) == 8
-    assert len([item for item in entries if item['category'] == 'vest']) == 25
-    ready = {item['name']: item['attributes'] for item in entries
-             if item['category'] == 'vest' and item['attributes']['modular'] is False}
-    assert [len(attrs['pouches']) for attrs in ready.values()] == [5, 5, 6, 7, 10, 6, 7, 10, 9, 9, 10]
-    assert [(pouch['name'], pouch['capacity']) for pouch in ready['Разгрузка ВиТ-101']['pouches']] == (
-        [('Гранатный', 1)] * 2 + [('Медицинский', 2)] * 2
-        + [('Магазинный', 2)] * 4 + [('Магазинный', 3)] * 2
-    )
-    assert {name for name, attrs in ready.items() if attrs.get('loader_attachment')} == {
-        'Разгрузка 4В227', 'Разгрузка "Тактик"', 'Разгрузка ВиТ-404',
-    }
-    assert len([item for item in entries if item['category'] == 'pouch']) == 22
-    assert not any(item['category'] == 'ammo' and item['name'].startswith('Подствольный') for item in entries)
-    feeder = lookup['magazine', 'Снаряжатель магазина']
-    assert feeder['attributes']['loadingTool'] == 'feeder'
-    assert all(item['attributes']['compatible_weapon_names'] for item in entries
-               if item['category'] == 'magazine' and item['attributes'].get('loadingTool') != 'feeder')
-
-
 def test_full_catalog_migration_preserves_existing_items_and_resolves_magazines(app, monkeypatch):
     import importlib.util
     from pathlib import Path

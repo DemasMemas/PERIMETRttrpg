@@ -173,5 +173,5 @@ module.exports = async ({page, request, token, lobby, offered, loc, safeSession}
     assert.deepEqual(result.mounted, models);
     result.photos.forEach((photo, index) => fs.writeFileSync(path.join(safeSession.artifacts, 'cosmetic-'+index+'.png'),
         Buffer.from(photo.split(',')[1], 'base64')));
-    console.log('Косметика в Припяти: военные перчатки с двух сторон, смена цвета, посадка в трёх позах и очки с респиратором.');
+    console.log('Косметика в локации: военные перчатки с двух сторон, смена цвета, посадка в трёх позах и очки с респиратором.');
 };

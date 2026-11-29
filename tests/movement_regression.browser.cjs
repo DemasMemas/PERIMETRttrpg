@@ -40,8 +40,8 @@ function expectedSurfaceRouteCost(start,end,fixture){
 }
 function navigationCandidates(fixture){
     const stairs=fixture.objects.flatMap((object,index)=>object.type==='stairs'?[{sourceIndex:index,x:object.tile_x,y:object.tile_y,level:object.properties.level||0,building:object.properties.building_id,rotation:object.properties.rotation||0,dimensions:object.properties.dimensions}]:[]);
-    const stair=stairs.find(s=>s.x===7&&s.y===9&&s.level===0&&s.building==='pripyat-0');assert.ok(stair,'существующий марш Припяти');
-    const walls=fixture.objects.flatMap((object,index)=>object.type==='wall'&&object.properties?.building_id==='pripyat-0'&&(object.properties.level||0)===0&&object.tile_y===9&&[6,9].includes(object.tile_x)?[{sourceIndex:index,x:object.tile_x+.5+(object.properties.offset_x||0),z:object.tile_y+.5+(object.properties.offset_z||0),dimensions:object.properties.dimensions,rotation:object.properties.rotation}]:[]);
+    const stair=stairs.find(s=>s.x===7&&s.y===9&&s.level===0&&s.building);assert.ok(stair,'существующий марш локации');
+    const walls=fixture.objects.flatMap((object,index)=>object.type==='wall'&&object.properties?.building_id===stair.building&&(object.properties.level||0)===0&&object.tile_y===9&&[6,9].includes(object.tile_x)?[{sourceIndex:index,x:object.tile_x+.5+(object.properties.offset_x||0),z:object.tile_y+.5+(object.properties.offset_z||0),dimensions:object.properties.dimensions,rotation:object.properties.rotation}]:[]);
     return {status:'NEEDS_REPRO',radiusRule:'NEEDS_RULE: физический радиус персонажа не задан, не вводится тестом',stairs,
         selectedStair:{...stair,from:[7,6,0],to:[7,11,1]},corridor:{from:[8,7,0],to:[8,11,0],walls},
         limitation:'Исходные start/end игрового дефекта неизвестны; preview от текущей позиции не равен прохождению этого марша/коридора'};

@@ -29,8 +29,8 @@ module.exports = async ({ page, request, token, lobby, base, safeSession }) => {
     const href = `${base}${api}/page?location=${location.id}`;
     const epoch = await page.evaluate('performance.timeOrigin');
     await page.call('Page.navigate', { url: href });
-    await waitForDocument(page, { href, afterEpoch: epoch, label: 'Припять для внешности' });
-    await page.until(`window.currentLocationId===${location.id}&&window.locationControls&&document.getElementById('scene-loading-screen').classList.contains('is-hidden')`, 'Припять загружена');
+    await waitForDocument(page, { href, afterEpoch: epoch, label: 'Локация для внешности' });
+    await page.until(`window.currentLocationId===${location.id}&&window.locationControls&&document.getElementById('scene-loading-screen').classList.contains('is-hidden')`, 'Локация загружена');
     await page.evaluate(`window.openCharacterSheet(${character.id}, 'equipment')`);
     const panel = '#sheet-tab-equipment';
     const select = key => `${panel} [name="appearance.${key}"]`;
@@ -161,5 +161,5 @@ module.exports = async ({ page, request, token, lobby, base, safeSession }) => {
         shortWindowScroll: { before: scrollBefore, after: scrollAfter },
     }, null, 2));
     await page.evaluate('appearanceObserver.disconnect();window.closeCharacterSheet()');
-    console.log('PASS: внешность в Припяти, быстрый ввод, задержанный ответ, прежний canvas, прокрутка и вложенные предметы');
+    console.log('PASS: внешность в локации, быстрый ввод, задержанный ответ, прежний canvas, прокрутка и вложенные предметы');
 };

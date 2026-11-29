@@ -1,4 +1,4 @@
-// Замки на копии Припяти: ГМ и игрок, реальный редактор и атомарные попытки.
+// Замки на копии локации: ГМ и игрок, реальный редактор и атомарные попытки.
 const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path');
 const {loadFixture,waitForDocument}=require('./durable_reload.browser.cjs');
 module.exports=async({page,request,token,lobby,base,connect,debugPort,safeSession})=>{
@@ -25,8 +25,8 @@ module.exports=async({page,request,token,lobby,base,connect,debugPort,safeSessio
     const enter=async(client,auth,user)=>{
         const href=base+api+'/page?location='+location.id,epoch=await client.evaluate('performance.timeOrigin');
         await client.evaluate(`localStorage.setItem('access_token',${JSON.stringify(auth)});localStorage.setItem('user_id',${JSON.stringify(String(user))});true`);
-        await client.call('Page.navigate',{url:href});await waitForDocument(client,{href,afterEpoch:epoch,label:'Замки в Припяти'});
-        await client.until(`window.currentLocationId===${location.id}&&window.locationControls&&document.getElementById('scene-loading-screen').classList.contains('is-hidden')`,'Припять готова');
+        await client.call('Page.navigate',{url:href});await waitForDocument(client,{href,afterEpoch:epoch,label:'Замки в локации'});
+        await client.until(`window.currentLocationId===${location.id}&&window.locationControls&&document.getElementById('scene-loading-screen').classList.contains('is-hidden')`,'Локация готова');
         await client.evaluate(`(async()=>{window.L=await import('/static/js/locationScene.js');window.T=await import('three');window.UI=await import('/static/js/ui_interactions.js');
             window.mapAudit=(await import('/static/js/mapSceneContext.js')).getMapSceneContext();window.lockEvents=[];window.lockReads=[];
             for(const name of ['location_object_updated','location_objects_changed','location_editor_objects_changed'])socket.on(name,event=>lockEvents.push({name,...event}));
@@ -137,6 +137,6 @@ module.exports=async({page,request,token,lobby,base,connect,debugPort,safeSessio
         await request(objectUrl(door.id),{actor_character_id:owner.id,properties:{is_open:true}},playerToken,'PATCH');
         assert.ok((await request(objectUrl(door.id),null,playerToken,'GET')).properties.is_open);
         await request(loc+'/combat/end',{},token);
-        console.log('Окно замка в Припяти: Esc, крестик, взлом за 3 ОД, поломка отмычки, красный статус при заклинивании и повторном открытии, четыре размера окна.');
+        console.log('Окно замка в локации: Esc, крестик, взлом за 3 ОД, поломка отмычки, красный статус при заклинивании и повторном открытии, четыре размера окна.');
     }finally{peer?.close();if(context)await protocol.call('Target.disposeBrowserContext',{browserContextId:context.browserContextId});protocol?.close();}
 };

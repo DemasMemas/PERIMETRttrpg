@@ -109,7 +109,7 @@ def test_pda_accounts_are_world_scoped_and_available_to_other_characters(client,
 
     auth = headers(case, owner)
     created = client.post(account_url(first, '/register'), headers=auth,
-                          json={'login': 'Stalker', 'password': 'secret-one'})
+                          json={'login': 'Explorer', 'password': 'secret-one'})
     assert created.status_code == 200
     status = client.get(account_url(first), headers=auth)
     assert status.status_code == 200
@@ -118,11 +118,11 @@ def test_pda_accounts_are_world_scoped_and_available_to_other_characters(client,
     account = db.session.get(PdaAccount, created.json['account']['id'])
     assert account.lobby_id == world.id and account.password_hash != 'secret-one'
     assert client.post(account_url(second, '/register'), headers=auth,
-                       json={'login': 'STALKER', 'password': 'secret-two'}).status_code == 409
+                       json={'login': 'EXPLORER', 'password': 'secret-two'}).status_code == 409
     assert client.post(account_url(second, '/login'), headers=auth,
-                       json={'login': 'stalker', 'password': 'secret-two'}).status_code == 401
+                       json={'login': 'explorer', 'password': 'secret-two'}).status_code == 401
     assert client.post(account_url(second, '/login'), headers=auth,
-                       json={'login': 'stalker', 'password': 'secret-one'}).json['account'] == created.json['account']
+                       json={'login': 'explorer', 'password': 'secret-one'}).json['account'] == created.json['account']
     saved = client.post(account_url(second, '/save_notes'), headers=auth,
                         json={'notes': 'Тайник у северного моста'})
     assert saved.status_code == 200
@@ -135,12 +135,12 @@ def test_pda_accounts_are_world_scoped_and_available_to_other_characters(client,
     assert client.get(account_url(second), headers=auth).json['account'] == saved.json['account']
     assert client.get(account_url(first), headers=headers(case, case['viewer'])).status_code == 403
     separate = client.post(account_url(third, '/register'), headers=auth,
-                           json={'login': 'Stalker', 'password': 'secret-two'})
+                           json={'login': 'Explorer', 'password': 'secret-two'})
     assert separate.status_code == 200
     assert separate.json['account']['id'] != created.json['account']['id']
     assert separate.json['account']['notes'] == ''
     assert client.post(account_url(third, '/login'), headers=auth,
-                       json={'login': 'Stalker', 'password': 'secret-one'}).status_code == 401
+                       json={'login': 'Explorer', 'password': 'secret-one'}).status_code == 401
 
 
 def test_sheet_cannot_forge_intoxication_check_or_cancel_saved_coma(client, access_case, monkeypatch):

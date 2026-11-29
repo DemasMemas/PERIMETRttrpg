@@ -44,7 +44,7 @@ module.exports=async({page,request,token,lobby,base,connect,debugPort,safeSessio
         await waitForDocument(peer,{href:base,label:'Начальная страница наблюдателя'});
         await peer.evaluate(`localStorage.setItem('access_token',${JSON.stringify(player.access_token)});localStorage.setItem('user_id',${JSON.stringify(String(player.user_id))});true`);
         for(const client of [page,peer]){
-            const epoch=await client.evaluate('performance.timeOrigin');await client.call('Page.navigate',{url:href});await waitForDocument(client,{href,afterEpoch:epoch,label:'Припять для аудита здоровья'});
+            const epoch=await client.evaluate('performance.timeOrigin');await client.call('Page.navigate',{url:href});await waitForDocument(client,{href,afterEpoch:epoch,label:'Локация для аудита здоровья'});
             await client.until(`window.socket?.connected&&window.currentLocationId===${location.id}&&document.getElementById('scene-loading-screen').classList.contains('is-hidden')`,'Подлокация загружена');
             await client.evaluate(`window.openCharacterSheet(${patient.id})`);await client.until('document.querySelector("#effects-container")','Лист открыт');
         }

@@ -1,4 +1,4 @@
-// Настоящие движения на копии Припяти, управляемый серверный d20, два клиента.
+// Настоящие движения на копии локации, управляемый серверный d20, два клиента.
 const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path');
 module.exports=async({page,request,token,lobby,base,connect,debugPort,safeSession,location,actor,player})=>{
     const url=`/lobbies/${lobby.id}/locations/${location.id}`,results=[];
@@ -15,7 +15,7 @@ module.exports=async({page,request,token,lobby,base,connect,debugPort,safeSessio
     const enter=async client=>{
         await client.until('typeof enterLocation==="function"&&window.socket?.connected','клиент комнаты');
         await client.evaluate(`(async()=>{window.L=await import('/static/js/locationScene.js');window.T=await import('three');await enterLocation(${location.id})})()`);
-        await client.until('window.locationControls&&document.getElementById("scene-loading-screen").classList.contains("is-hidden")','Припять загружена');
+        await client.until('window.locationControls&&document.getElementById("scene-loading-screen").classList.contains("is-hidden")','Локация загружена');
         await client.evaluate(`L.setLocationEditMode(false);locationControls.target.set(41.5,1,50.5);locationControls.object.position.set(47,12,59);locationControls.update();document.querySelector('#panel-tools:not(.collapsed) .toggle-btn')?.click()`);
         await client.evaluate(`window.slipEvents=[];void socket.on('character_moved',e=>{if(e.character_id===${actor.id})slipEvents.push(e)})`);
     };
@@ -158,7 +158,7 @@ module.exports=async({page,request,token,lobby,base,connect,debugPort,safeSessio
         assert.ok(Math.abs((await state()).current_character.movement_points_current-(20-route.cost))<.01);
         assert.ok(!(await peer.evaluate('L.movementHintText()')).includes('Путь заблокирован'));
         results.push({case:'committed_walk_explains_facing',resourcesUnchanged:true});
-        fs.writeFileSync(path.join(safeSession.artifacts,'slippery.json'),JSON.stringify({scene:'копия Припяти',twoClients:true,results},null,2));
+        fs.writeFileSync(path.join(safeSession.artifacts,'slippery.json'),JSON.stringify({scene:'копия локации',twoClients:true,results},null,2));
         completed=true;
         console.log('Скольжение: нативное движение, провал/успех, частичный маршрут, остаток ОП, два клиента и reload — проверено.');
     }finally{

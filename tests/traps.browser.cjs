@@ -1,4 +1,4 @@
-// Ловушки в настоящей сцене Припяти; только собственная БД и браузер.
+// Ловушки в настоящей сцене локации; только собственная БД и браузер.
 const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path');
 const {loadFixture,waitForDocument}=require('./durable_reload.browser.cjs');
 async function chooseInteractionActor(page, characterId) {
@@ -19,7 +19,7 @@ module.exports=async({page,request,token,lobby,base,safeSession})=>{
             weight:1,volume:4,attributes:template.attributes}],backpack:[]},health:{current:700,max:700,effects:[]}}},token);
     const spawned=await request(loc+'/spawn_character',{character_id:actor.id,tile_x:41,tile_y:48},token);
     const href=base+api+'/page?location='+location.id,epoch=await page.evaluate('performance.timeOrigin');
-    await page.call('Page.navigate',{url:href});await waitForDocument(page,{href,afterEpoch:epoch,label:'Ловушки в Припяти'});
+    await page.call('Page.navigate',{url:href});await waitForDocument(page,{href,afterEpoch:epoch,label:'Ловушки в локации'});
     await page.until(`window.currentLocationId===${location.id}&&document.getElementById('scene-loading-screen').classList.contains('is-hidden')`,'Сцена готова');
     await page.evaluate(`(async()=>{window.L=await import('/static/js/locationScene.js');window.currentLocationCharacterId=${actor.id};window.__trapEvents=[];socket.on('location_object_updated',e=>__trapEvents.push(e));})()`);
     const shapes=await page.evaluate(`(async()=>{const T=await import('three'),{createHouseholdModel}=await import('/static/js/locationHouseholdModels.js');
@@ -73,7 +73,7 @@ module.exports=async({page,request,token,lobby,base,safeSession})=>{
     fs.writeFileSync(path.join(safeSession.artifacts,'traps-scene.png'),Buffer.from(screenshot.data,'base64'));
     await checkTripwireChoices({page,request,token,api,safeSession});
     await checkStashAndBuckshot({page,request,token,api,loc,lobby,location,safeSession});
-    console.log('Ловушки в Припяти: модели, установка мышью, сетевое появление, маскировка, reload, срабатывание и освобождение из сети проверены.');
+    console.log('Ловушки в локации: модели, установка мышью, сетевое появление, маскировка, reload, срабатывание и освобождение из сети проверены.');
 };
 
 async function checkStashAndBuckshot({page,request,token,api,loc,lobby,location,safeSession}){
@@ -138,7 +138,7 @@ async function checkStashAndBuckshot({page,request,token,api,loc,lobby,location,
             tile_x:47+index,tile_y:48,properties:{contents:[],...(index?{locked:true,lock_difficulty:index===1?8:13}:{})}},token));
     }
     await page.until(`${JSON.stringify(previews.map(obj=>obj.id))}.every(id=>L.sceneGraphicsForTest().roots.some(root=>root.userData.locationObjectId===id))`,
-        'Дупло и два сейфа загружены в Припяти');
+        'Дупло и два сейфа загружены в локации');
     for(const [i,x,z] of [[0,51,54],[1,42,52]]){
         await page.evaluate(`(()=>{const {controls,camera}=L.sceneGraphicsForTest();
             controls.target.set(48,1,48.5);camera.position.set(${x},4,${z});controls.update();return true;})()`);
@@ -164,7 +164,7 @@ async function checkStashAndBuckshot({page,request,token,api,loc,lobby,location,
     await page.evaluate(`${worldButton('Забрать из тайника')}.click();true`);
     await page.until(`!${worldButton('Забрать из тайника')} && ${worldButton('Положить в тайник')}`,'Предмет забран из мирового тайника');
     await page.evaluate(`${worldButton('Закрыть')}.click();true`);
-    console.log('В Припяти: тайник в пне отделён от открытых вещей, дупло и два сейфа в сцене. Мировой тайник принял и вернул предмет. Картечь доработана через интерфейс.');
+    console.log('В локации: тайник в пне отделён от открытых вещей, дупло и два сейфа в сцене. Мировой тайник принял и вернул предмет. Картечь доработана через интерфейс.');
 }
 
 async function checkTrapTraits({page,request,token,api,loc,lobby,location,template,trap,safeSession}){

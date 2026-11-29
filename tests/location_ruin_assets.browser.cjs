@@ -11,7 +11,7 @@ module.exports=async({page,request,token,lobby,location,safeSession})=>{
         const placed=await page.evaluate(`(async()=>{
             [...document.querySelectorAll('.location-asset-card')].find(b=>b.textContent.includes(${JSON.stringify(asset.label)})).click();
             L.setLocationViewLevel(${level});
-            document.querySelector('[data-placement-building-id]').value=${JSON.stringify(level?'pripyat-4':'')};
+            document.querySelector('[data-placement-building-id]').value=${JSON.stringify(level?'quarter-4':'')};
             document.querySelector('[data-placement-level]').value='${level}';
             L.setLocationStructureRotation(${i===0?Math.PI/6:0});
             return L.placeLibraryAssetForTest(${x},${z});})()`);

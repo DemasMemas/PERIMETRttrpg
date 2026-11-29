@@ -195,6 +195,6 @@ module.exports=async({page,peer,request,token,lobby,location,url,rules,safeSessi
     saved=await request(`/lobbies/characters/${actor.id}`,null,token,'GET');
     assert.equal(Number(saved.data.skills.physical.strength.bonus)||0,0,'временный бонус не записывается в постоянный');
     await require('./character_scout.browser.cjs')({page,peer,request,token,lobby,location,url,safeSession,click});
-    fs.writeFileSync(path.join(safeSession.artifacts,'traits-runtime.json'),JSON.stringify({scene:'копия Припяти',surgeonWithoutKit:true,surgeonLimbHp:1,surgeonPain:5,
+    fs.writeFileSync(path.join(safeSession.artifacts,'traits-runtime.json'),JSON.stringify({scene:'копия локации',surgeonWithoutKit:true,surgeonLimbHp:1,surgeonPain:5,
         sniperAnnouncement:true,threeCardsBothClients:true,preservedAfterReload:true,oneSelectionBothClients:true,cyclicTraumaTable:true,socialTargetTags:true,balabolMemory:true,twoOwnedWeaponsIncludingBackpack:true,hunterVegetationContext:true,trueSightRealClonePrivate:true,brigadierRealResponseBothClients:true,brigadierNextNonSocialRoll:true,scoutTerritoryUi:true,standaloneEvasionExpiryBothClients:true,firefighterNearbyBothClients:true},null,2));
 };

@@ -31,6 +31,8 @@ Thumbs.db
 # Local agent metadata
 .agents/
 .codex/
+/.private-testing/
+/AGENTS.override.md
 
 # Temporary files
 *.tmp

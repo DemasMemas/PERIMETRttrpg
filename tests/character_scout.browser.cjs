@@ -67,7 +67,7 @@ module.exports=async({page,peer,request,token,lobby,location,url,safeSession,cli
     }
     await click('.scout-view-exit',peer);
     await peer.until('!window.isLocationActive&&!window.locationScoutView','осмотр завершён без входа персонажа в мир');
-    fs.writeFileSync(path.join(safeSession.artifacts,'scout-before-placement.json'),JSON.stringify({scene:'копия Припяти',gmTwoClicks:true,realPlayer:true,noPlacement:true,noMovementOrApSpent:true,coneHidesRearTarget:true,exitRestoresWorldMap:true},null,2));
+    fs.writeFileSync(path.join(safeSession.artifacts,'scout-before-placement.json'),JSON.stringify({scene:'копия локации',gmTwoClicks:true,realPlayer:true,noPlacement:true,noMovementOrApSpent:true,coneHidesRearTarget:true,exitRestoresWorldMap:true},null,2));
 
     assert.ok(view.targets.some(target=>target.character_id===front.character_id));
     assert.ok(!view.targets.some(target=>target.character_id===rear.id));
@@ -86,7 +86,7 @@ module.exports=async({page,peer,request,token,lobby,location,url,safeSession,cli
     const ids=[shooter.id,observer.id,front.character_id,rear.id].map(id=>combat.characters.find(actor=>actor.character_id===id).location_character_id);
     const [shooterId]=ids;
     await peer.evaluate(`(async()=>{await enterLocation(${location.id});const g=L.sceneGraphicsForTest();g.controls.target.set(41.5,1,51.5);g.camera.position.set(49.5,14,52.5);g.controls.update()})()`);
-    await peer.until('window.isLocationActive&&document.getElementById("scene-loading-screen").classList.contains("is-hidden")','игрок вошёл в Припять с группой');
+    await peer.until('window.isLocationActive&&document.getElementById("scene-loading-screen").classList.contains("is-hidden")','игрок вошёл в Локация с группой');
     const weaponSlot='[data-equipment-open="weapon-0"]';
     const openWeapon=async()=>{
         await peer.evaluate(`window.openCharacterSheet(${shooter.id},'equipment')`);
@@ -144,5 +144,5 @@ module.exports=async({page,peer,request,token,lobby,location,url,safeSession,cli
     assert.equal(normalDifficulty-scoutedDifficulty,1);
     assert.equal((await sheet(observer.id)).data.health.stress,2);
     await request(url+'/combat/end',{},token);
-    fs.writeFileSync(path.join(safeSession.artifacts,'observer-next-combat.json'),JSON.stringify({scene:'копия Припяти',scoutedDifficulty,normalDifficulty,stressWithoutScout:2,worldGroup:true,realPlayerShots:true},null,2));
+    fs.writeFileSync(path.join(safeSession.artifacts,'observer-next-combat.json'),JSON.stringify({scene:'копия локации',scoutedDifficulty,normalDifficulty,stressWithoutScout:2,worldGroup:true,realPlayerShots:true},null,2));
 };

@@ -1,7 +1,7 @@
 const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path');
 
 module.exports=async({page,peer,request,token,lobby,character,rules,safeSession,click})=>{
-    const fixture=JSON.parse(fs.readFileSync(path.resolve(__dirname,'../tmp/pripyat-regression.json'),'utf8'));
+    const fixture=JSON.parse(fs.readFileSync(path.resolve(__dirname,'../tmp/quarter-regression.json'),'utf8'));
     const location=await request(`/lobbies/${lobby.id}/locations`,{...fixture,objects:undefined,world_tile_x:8,world_tile_z:8},token);
     const url=`/lobbies/${lobby.id}/locations/${location.id}`;
     await request(url+'/objects/batch',{objects:fixture.objects},token);
@@ -21,9 +21,9 @@ module.exports=async({page,peer,request,token,lobby,character,rules,safeSession,
     const targetId=initial.characters.find(c=>c.character_id===victim.id).location_character_id;
     for(const client of [page,peer]){
         await client.evaluate(`window.closeCharacterSheet?.();(async()=>{window.L=await import('/static/js/locationScene.js');await enterLocation(${location.id})})()`);
-        await client.until('window.locationControls&&document.getElementById("scene-loading-screen").classList.contains("is-hidden")','копия Припяти загружена');
+        await client.until('window.locationControls&&document.getElementById("scene-loading-screen").classList.contains("is-hidden")','копия локации загружена');
         await client.evaluate(`window.openCharacterSheet(${character.id},'skills')`);
-        await client.until('document.querySelector("#sheet-tab-skills [name=\\"skills.physical.agility.base\\"]")','лист в Припяти открыт');
+        await client.until('document.querySelector("#sheet-tab-skills [name=\\"skills.physical.agility.base\\"]")','лист в локации открыт');
     }
     await page.evaluate('window.closeCharacterSheet();L.requestCombatStartForAttack('+character.id+')');
     await page.until('document.querySelector(".combat-participant-clear")','выбор участников с инициатором');
@@ -73,5 +73,5 @@ module.exports=async({page,peer,request,token,lobby,character,rules,safeSession,
     assert.equal(state.round_number,4);assert.equal(state.current_character.action_points_current,5,'с четвёртого раунда бонус ОД закончился');
     await request(url+'/combat/end',{},token);
     await require('./character_traits_runtime.browser.cjs')({page,peer,request,token,lobby,location,url,rules,safeSession,click,partnerCharacter:character});
-    fs.writeFileSync(path.join(safeSession.artifacts,'character-traits-combat.json'),JSON.stringify({scene:'копия Припяти',bulkInitiativeClear:true,initiatorPreserved:true,firstRoundAp:6,freeSwing:true,discountedBlock:true,liveShotBothClients:true,roundFourAp:5},null,2));
+    fs.writeFileSync(path.join(safeSession.artifacts,'character-traits-combat.json'),JSON.stringify({scene:'копия локации',bulkInitiativeClear:true,initiatorPreserved:true,firstRoundAp:6,freeSwing:true,discountedBlock:true,liveShotBothClients:true,roundFourAp:5},null,2));
 };

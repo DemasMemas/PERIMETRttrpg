@@ -79,5 +79,5 @@ module.exports=async({peer,request,recipient,token,api,read})=>{
     await peer.until("window.locationCombatState?.area_effects?.some(a=>a.shape==='flame_rectangle'&&Array.isArray(a.cells))",'Область огня пришла настоящим сетевым событием');
     await request(loc+'/combat/end',{},token);
     console.log(JSON.stringify({salvage_ui:true,normal_player:true,weapon_removed:true,real_materials:true,
-        flame_mount_ui:true,fuel_and_air:true,mouse_target_selection:true,fire_area_network:true,isolated_pripyat:true}));
+        flame_mount_ui:true,fuel_and_air:true,mouse_target_selection:true,fire_area_network:true,isolated_quarter:true}));
 };

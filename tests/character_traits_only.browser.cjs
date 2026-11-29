@@ -1,4 +1,4 @@
-// Короткий профиль действующих свойств на копии Припяти с двумя клиентами.
+// Короткий профиль действующих свойств на копии локации с двумя клиентами.
 const assert=require('node:assert/strict');
 const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 module.exports=async({page,request,token,lobby,base,connect,debugPort,safeSession})=>{

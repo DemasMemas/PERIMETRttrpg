@@ -1,4 +1,4 @@
-// Три настоящих фонаря в ночной Припяти: один ракурс, выключено/включено.
+// Три настоящих фонаря в ночной локации: один ракурс, выключено/включено.
 const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path');
 module.exports=async({page,request,token,lobby,offered,loc,safeSession})=>{
     assert.equal(process.env.VTT_SAFE_SCENARIO,'lights');assert.ok(safeSession.verified);
@@ -223,7 +223,7 @@ module.exports=async({page,request,token,lobby,offered,loc,safeSession})=>{
     const open=await sample();
     const wall=await request(loc+'/objects',{type:'wall',name:'Проверка тени фонаря',tile_x:2,tile_y:35,
         properties:{rotation:0,dimensions:{width:4,depth:.25,height:3},level:0}},token);
-    await page.until(`L.sceneGraphicsForTest().roots.some(mesh=>mesh.userData.locationObjectId===${wall.id})`,'Настоящая стена в Припяти');
+    await page.until(`L.sceneGraphicsForTest().roots.some(mesh=>mesh.userData.locationObjectId===${wall.id})`,'Настоящая стена в локации');
     const blocked=await sample();await shot('lamp-wall-shadow');
     assert.ok(open[0]-blocked[0]>5,'Стена перекрывает луч до пола');
     assert.ok(Math.abs(blocked[1]-open[1])<4,'Вне конуса пол сохраняет яркость');
@@ -540,5 +540,5 @@ module.exports=async({page,request,token,lobby,offered,loc,safeSession})=>{
     assert.equal(winter.terrain.shaderErrors,0,'Снег и лёд сохраняют свои материалы');
     assert.equal(winter.error,0);
     fs.writeFileSync(path.join(safeSession.artifacts,'group-winter-lights.json'),JSON.stringify(winter,null,2));
-    console.log('Ближний свет: три фонаря, настоящая ночная Припять, одинаковые камера и пробы земли; результат сохранён.');
+    console.log('Ближний свет: три фонаря, настоящая ночная Локация, одинаковые камера и пробы земли; результат сохранён.');
 };

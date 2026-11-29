@@ -234,5 +234,5 @@ module.exports = async ({page, request, token, lobby, offered, loc, npc, safeSes
     for (const [index,name] of ['visor-front','visor-right','visor-left'].entries()) {
         fs.writeFileSync(path.join(safeSession.artifacts,name+'.png'),Buffer.from(views[index],'base64'));
     }
-    console.log('ПНВ в Припяти: дневное и ночное усиление, туман, разряд фонаря без движения и установка ПНВ на встроенное забрало.');
+    console.log('ПНВ в локации: дневное и ночное усиление, туман, разряд фонаря без движения и установка ПНВ на встроенное забрало.');
 };

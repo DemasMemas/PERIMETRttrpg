@@ -25,7 +25,7 @@ module.exports=async({page,request,token,lobby,base,safeSession})=>{
     await request(api+'/time',{game_day:clock.game_day,game_time_minutes:clock.game_time_minutes+241},token,'PATCH');
     await request(loc+'/spawn_character',{character_id:character.id,tile_x:41,tile_y:48},token);
     const href=base+api+'/page?location='+location.id,epoch=await page.evaluate('performance.timeOrigin');
-    await page.call('Page.navigate',{url:href});await waitForDocument(page,{href,afterEpoch:epoch,label:'Размещение станка в Припяти'});
+    await page.call('Page.navigate',{url:href});await waitForDocument(page,{href,afterEpoch:epoch,label:'Размещение станка в локации'});
     await page.until(`window.currentLocationId===${location.id}&&document.getElementById('scene-loading-screen').classList.contains('is-hidden')`,'Сцена готова');
     await page.evaluate("if(!window.locationEditMode)window.toggleEditMode();true");
     const key = (type, code) => page.call('Input.dispatchKeyEvent', { type, code, key: code.slice(-1).toLowerCase() });
@@ -78,7 +78,7 @@ module.exports=async({page,request,token,lobby,base,safeSession})=>{
     await page.until("[...document.querySelectorAll('select[aria-label=\"Инструменты для модификации\"] option')].some(o=>o.textContent.includes('Кустарный станок оружейника'))",'Размещённый станок доступен для модификаций');
     await page.evaluate("(()=>{const t=document.querySelector('select[aria-label=\"Инструменты для модификации\"]');t.value=[...t.options].find(o=>o.textContent.includes('Кустарный станок оружейника')).value;t.dispatchEvent(new Event('change'));document.querySelector('[data-modification-id=weapon-c23]').click();})()");
     await page.until("document.getElementById('crafting-modal')?.innerText.includes('1 заряд · 15 мин')",'Получена действующая оценка установки со станком');
-    console.log('Станок: размещение мышью, синхронизация, заправка и выбор для модификаций проверены в Припяти.');
+    console.log('Станок: размещение мышью, синхронизация, заправка и выбор для модификаций проверены в локации.');
     await page.evaluate("document.getElementById('crafting-modal').closeCrafting();true");
     const generator=await request(loc+'/objects',{name:'Электрогенератор',type:'household_generator',tile_x:41,tile_y:47,properties:{}},token);
     const stored=await request('/lobbies/characters/'+character.id,null,token,'GET');

@@ -1,4 +1,4 @@
-// №150: три каталожных бинокля в осмотре территории на копии Припяти.
+// №150: три каталожных бинокля в осмотре территории на копии локации.
 const assert = require('node:assert/strict');
 
 module.exports = async ({page, request, token, lobby, offered, loc, locationId}) => {
@@ -66,6 +66,6 @@ module.exports = async ({page, request, token, lobby, offered, loc, locationId})
     const daytime = await request(scoutUrl, {item_path:['inventory','pockets',0]}, token);
     assert.equal(daytime.check.item_bonus, 10);
     await page.evaluate(`window.enterLocation(${locationId}).then(()=>true)`);
-    await page.until("window.isLocationActive&&document.getElementById('scene-loading-screen').classList.contains('is-hidden')", 'Возврат ГМа в Припять');
+    await page.until("window.isLocationActive&&document.getElementById('scene-loading-screen').classList.contains('is-hidden')", 'Возврат ГМа в Локация');
     console.log('Бонусы биноклей +10/+10/+15. Обычный работает днём, обе ночные модели видят цель в темноте. Осмотр из точки ГМа и выход через меню подтверждены.');
 };

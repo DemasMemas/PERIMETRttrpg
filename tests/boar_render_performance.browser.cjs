@@ -1,4 +1,4 @@
-// Одинаковые камеры и сохранённая копия Припяти; только собственный Chrome.
+// Одинаковые камеры и сохранённая копия локации; только собственный Chrome.
 const fs=require('node:fs'),path=require('node:path');
 module.exports=async({page,safeSession,boars})=>{
     const result=await page.evaluate(`(async()=>{

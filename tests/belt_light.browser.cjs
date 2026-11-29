@@ -90,7 +90,7 @@ module.exports=async({page,request,token,lobby,offered,loc,npc,safeSession})=>{
         await page.evaluate("document.querySelector('.loadout-slot[data-equipment-open=weapon--1]').click();true");
         await page.until("(()=>{const grid=document.querySelector('[data-weapon-index=\"-1\"] .weapon-summary-grid');return grid?.getBoundingClientRect().width>0&&[...grid.children].every(cell=>{const label=cell.querySelector('strong').getBoundingClientRect(),r=cell.getBoundingClientRect();return label.right<=r.right+.5})})()",'Характеристики кулаков не перекрываются '+width);
     }
-    console.log('Свет на поясе: штатная установка g62, перенос включённого фонаря из руки за 3 ОД, обе руки доступны оружию, настоящий луч и два ракурса Припяти, ХИС без сброса таймера, четыре настольных размера.');
+    console.log('Свет на поясе: штатная установка g62, перенос включённого фонаря из руки за 3 ОД, обе руки доступны оружию, настоящий луч и два ракурса локации, ХИС без сброса таймера, четыре настольных размера.');
     evidence?.publish({images:['belt-light-before-hand.png','belt-light-after-belt.png','belt-light-other-angle.png','belt-his-1280x720.png'],
         controls:{random:'Бросков в этом сценарии нет',time:'ХИС активируется на 1800 игровых секунд; ход времени не ускоряется'},
         limitations:['Высота луча проверена стоя; сидя и лёжа отдельно визуально не проверялись.',

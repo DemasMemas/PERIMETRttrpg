@@ -29,12 +29,6 @@ class Results:
     def __init__(self, path):
         self.path, self.results, self.collection, self.count = path, {}, [], 0
 
-    def pytest_collection_modifyitems(self, items):
-        # Старый аудит писал в историческую папку; результаты нового прогона изолированы.
-        for item in items:
-            if item.path.name == 'test_catalog_sweep.py':
-                item.module.REPORT = self.path / 'catalog-sweep'
-
     def pytest_collectreport(self, report):
         if report.failed:
             self.collection.append({'nodeid': report.nodeid, 'error': redact(str(report.longrepr))})

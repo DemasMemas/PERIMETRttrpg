@@ -1,4 +1,4 @@
-// Выстрелы, слух и раундовый спад у двух клиентов на копии Припяти.
+// Выстрелы, слух и раундовый спад у двух клиентов на копии локации.
 const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path');
 const {waitForDocument}=require('./durable_reload.browser.cjs');
 module.exports=async({page,peer,request,token,lobby,url,actor,victim,actorId,victimId,safeSession,enter})=>{
@@ -38,7 +38,7 @@ module.exports=async({page,peer,request,token,lobby,url,actor,victim,actorId,vic
     const saved=await request(`/lobbies/characters/${actor.id}`,null,token,'GET');
     assert.ok(saved.data.health.effects.some(e=>e.type==='deafness'&&e.value===60));
     assert.equal(saved.data.weapons[0].ammo,8);
-    fs.writeFileSync(path.join(safeSession.artifacts,'noise.json'),JSON.stringify({scene:'копия Припяти',twoClients:true,
+    fs.writeFileSync(path.join(safeSession.artifacts,'noise.json'),JSON.stringify({scene:'копия локации',twoClients:true,
         shotNoise:80,outdoorReceivedPerShot:40,accumulated:80,hearingPenalty:-5,afterRound:60,reloadDidNotRepeatNoise:true,ammoRemaining:8},null,2));
     console.log('Шум: два выстрела, два клиента, штраф слуха, спад по раунду и reload — проверено.');
 };

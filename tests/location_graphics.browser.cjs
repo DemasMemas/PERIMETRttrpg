@@ -1,4 +1,4 @@
-// Одинаковые камеры и полная копия Припяти; рабочая БД не используется.
+// Одинаковые камеры и полная копия локации; рабочая БД не используется.
 const fs=require('node:fs'),path=require('node:path'),assert=require('node:assert/strict');
 module.exports=async({page,safeSession,request,token,lobby,location,actor})=>{
     await page.evaluate(`Boolean(window.G=L.sceneGraphicsForTest())`);
@@ -73,12 +73,12 @@ module.exports=async({page,safeSession,request,token,lobby,location,actor})=>{
         const roots=G.roots.filter(r=>{const o=r.userData.locationObject,p=o.properties||{};return o.type==='wall'&&p.layout_generation?.version===1&&['damaged','ruins'].includes(p.layout_generation.condition)&&p.dimensions.height<2.4;});
         return roots.map(r=>{const ys=new Set();r.traverse(m=>{if(!m.isMesh)return;const p=m.geometry.attributes.position;for(let i=0;i<p.count;i++)ys.add(p.getY(i).toFixed(5))});return{id:r.userData.locationObjectId,levels:ys.size};});
     })()`);
-    assert.ok(result.partitions.length>0);assert.ok(result.partitions.every(p=>p.levels>6),'Неполные перегородки исходной Припяти имеют рваный профиль');
+    assert.ok(result.partitions.length>0);assert.ok(result.partitions.every(p=>p.levels>6),'Неполные перегородки исходной локации имеют рваный профиль');
     result.floorAttachments=[];
     for(const level of [0,1,0]){
         await page.evaluate(`(()=>{G.controls.target.set(30,2,32);G.camera.position.set(34,10,38);G.controls.update();L.setLocationViewLevel(${level});})()`);
         await new Promise(r=>setTimeout(r,250));
-        const state=await page.evaluate(`(()=>{const roots=G.roots.filter(r=>r.userData.locationObject.properties?.building_id==='pripyat-4'&&r.userData.locationObject.properties.level===1&&r.userData.floorAttachedMeshes?.length);
+        const state=await page.evaluate(`(()=>{const roots=G.roots.filter(r=>r.userData.locationObject.properties?.building_id==='quarter-4'&&r.userData.locationObject.properties.level===1&&r.userData.floorAttachedMeshes?.length);
             const meshes=roots.flatMap(r=>r.userData.floorAttachedMeshes);
             const visible=meshes.filter(m=>m.visible).length,shadowVisible=G.shadowPass.run(()=>meshes.filter(m=>m.visible).length);
             const root=roots.slice().sort((a,b)=>a.position.distanceTo(G.controls.target)-b.position.distanceTo(G.controls.target))[0],p=root.position.clone().project(G.camera),rect=G.renderer.domElement.getBoundingClientRect();
@@ -86,7 +86,7 @@ module.exports=async({page,safeSession,request,token,lobby,location,actor})=>{
             const target=G.sun.shadow.map,center=new T.Vector3(30,3.4,33).project(G.sun.shadow.camera),data=new Uint8Array(256*256*4);
             const sx=Math.max(0,Math.min(target.width-256,Math.round((center.x+1)*target.width/2)-128)),sy=Math.max(0,Math.min(target.height-256,Math.round((center.y+1)*target.height/2)-128));
             G.renderer.readRenderTargetPixels(target,sx,sy,256,256,data);let hash=2166136261;for(const byte of data)hash=Math.imul(hash^byte,16777619);
-            let floorCasters=0;G.shadowPass.run(()=>G.roots.filter(r=>r.userData.locationObject.type==='floor'&&r.userData.locationObject.properties?.building_id==='pripyat-4'&&r.userData.locationObject.properties.level===1).forEach(r=>r.traverseVisible(m=>{if(m.isMesh&&m.castShadow)floorCasters++})));
+            let floorCasters=0;G.shadowPass.run(()=>G.roots.filter(r=>r.userData.locationObject.type==='floor'&&r.userData.locationObject.properties?.building_id==='quarter-4'&&r.userData.locationObject.properties.level===1).forEach(r=>r.traverseVisible(m=>{if(m.isMesh&&m.castShadow)floorCasters++})));
             return {count:meshes.length,visible,shadowVisible,floorCasters,shadowHash:hash>>>0,pickRoots:roots.filter(r=>r.visible).length,hitType:hit?.userData.locationObject.type,hitLevel:hit?.userData.locationObject.properties.level};})()`);
         assert.ok(state.count>0);assert.equal(state.visible,level?state.count:0);assert.equal(state.shadowVisible,state.count,'Скрытие камерой не убирает физические тени этажа');
         assert.equal(state.pickRoots,level?state.pickRoots:0,'Проёмы верхнего этажа не перехватывают выбор снизу');
@@ -123,9 +123,9 @@ module.exports=async({page,safeSession,request,token,lobby,location,actor})=>{
     // сохраняет исходное изображение, обновления геометрии и видимость этажей.
     await page.evaluate('Boolean(window.__quarterPerf=G)');
     await require('./location_render_batches.browser.cjs')(page);
-    // Новая генерация в копии существующей Припяти, после сравнения скорости.
+    // Новая генерация в копии существующей локации, после сравнения скорости.
     const url='/lobbies/'+lobby.id+'/locations/'+location.id;
-    const old=await page.evaluate(`G.roots.filter(r=>r.userData.locationObject.properties?.building_id==='pripyat-7').map(r=>({id:r.userData.locationObject.id,level:r.userData.locationObject.properties.level||0}))`);
+    const old=await page.evaluate(`G.roots.filter(r=>r.userData.locationObject.properties?.building_id==='quarter-7').map(r=>({id:r.userData.locationObject.id,level:r.userData.locationObject.properties.level||0}))`);
     const plan=await page.evaluate(`(async()=>{const H=await import('/static/js/locationHouseGenerator.js');return H.planBuildingShell({minX:24,minZ:53,width:12,depth:10,storeys:2,basements:0,wealth:'ordinary',condition:'ruins',buildingId:'graphics-ruins',seed:'damage-20261102',roofType:'flat'});})()`);
     assert.equal(plan.error,undefined);assert.ok(plan.objects.some(o=>o.properties.structural_debris));
     for(const level of [...new Set(old.map(o=>o.level))])await request(url+'/objects/batch',{object_ids:old.filter(o=>o.level===level).map(o=>o.id),level},token,'DELETE');

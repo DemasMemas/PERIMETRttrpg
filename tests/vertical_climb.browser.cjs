@@ -6,7 +6,7 @@ module.exports=async({page,request,token,lobby,base,connect,debugPort,safeSessio
     const protocol=await connect(version.webSocketDebuggerUrl);
     let peer,context;
     const results=[];
-    const save=()=>fs.writeFileSync(path.join(safeSession.artifacts,'vertical-climb.json'),JSON.stringify({scene:'копия Припяти',twoClients:true,results},null,2));
+    const save=()=>fs.writeFileSync(path.join(safeSession.artifacts,'vertical-climb.json'),JSON.stringify({scene:'копия локации',twoClients:true,results},null,2));
     const click=async(client,selector)=>{
         await client.call('Page.bringToFront');
         const point=await client.evaluate(`(()=>{const e=document.querySelector(${JSON.stringify(selector)});if(!e||e.disabled)throw Error('Кнопка недоступна');const r=e.getBoundingClientRect();return{x:r.left+r.width/2,y:r.top+r.height/2}})()`);
@@ -24,7 +24,7 @@ module.exports=async({page,request,token,lobby,base,connect,debugPort,safeSessio
         await peer.until('typeof enterLocation==="function"&&window.socket?.connected','клиент игрока готов');
         await peer.evaluate(`(async()=>{window.L=await import('/static/js/locationScene.js');window.T=await import('three');await enterLocation(${location.id})})()`);
         for(const client of [page,peer]) {
-            await client.until(`(()=>{try{return L.characterPose(${actor.id})&&window.locationControls}catch{return false}})()`,'Припять загружена');
+            await client.until(`(()=>{try{return L.characterPose(${actor.id})&&window.locationControls}catch{return false}})()`,'Локация загружена');
             await client.evaluate(`window.climbMoves=[];window.climbRejected=[];void socket.on('character_moved',e=>climbMoves.push(e));void socket.on('movement_rejected',e=>climbRejected.push(e))`);
         }
         await require('./climb_landing.browser.cjs')({page,peer,request,token,lobby,location,actor,player,safeSession,click});
@@ -153,7 +153,7 @@ module.exports=async({page,request,token,lobby,base,connect,debugPort,safeSessio
         await request(url+'/combat/end',{},token);
         const fresh=await request(sheetUrl,null,token,'GET');
         await request(sheetUrl,{data:{...fresh.data,skills:{physical:{strength:{base:10,bonus:0}}},health:{current:700,max:700,painLevel:0,effects:[],psyState:0}}},token,'PUT');
-        console.log('PASS: Припять, оба способа оплаты/бонусы, выбор кнопками, категория ГМа, подъём/спуск указателем, падение и три клетки перелезания у двух клиентов');
+        console.log('PASS: Локация, оба способа оплаты/бонусы, выбор кнопками, категория ГМа, подъём/спуск указателем, падение и три клетки перелезания у двух клиентов');
     } finally {
         peer?.close();if(context)await protocol.call('Target.disposeBrowserContext',{browserContextId:context.browserContextId});protocol.close();
     }

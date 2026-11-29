@@ -49,7 +49,7 @@ test('new outdoor variants are available for ordinary placement',async()=>{
 });
 test('new partitions never end inside an exterior window opening',async()=>{
     const {I,H,A}=await modules();
-    for(const seed of ['0','1','2','3','pripyat-2-2026']){
+    for(const seed of ['0','1','2','3','quarter-2-2026']){
         const shell=H.planBuildingShell({minX:2,minZ:2,width:16,depth:12,storeys:1,buildingId:'b',seed}).objects;
         const plan=I.planBuildingInterior(shell,{buildingId:'b',seed});
         for(const o of plan.objects.filter(o=>o.type==='wall')){

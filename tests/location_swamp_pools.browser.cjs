@@ -6,13 +6,13 @@ const { spawnSync } = require('node:child_process');
 module.exports = async ({ page, request, token, lobby, safeSession }) => {
     const root = path.join(__dirname, '..');
     const python = path.join(root, '.venv', 'Scripts', 'python.exe');
-    const code = `import sys,json;sys.path.insert(0,${JSON.stringify(root)});from scripts.seed_visual_test_location import _stress_tiles;print(json.dumps(_stress_tiles()))`;
+    const code = `import sys,json;sys.path.insert(0,${JSON.stringify(root)});from pathlib import Path;sys.path.insert(0,str(Path(sys.path[0])/"tests/helpers"));from location_layouts import extended_terrain;print(json.dumps(extended_terrain()))`;
     const generated = spawnSync(python, ['-I', '-B', '-c', code],
         { cwd: root, encoding: 'utf8', maxBuffer: 8 * 1024 * 1024 });
     assert.equal(generated.status, 0, generated.stderr);
     const tiles = JSON.parse(generated.stdout);
     const location = await request(`/lobbies/${lobby.id}/locations`, {
-        name: 'Визуальный полигон 2 — копия проверки болотных луж',
+        name: 'Болотная низина',
         world_tile_x: 12, world_tile_z: 7, grid_width: 64, grid_height: 56,
         tiles_data: tiles,
     }, token);

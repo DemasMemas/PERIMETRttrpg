@@ -1,4 +1,4 @@
-// Укрытия на копии Припяти: настоящая сцена и обычные действия инвентаря.
+// Укрытия на копии локации: настоящая сцена и обычные действия инвентаря.
 const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path');
 const {loadFixture,waitForDocument}=require('./durable_reload.browser.cjs');
 module.exports=async({page,request,token,lobby,base,safeSession})=>{
@@ -17,7 +17,7 @@ module.exports=async({page,request,token,lobby,base,safeSession})=>{
     const anchor=await request(loc+'/objects',{name:'Окно для занавески',type:'window',tile_x:42,tile_y:48,
         properties:{elevation:1,is_open:true,dimensions:{width:1.2,depth:.14,height:1}}},token);
     const href=base+api+'/page?location='+location.id,epoch=await page.evaluate('performance.timeOrigin');
-    await page.call('Page.navigate',{url:href});await waitForDocument(page,{href,afterEpoch:epoch,label:'Укрытия в Припяти'});
+    await page.call('Page.navigate',{url:href});await waitForDocument(page,{href,afterEpoch:epoch,label:'Укрытия в локации'});
     await page.until(`window.currentLocationId===${location.id}&&document.getElementById('scene-loading-screen').classList.contains('is-hidden')`,'Сцена готова');
     await page.evaluate(`(async()=>{window.L=await import('/static/js/locationScene.js');window.currentLocationCharacterId=${actor.id};window.__coverEvents=[];socket.on('location_object_created',e=>__coverEvents.push(e));})()`);
     const models=await page.evaluate(`(async()=>{const T=await import('three'),{createHouseholdModel}=await import('/static/js/locationHouseholdModels.js'),{LOCATION_ASSETS}=await import('/static/js/locationAssetCatalog.js');
@@ -65,5 +65,5 @@ module.exports=async({page,request,token,lobby,base,safeSession})=>{
     const after=state.characters.find(c=>c.character_id===actor.id);
     assert.equal(after.action_points_current,after.action_points_max-3,'Остаток 3 ОД оплачен в следующем ходу один раз');
     await request(loc+'/combat/end',{},token);
-    console.log('Укрытия: размещение, снятие, занавеска на окно и установка за 5 ОД через следующий ход проверены в Припяти.');
+    console.log('Укрытия: размещение, снятие, занавеска на окно и установка за 5 ОД через следующий ход проверены в локации.');
 };

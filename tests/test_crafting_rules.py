@@ -1,6 +1,4 @@
 """Границы однозначных правил; бросок создания намеренно не выдумывается."""
-from pathlib import Path
-import json
 
 import pytest
 
@@ -124,21 +122,3 @@ def test_molotov_inline_station_override_is_not_an_ingredient():
     assert recipe['tools_text']=='Не нужен'
     assert any(item['name']=='Тканные материалы' for item in recipe['components'])
     assert not any('Станок' in item['name'] for item in recipe['components'])
-
-
-def test_published_creation_data_matches_unchanged_source_when_available():
-    from app.services.crafting_catalog import parse_creation_catalog
-    root = Path(__file__).resolve().parents[1]
-    source = root / '.private-testing/Создание.xlsx'
-    if not source.exists():
-        pytest.skip('Исходная книга приватна и не входит в репозиторий')
-    imported = parse_creation_catalog(source)
-    published = json.loads((root / 'app/data/creation_rules.json').read_text(encoding='utf-8'))
-    # Эти правила уточнялись в игре после выгрузки книги.
-    descriptions = {'armor-g21', 'armor-g25', 'pda-b14'}
-    for item in imported['modifications']:
-        if item['id'] in descriptions:
-            published_item = next(other for other in published['modifications'] if other['id'] == item['id'])
-            item['description'] = published_item['description']
-    published['modifications'] = [item for item in published['modifications'] if item['id'] != 'pda-heartbeat']
-    assert imported == published

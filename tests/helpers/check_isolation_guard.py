@@ -395,7 +395,7 @@ class AutotestGatePChecks(unittest.TestCase):
 
     def test_unapproved_modules_nodes_suffixes_and_directories_rejected_before_collection(self):
         bad = ['test_deferred_actions.py',
-               'test_consumable_use.py', 'test_consumable_profile_catalog_coverage.py',
+               'test_consumable_use.py', 'test_unlisted_module.py',
                'test_lobby_api.py', 'test_unknown.py', '-k', '--collect-only', 'tests']
         for module in self.modules:
             bad.extend([module + '::test_any', module + '[case]', module + '::test_any[case]'])
@@ -470,7 +470,7 @@ class AutotestGateANChecks(unittest.TestCase):
 
     def test_foreign_migration_nodes_parameters_paths_and_options_rejected_early(self):
         bad = ['test_deferred_actions.py', 'test_consumable_rename.py', 'test_lobby_api.py',
-               'test_consumable_profile_catalog_coverage.py', 'test_location_building_anomalies.py',
+               'test_unlisted_module.py', 'test_location_building_anomalies.py',
                'test_deferred_actions.py::test_deferred_table_migration_round_trip',
                'test_consumable_use.py::test_consumable_migration_round_trip',
                'test_character_access.py::test_editor_can_save_but_viewer_cannot',
@@ -562,7 +562,7 @@ class AutotestGateMDChecks(unittest.TestCase):
         bad = ['test_deferred_actions.py', 'test_deferred_actions.py::test_deferred_table_migration_round_trip',
                'test_deferred_actions.py::test_other', 'test_consumable_use.py', 'test_consumable_rename.py',
                'test_lobby_api.py', 'test_location_building_anomalies.py',
-               'test_consumable_profile_catalog_coverage.py', '-k', '--pyargs', '--noconftest', 'tests']
+               'test_unlisted_module.py', '-k', '--pyargs', '--noconftest', 'tests']
         for node in self.nodes:
             bad.extend([node + '[case]', node + '::other'])
         for module in self.modules:
@@ -642,7 +642,7 @@ class AutotestGateXChecks(unittest.TestCase):
                 'test_character_interactions.py::test_trade_moves_both_offers_atomically_and_costs_two_ap',
                 'test_combat_explosions.py::test_projectile_detonates_at_ammunition_range',
                 'test_lobby_api.py::test_gm_full_heal_restores_body_and_rejects_player',
-                'test_consumable_profile_catalog_coverage.py', 'test_location_building_anomalies.py',
+                'test_unlisted_module.py', 'test_location_building_anomalies.py',
                 '-k', '--collect-only', '--pyargs', '--noconftest', 'tests']
         for node in self.nodes:
             bad.extend([node + '[case]', node + '::other'])

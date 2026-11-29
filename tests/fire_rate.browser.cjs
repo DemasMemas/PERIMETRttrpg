@@ -47,7 +47,7 @@ module.exports=async({page,request,token,lobby,base,connect,debugPort,safeSessio
         await peer.evaluate(`localStorage.setItem('access_token',${JSON.stringify(observer.access_token)});localStorage.setItem('user_id',${JSON.stringify(String(observer.user_id))});true`);
         for(const client of [page,peer]){
             const href=base+api+'/page?location='+location.id,epoch=await client.evaluate('performance.timeOrigin');
-            await client.call('Page.navigate',{url:href});await waitForDocument(client,{href,afterEpoch:epoch,label:'Припять: скорострельность'});
+            await client.call('Page.navigate',{url:href});await waitForDocument(client,{href,afterEpoch:epoch,label:'Локация: скорострельность'});
             await client.until(`window.socket?.connected&&window.currentLocationId===${location.id}&&document.getElementById('scene-loading-screen').classList.contains('is-hidden')`,'Сцена готова');
             await client.evaluate(`window.openCharacterSheet(${actor.id},'equipment');window.__rateUpdates=[];socket.on('character_data_updated',e=>window.__rateUpdates.push(e));true`);
             await client.until('document.querySelector("#weapons-container")?.textContent.includes("Пистолет Зосимова")','Оружие в листе');
@@ -85,7 +85,7 @@ module.exports=async({page,request,token,lobby,base,connect,debugPort,safeSessio
             await fire(1); // Следующий ход действительно открывает новый лимит.
             await request(combat+'/end_turn',{location_character_id:actorId},token);
         }
-        const result={status:'PASS',runId:safeSession.runId,scene:'Копия Припяти',controlledAttackRoll:15,
+        const result={status:'PASS',runId:safeSession.runId,scene:'Копия локации',controlledAttackRoll:15,
             actionPointFixture:300,targetCoverHP:100000,twoClients:true,rows};
         fs.writeFileSync(path.join(safeSession.artifacts,'fire-rate.json'),JSON.stringify(result,null,2));
     }finally{await peer?.close();if(context)await protocol?.call('Target.disposeBrowserContext',{browserContextId:context.browserContextId});await protocol?.close();}

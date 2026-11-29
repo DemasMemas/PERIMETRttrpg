@@ -1,4 +1,4 @@
-// Мини-осциллограф после штатной установки на копии Припяти, без приборов в руках.
+// Мини-осциллограф после штатной установки на копии локации, без приборов в руках.
 const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path');
 module.exports=async({page,request,token,lobby,loc,characterId,fixture,safeSession})=>{
     const api='/lobbies/'+lobby.id,url='/lobbies/characters/'+characterId;
@@ -37,6 +37,6 @@ module.exports=async({page,request,token,lobby,loc,characterId,fixture,safeSessi
     fresh=await get();await request(url+'/portable-lights',{operation:'dosimeter_toggle',path:['inventory','pockets',doseIndex],source_id:'scope-dose',character_revision:fresh.data._revision},token);
     await page.until("document.querySelectorAll('[data-radio-instruments] article').length===2&&document.querySelector('[data-radio-instruments]')?.innerText.includes('Детектор ДА')",'Выключенный дозиметр исчезает, прежний активный остаётся');
     assert.equal((await get()).data.inventory.pockets.find(i=>i.id==='scope-dose').deviceState.on,false);
-    fs.writeFileSync(path.join(safeSession.artifacts,'pda-instruments.json'),JSON.stringify({scene:'Припять',installedViaCrafting:'pda-b6',radiation:7,detectorBonus:3,avoidanceChance:25,noHands:true,powerOffUpdates:true},null,2));
+    fs.writeFileSync(path.join(safeSession.artifacts,'pda-instruments.json'),JSON.stringify({scene:'Локация',installedViaCrafting:'pda-b6',radiation:7,detectorBonus:3,avoidanceChance:25,noHands:true,powerOffUpdates:true},null,2));
     console.log('Мини-осциллограф: настоящая установка, дозиметр и детектор без рук, радиация7 и отключение прибора.');
 };

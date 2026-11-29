@@ -1,4 +1,4 @@
-// Электроника в Припяти: отдельная БД, настоящий интерфейс и игровой ход времени.
+// Электроника в локации: отдельная БД, настоящий интерфейс и игровой ход времени.
 const assert=require('node:assert/strict');
 const fs=require('node:fs'),path=require('node:path');
 const {loadFixture,waitForDocument}=require('./durable_reload.browser.cjs');
@@ -22,7 +22,7 @@ module.exports=async({page,request,token,lobby,base,connect,debugPort,safeSessio
         job_id:started.result.id,chosen_loss:[]},token);assert.ok(installed.result.success);
     const spawned=await request(loc+'/spawn_character',{character_id:actor.id,tile_x:41,tile_y:48},token);
     const href=base+api+'/page?location='+location.id,epoch=await page.evaluate('performance.timeOrigin');
-    await page.call('Page.navigate',{url:href});await waitForDocument(page,{href,afterEpoch:epoch,label:'Электроника в Припяти'});
+    await page.call('Page.navigate',{url:href});await waitForDocument(page,{href,afterEpoch:epoch,label:'Электроника в локации'});
     await page.until(`window.currentLocationId===${location.id}&&document.getElementById('scene-loading-screen').classList.contains('is-hidden')`,'Сцена готова');
     await page.evaluate(`window.currentLocationCharacterId=${actor.id};window.openCharacterSheet(${actor.id},'inventory').then(()=>true)`);
     await page.until("document.querySelector('[data-widget-key=use]')",'Использование КПК');
@@ -37,7 +37,7 @@ module.exports=async({page,request,token,lobby,base,connect,debugPort,safeSessio
     await request(loc+'/combat/start',{location_character_ids:[spawned.location_character_id],initiator_location_character_id:spawned.location_character_id,initiator_first:true},token);
     const fresh=await request('/lobbies/characters/'+actor.id,null,token,'GET');assert.ok(!fresh.data.health.combatMeta?.pdaDynamo);
     await request(loc+'/combat/end',{},token);
-    console.log('Динамо-машина: кнопка при выключенном экране, начало зарядки, +1% за минуту и остановка при начале боя проверены в Припяти.');
+    console.log('Динамо-машина: кнопка при выключенном экране, начало зарядки, +1% за минуту и остановка при начале боя проверены в локации.');
     await page.evaluate("document.querySelector('[data-pda-close]')?.click();window.closeCharacterSheet();true");
     await request(api+'/weather',{rain:{enabled:false,intensity:0},fog:{enabled:false,intensity:0}},token,'PATCH');
     const pdaUrl='/lobbies/characters/'+actor.id;

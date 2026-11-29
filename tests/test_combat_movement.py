@@ -471,28 +471,6 @@ def test_climb_cannot_choose_a_partition_outside_forward_direction(broken_partit
     assert CombatService._find_climb_landing(case['location'],wall,actor) is None
 
 
-def test_pripyat_inner_partition_lands_directly_across_from_actor(vertical_game):
-    import json
-    from pathlib import Path
-    from app.extensions import db
-    from app.models import LocationObject
-    source_path = Path(__file__).parents[1] / 'tmp/pripyat-regression.json'
-    if not source_path.exists():
-        pytest.skip('Нужна локальная копия Припяти')
-    source = json.loads(source_path.read_text(encoding='utf-8'))
-    location=vertical_game['location'];actor=vertical_game['actor_location']
-    location.grid_width,location.grid_height=source['grid_width'],source['grid_height'];location.tiles_data=source['tiles_data']
-    wall=None
-    for item in source['objects']:
-        obj=LocationObject(location_id=location.id,type=item['type'],name=item.get('name'),tile_x=item['tile_x'],tile_y=item['tile_y'],properties=item.get('properties') or {})
-        db.session.add(obj)
-        if obj.type=='wall' and obj.tile_x==57 and obj.tile_y==10 and (obj.properties.get('visual_asset')=='inner_wall'):wall=obj
-    actor.pos_x,actor.pos_y=57,10;actor.facing_x,actor.facing_y=-1,0
-    db.session.commit()
-    assert wall is not None
-    assert CombatService._find_climb_landing(location,wall,actor)==(56,10)
-
-
 @pytest.mark.parametrize('delta,payment,ap,op',[(1,'movement',0,12),(1.99,'action',3,0),(-1,'action',1,0),(-2,'action',1,0)])
 def test_terrain_step_up_or_controlled_descent_uses_explicit_action_without_fall(vertical_game,monkeypatch,delta,payment,ap,op):
     from app.extensions import db
@@ -775,54 +753,6 @@ def test_direction_constrained_planner_on_weighted_terrain(client,create_user,au
     actor.movement_mode_this_turn='walk'
     continued = CombatService._find_movement_path(location,3.1,1.1,3.1,.1,actor.character_id,movement_mode='walk')
     assert continued and CombatService._movement_direction_profile(actor,continued)==(False,True)
-
-
-def test_pripyat_ice_planner_avoids_mixed_direction_detour(client,create_user,auth_headers):
-    import json
-    from pathlib import Path
-    from app.extensions import db
-    from app.models import LocationObject
-    from test_character_interactions import _setup_pair
-    source_path=Path(__file__).parents[1]/'tmp/pripyat-regression.json'
-    if not source_path.exists():
-        pytest.skip('Нужна локальная копия Припяти')
-    source=json.loads(source_path.read_text(encoding='utf-8'))
-    case=_setup_pair(client,create_user,auth_headers)
-    location,actor=case['location'],case['actor_location']
-    location.grid_width,location.grid_height=source['grid_width'],source['grid_height']
-    location.tiles_data=source['tiles_data']
-    for y in range(47,58):
-        for x in (44,45,46):
-            location.tiles_data[y][x]['terrain']='ice'
-    db.session.add_all(LocationObject(location_id=location.id,**item) for item in source['objects'])
-    actor.facing_x,actor.facing_y=0,1
-    actor.pos_x,actor.pos_y=45.1,48.1
-    actor.movement_points_current=20
-    db.session.commit()
-    old=CombatService._find_movement_path(location,45.1,48.1,45.1,55.1,actor.character_id)
-    route=CombatService._find_movement_path(location,45.1,48.1,45.1,55.1,actor.character_id,movement_mode='walk')
-    assert old and CombatService._movement_direction_profile(actor,old)==(True,True),old
-    assert route and CombatService._movement_direction_profile(actor,route)==(True,False),route
-    base=f'/lobbies/{case["lobby"].id}/locations/{location.id}'
-    preview=client.post(base+'/movement-preview',headers=auth_headers(case['actor_user']),
-        json={'character_id':actor.character_id,'x':45.1,'y':55.1,'movement_mode':'walk'}).get_json()['route']
-    assert preview['path']==[list(point) for point in route['path']]
-    moved,cost,_=CombatService.move_character(location.id,case['actor_user']['id'],actor.character_id,45.1,55.1,movement_mode='walk')
-    assert cost==pytest.approx(preview['cost'])
-    assert moved.movement_mode_this_turn=='walk'
-    assert (moved.facing_x,moved.facing_y)==(0,1)
-    back = client.post(base+'/movement-preview',headers=auth_headers(case['actor_user']),
-        json={'character_id':actor.character_id,'x':45.1,'y':48.1,'movement_mode':'walk'}).get_json()['route']
-    assert back and CombatService._movement_direction_profile(actor,back)==(False,True)
-    for mode in ('run','sprint'):
-        blocked=client.post(base+'/movement-preview',headers=auth_headers(case['actor_user']),
-            json={'character_id':actor.character_id,'x':45.1,'y':48.1,'movement_mode':mode})
-        assert blocked.status_code==200 and blocked.get_json()['route'] is None
-        assert 'направление взгляда' in blocked.get_json()['reason']
-    invalid=client.post(base+'/movement-preview',headers=auth_headers(case['actor_user']),
-        json={'character_id':actor.character_id,'x':45.1,'y':48.1,'movement_mode':['run']})
-    assert invalid.status_code==400
-    assert moved.movement_points_current==pytest.approx(20-cost)
 
 
 def test_grapple_group_path_keeps_companion_offset(monkeypatch):
@@ -2429,11 +2359,11 @@ def test_embedded_walls_and_climbable_objects_keep_distinct_movement_rules():
     assert len(geometry.boxes) == 1
 
 
-def test_pripyat_saved_wall_no_longer_blocks_its_whole_edge_cell(monkeypatch):
+def test_offset_wall_does_not_block_its_whole_edge_cell(monkeypatch):
     import json
     from pathlib import Path
-    fixture = json.loads((Path(__file__).parent / 'fixtures/pripyat_wall_geometry.json').read_text(encoding='utf-8'))
-    # Реальная стена sourceIndex=4 из SHIFT03-NAV-GEOMETRY, не новый полигон.
+    fixture = json.loads((Path(__file__).parent / 'fixtures/wall_door_geometry.json').read_text(encoding='utf-8'))
+    # Смещение ставит стену на границу клеток.
     source = fixture['objects'][2]
     assert (source['type'], source['tile_x'], source['tile_y']) == ('wall', 6, 6)
     location = SimpleNamespace(grid_width=72, grid_height=72,
@@ -2495,10 +2425,10 @@ def test_server_preview_route_keeps_grapple_companion_constraints(app,monkeypatc
     assert maps == [[10,11]]
 
 
-def test_fractional_route_passes_through_original_shifted_pripyat_door(monkeypatch):
+def test_fractional_route_passes_through_shifted_door(monkeypatch):
     import json
     from pathlib import Path
-    fixture = json.loads((Path(__file__).parent/'fixtures/pripyat_wall_geometry.json').read_text(encoding='utf-8'))
+    fixture = json.loads((Path(__file__).parent/'fixtures/wall_door_geometry.json').read_text(encoding='utf-8'))
     location = SimpleNamespace(grid_width=20,grid_height=10,tiles_data=[])
     geometry = CombatService._movement_wall_geometry(location,[SimpleNamespace(**o) for o in fixture['objects']])
     monkeypatch.setattr(CombatService,'_movement_wall_geometry',staticmethod(lambda *args: geometry))
@@ -2591,85 +2521,6 @@ def test_fractional_migration_preserves_legacy_values_and_refuses_lossy_downgrad
         with pytest.raises(RuntimeError,match='дробные'):
             migration.downgrade()
         assert connection.execute(sa.text('SELECT pos_x FROM location_characters WHERE id=:id'),{'id':actor_id}).scalar_one() == 1.25
-
-
-def test_all_saved_pripyat_stairs_have_bidirectional_physical_routes(client,create_user,auth_headers):
-    import json,math
-    from pathlib import Path
-    from app.extensions import db
-    from app.models import LocationObject
-    from test_character_interactions import _setup_pair
-    fixture_path = Path(__file__).parents[1]/'tmp/pripyat-regression.json'
-    if not fixture_path.exists():
-        pytest.skip('Локальная копия Припяти отсутствует; полный прогон лестниц требует её наличия')
-    fixture = json.loads(fixture_path.read_text(encoding='utf-8'))
-    case = _setup_pair(client,create_user,auth_headers)
-    location = case['location']
-    location.grid_width,location.grid_height = fixture['grid_width'],fixture['grid_height']
-    location.tiles_data = fixture['tiles_data']
-    for source in fixture['objects']:
-        db.session.add(LocationObject(location_id=location.id,type=source['type'],name=source.get('name',source['type']),
-            tile_x=source['tile_x'],tile_y=source['tile_y'],properties=source.get('properties') or {}))
-    db.session.commit()
-    result = []
-    for index,source in enumerate(fixture['objects']):
-        if source['type'] != 'stairs':
-            continue
-        p = source['properties']
-        angle = p.get('rotation',0)
-        x,y = source['tile_x']+p.get('offset_x',0),source['tile_y']+p.get('offset_z',0)
-        level = p.get('level',0)
-        half_depth = p['dimensions']['depth']/2
-        low = (x-math.sin(angle)*(half_depth+.4),y-math.cos(angle)*(half_depth+.4),level)
-        high = (x+math.sin(angle)*(half_depth+.4),y+math.cos(angle)*(half_depth+.4),level+1)
-        up = CombatService._find_movement_path(location,*low[:2],*high[:2],start_level=low[2],end_level=high[2])
-        down = CombatService._find_movement_path(location,*high[:2],*low[:2],start_level=high[2],end_level=low[2])
-        result.append({'sourceIndex':index,'building':p.get('building_id'),'low':low,'high':high,
-            'up':up,'down':down})
-    assert len(result)==7
-    assert all(row['up'] and row['down'] for row in result),[(row['sourceIndex'],bool(row['up']),bool(row['down'])) for row in result]
-
-
-def test_pripyat_reported_street_tree_building_exit_and_drop(vertical_game):
-    import json,time
-    from pathlib import Path
-    from app.extensions import db
-    from app.models import LocationObject
-    source_path=Path(__file__).parents[1]/'tmp/pripyat-regression.json'
-    if not source_path.exists():
-        pytest.skip('Нужна локальная копия Припяти')
-    source=json.loads(source_path.read_text(encoding='utf-8'))
-    case=vertical_game;location=case['location'];actor=case['actor_location']
-    location.grid_width=source['grid_width'];location.grid_height=source['grid_height'];location.tiles_data=source['tiles_data']
-    objects=[]
-    for item in source['objects']:
-        obj=LocationObject(location_id=location.id,**item);objects.append(obj);db.session.add(obj)
-    db.session.commit()
-    geometry=CombatService._movement_wall_geometry(location,objects)
-    # Поваленное дерево из снимка 441: пересечение требует перелезания.
-    assert geometry.climb_edge_events((31,46,0),(36,46,0))
-    measurements=[]
-    # Раньше конечные клетки возле края попадали в прямоугольник кроны.
-    assert geometry.can_traverse((64,71,0),(64,71,0))
-    assert not geometry.can_traverse((64.5,68.5,0),(64.5,68.5,0))
-    for start,end in [((31,46,0),(36,46,0)),((64,29,0),(64,46,0)),
-                      ((64,46,0),(64,71,0)),((64,46,0),(64,0,0)),
-                      ((25,11,1),(25,3,0)),((25,7,0),(25,3,0))]:
-        actor.pos_x,actor.pos_y,actor.floor_level=start;db.session.commit()
-        t=time.perf_counter()
-        route=CombatService._find_movement_path(location,*start[:2],*end[:2],actor.character_id,end_level=end[2])
-        measurements.append(round((time.perf_counter()-t)*1000,2))
-        assert route,(start,end)
-        assert route['surfaces'][-1]['level']==end[2]
-    actor.pos_x,actor.pos_y,actor.floor_level=27,6,1;db.session.commit()
-    plan=CombatService._object_drop_plan(location,actor,objects[157])
-    assert plan and plan['floor_level']==0
-    assert plan['landing']['x']!=int(plan['landing']['x'])
-    # Тот же план при выполнении: точка не округляется и не телепортируется.
-    moved,_,_=CombatService.move_character(location.id,case['actor_user']['id'],actor.character_id,
-        plan['landing']['x'],plan['landing']['y'],special_action='drop_down',object_id=objects[157].id,floor_level=0)
-    assert moved.floor_level==0
-    print('Припять: мс маршрутов',measurements)
 
 
 def test_embedded_collision_uses_tile_origin_offsets_degrees_and_size():

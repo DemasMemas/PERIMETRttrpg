@@ -7,7 +7,7 @@ test('Medical retry requires explicit owned-file gate and rejects external contr
     assert.throws(()=>parseBrowserArgs(['--confirm-isolated-browser','medical-retry','--db=x']));
     const env={PYTHON_DOTENV_DISABLED:'1',VTT_SAFE_RUN_ID:run,VTT_SAFE_SCENARIO:'medical-retry',VTT_BROWSER_GPU:'1',VTT_SAFE_DB_MODE:'owned-file',VTT_SAFE_DB_CONFIRMATION:'--confirm-isolated-browser',VTT_MEDICAL_RETRY_ONLY:'1'};
     guard.validateEnvironment(env);
-    for(const extra of [{VTT_SAFE_DB_MODE:'memory',VTT_SAFE_DB_CONFIRMATION:'--confirm-memory-browser'},{VTT_MEDICAL_RETRY_ONLY:'0'},{VTT_DB_PATH:'x'},{VTT_PRIPYAT:'1'},{VTT_BROWSER_PROFILE:'x'},{BROWSER_EXECUTABLE:'x'}])assert.throws(()=>guard.validateEnvironment({...env,...extra}));
+    for(const extra of [{VTT_SAFE_DB_MODE:'memory',VTT_SAFE_DB_CONFIRMATION:'--confirm-memory-browser'},{VTT_MEDICAL_RETRY_ONLY:'0'},{VTT_DB_PATH:'x'},{VTT_QUARTER:'1'},{VTT_BROWSER_PROFILE:'x'},{BROWSER_EXECUTABLE:'x'}])assert.throws(()=>guard.validateEnvironment({...env,...extra}));
     assert.throws(()=>guard.pythonServer(12345,run,'memory','medical-retry'));
     const normal=guard.pythonServer(12345,run,'owned-file'),medical=guard.pythonServer(12345,run,'owned-file','medical-retry');
     assert.ok(!normal.includes('medical_retry_fixture'));

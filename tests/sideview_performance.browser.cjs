@@ -1,4 +1,4 @@
-// Боковая Припять, неподвижная и движущаяся камера, настоящие фонари.
+// Боковая Локация, неподвижная и движущаяся камера, настоящие фонари.
 const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path');
 const {loadFixture,waitForDocument}=require('./durable_reload.browser.cjs');
 module.exports=async({page,request,token,lobby,base,safeSession})=>{
@@ -14,7 +14,7 @@ module.exports=async({page,request,token,lobby,base,safeSession})=>{
     await request(api+'/time',{game_day:1,game_time_minutes:720},token,'PATCH');
     await request(api+'/weather',{sun:{enabled:true,intensity:.7},rain:{enabled:true,intensity:.5},fog:{enabled:false,intensity:.5},emission:{enabled:false,intensity:.5}},token,'PATCH');
     const href=base+api+'/page?location='+location.id,epoch=await page.evaluate('performance.timeOrigin');
-    await page.call('Page.navigate',{url:href});await waitForDocument(page,{href,afterEpoch:epoch,label:'Боковая Припять'});
+    await page.call('Page.navigate',{url:href});await waitForDocument(page,{href,afterEpoch:epoch,label:'Боковая Локация'});
     await page.until(`window.currentLocationId===${location.id}&&window.locationControls&&document.getElementById('scene-loading-screen').classList.contains('is-hidden')`,'Сцена загружена');
     await page.evaluate("(async()=>{window.L=await import('/static/js/locationScene.js');window.T=await import('three');window.FG=L.sceneGraphicsForTest();return true})()");
     const templates=await request(api+'/templates',null,token,'GET');
@@ -107,5 +107,5 @@ module.exports=async({page,request,token,lobby,base,safeSession})=>{
     const errors=await page.evaluate('FG.renderer.info.programs.filter(p=>p.diagnostics?.runnable===false).length');assert.equal(errors,0);
     assert.equal(await page.evaluate("document.querySelectorAll('.weather-audio-unlock').length"),0,'Кнопка погоды не перекрывает игру');
     fs.writeFileSync(path.join(safeSession.artifacts,'sideview-results.json'),JSON.stringify({sha256,viewport:[1920,900],globalReference,metrics,pixels},null,2));
-    console.log('Боковая Припять: неподвижные ракурсы, WASD, 0/1/4 фонаря, GPU/CPU и сравнение изображения.');
+    console.log('Боковая Локация: неподвижные ракурсы, WASD, 0/1/4 фонаря, GPU/CPU и сравнение изображения.');
 };

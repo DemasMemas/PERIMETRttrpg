@@ -11,7 +11,7 @@ module.exports=async({page,peer,request,token,lobby,safeSession,location,actor,p
     const beforeActor=before.characters.find(c=>c.character_id===actor.id);
     assert.equal(before.current_character.character_id,other.id);
     assert.equal(beforeActor.condition.state,'pain_shock');
-    const result={scene:'Припять',before:beforeActor,checks:[]};
+    const result={scene:'Локация',before:beforeActor,checks:[]};
     const save=()=>fs.writeFileSync(path.join(safeSession.artifacts,'gm-transfer-ui.json'),JSON.stringify(result,null,2));
     const click=async(point,button='left')=>{
         await page.call('Input.dispatchMouseEvent',{type:'mouseMoved',...point});

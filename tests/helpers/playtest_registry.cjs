@@ -59,7 +59,7 @@ function codeVersion(){
     // Любая правка игрового кода требует пересмотра; ассеты и секреты не читаются.
     walk('app');walk('tests/helpers');
     names.push('tests/belt_attachments.browser.cjs','tests/belt_light.browser.cjs','tests/equipment_modifications.browser.cjs',
-        'tests/world_object_editor.browser.cjs','tests/water_component.browser.cjs','tests/pepper_playtest.browser.cjs','tests/belt_artifact.browser.cjs','tmp/pripyat-regression.json');
+        'tests/world_object_editor.browser.cjs','tests/water_component.browser.cjs','tests/pepper_playtest.browser.cjs','tests/belt_artifact.browser.cjs','tmp/quarter-regression.json');
     const hash=crypto.createHash('sha256');
     for(const name of [...new Set(names)].sort()){
         hash.update(name+'\0');hash.update(fs.readFileSync(path.join(root,name)));hash.update('\0');
@@ -78,7 +78,7 @@ function evidenceWriter(session,caseId){
             if(!steps.length)throw Error('Нет фактических шагов плейтеста');
             if(images.some(name=>!/^[-\w]+\.png$/.test(name)||!fs.existsSync(path.join(session.artifacts,name))))throw Error('Нет снимка плейтеста');
             const record={schema:1,caseId,caseVersion:entry.version,profile:entry.profile,codeVersion:version,
-                recordedAt:new Date().toISOString(),scene:'Изолированная копия Припяти',
+                recordedAt:new Date().toISOString(),scene:'Изолированная копия локации',
                 roles:['ГМ, управляющий своим персонажем'],controls,steps,images,limitations,
                 automaticResult:'passed',authorDecision:null};
             const folder=path.join(session.artifacts,'review-cases');fs.mkdirSync(folder,{recursive:true});

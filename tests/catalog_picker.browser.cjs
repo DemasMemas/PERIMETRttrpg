@@ -12,8 +12,8 @@ module.exports=async({page,request,token,lobby,base,safeSession})=>{
         id:'preserved-legacy-grenade',templateId:156,name:'РГД-5',category:'grenade',quantity:1,weight:.3,volume:1,attributes:{}}],backpack:[]}}},token);
     await request(loc+'/spawn_character',{character_id:actor.id,tile_x:41,tile_y:48},token);
     const href=base+api+'/page?location='+location.id,epoch=await page.evaluate('performance.timeOrigin');
-    await page.call('Page.navigate',{url:href});await waitForDocument(page,{href,afterEpoch:epoch,label:'Каталог на копии Припяти'});
-    await page.until(`window.currentLocationId===${location.id}&&document.getElementById('scene-loading-screen').classList.contains('is-hidden')`,'Припять готова');
+    await page.call('Page.navigate',{url:href});await waitForDocument(page,{href,afterEpoch:epoch,label:'Каталог на копии локации'});
+    await page.until(`window.currentLocationId===${location.id}&&document.getElementById('scene-loading-screen').classList.contains('is-hidden')`,'Локация готова');
     await page.evaluate(`window.openCharacterSheet(${actor.id},'inventory').then(()=>true)`);
     await page.until("document.getElementById('character-sheet-modal')",'Лист открыт');
     await page.evaluate("window.openInventoryTemplatePicker('pockets').then(()=>true)");

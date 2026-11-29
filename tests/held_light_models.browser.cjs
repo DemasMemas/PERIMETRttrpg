@@ -247,5 +247,5 @@ module.exports = async ({page, request, token, lobby, offered, loc, safeSession}
     }
     await act(2,'stow');
     await act(1,'stow');
-    console.log('Припять: фонарь, ХИС и палочка проверены в обеих руках во всех позах.');
+    console.log('Локация: фонарь, ХИС и палочка проверены в обеих руках во всех позах.');
 };

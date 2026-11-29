@@ -1,4 +1,4 @@
-// Ошибки навигации из игровых снимков: проверка на той же полной Припяти.
+// Ошибки навигации из игровых снимков: проверка на той же полной локации.
 const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path');
 module.exports=async({page,peer,request,token,lobby,safeSession,location,actor,player})=>{
     const url=`/lobbies/${lobby.id}/locations/${location.id}`;
@@ -80,6 +80,6 @@ module.exports=async({page,peer,request,token,lobby,safeSession,location,actor,p
     assert.equal(await peer.evaluate(`L.useLocationVerticalAccess(${opening.id},'drop',${actor.id})`),true);
     for(const c of [page,peer])await c.until(`(()=>{const p=L.characterPose(${actor.id}),s=L.characterSpatialPose(${actor.id});return Math.abs(p.x-${drop.route.landing.x})<1e-8&&Math.abs(p.y-${drop.route.landing.y})<1e-8&&s.level===0&&!s.animating})()`,'спрыгивание кнопкой у двух клиентов');
     results.push({kind:'drop',route:drop.route,twoClients:true});
-    fs.writeFileSync(path.join(safeSession.artifacts,'reported-navigation.json'),JSON.stringify({scene:'Припять 72×72',building:'pripyat-1',pointerState,results},null,2));
-    console.log('PASS: дерево, дорога с фургоном, выход из pripyat-1 со второго этажа, высота линии и проём у двух клиентов');
+    fs.writeFileSync(path.join(safeSession.artifacts,'reported-navigation.json'),JSON.stringify({scene:'Локация 72×72',building:'quarter-1',pointerState,results},null,2));
+    console.log('PASS: дерево, дорога с фургоном, выход из quarter-1 со второго этажа, высота линии и проём у двух клиентов');
 };

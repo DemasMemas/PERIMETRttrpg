@@ -1,4 +1,4 @@
-// №187: штатная установка и проверка зрения ночью на копии Припяти.
+// №187: штатная установка и проверка зрения ночью на копии локации.
 const assert = require('node:assert/strict');
 
 module.exports = async ({page, request, token, lobby, offered, loc, locationId}) => {

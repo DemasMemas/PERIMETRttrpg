@@ -48,17 +48,17 @@ module.exports=async({page,request,token,lobby,base,connect,debugPort,safeSessio
   await page.call('Page.bringToFront');
   fs.writeFileSync(path.join(safeSession.artifacts,'gm-relocation.png'),Buffer.from((await page.call('Page.captureScreenshot',{format:'png'})).data,'base64'));
   await request(url+'/combat/end',{},token);
-  const fixture=JSON.parse(fs.readFileSync(path.resolve(__dirname,'../tmp/pripyat-regression.json'),'utf8'));
-  const pripyat=await request(api+'/locations',{...fixture,objects:undefined,name:'Припять — перенос ГМа',world_tile_x:8,world_tile_z:8},token);
-  await request(api+'/locations/'+pripyat.id+'/objects/batch',{objects:fixture.objects},token);
-  await request(api+'/locations/'+pripyat.id+'/spawn_character',{character_id:actor.id,tile_x:41,tile_y:48,assign_to_user_id:owner.user_id},token);
+  const fixture=JSON.parse(fs.readFileSync(path.resolve(__dirname,'../tmp/quarter-regression.json'),'utf8'));
+  const quarter=await request(api+'/locations',{...fixture,objects:undefined,name:'Локация — перенос ГМа',world_tile_x:8,world_tile_z:8},token);
+  await request(api+'/locations/'+quarter.id+'/objects/batch',{objects:fixture.objects},token);
+  await request(api+'/locations/'+quarter.id+'/spawn_character',{character_id:actor.id,tile_x:41,tile_y:48,assign_to_user_id:owner.user_id},token);
   for(const client of [page,peer]){
-   await client.evaluate('(async()=>{await enterLocation('+pripyat.id+')})()');
-   await client.until('window.currentLocationId==='+pripyat.id+'&&document.getElementById("scene-loading-screen").classList.contains("is-hidden")','копия Припяти для переноса');
+   await client.evaluate('(async()=>{await enterLocation('+quarter.id+')})()');
+   await client.until('window.currentLocationId==='+quarter.id+'&&document.getElementById("scene-loading-screen").classList.contains("is-hidden")','копия локации для переноса');
   }
   await page.evaluate('(async()=>{window.T=await import("three")})()');
-  await require('./gm_transfer_ui.browser.cjs')({page,peer,request,token,lobby,safeSession,location:pripyat,actor,player:owner});
-  await require('./zombie_restore.browser.cjs')({page,peer,request,token,lobby,safeSession,location:pripyat,player:owner});
+  await require('./gm_transfer_ui.browser.cjs')({page,peer,request,token,lobby,safeSession,location:quarter,actor,player:owner});
+  await require('./zombie_restore.browser.cjs')({page,peer,request,token,lobby,safeSession,location:quarter,player:owner});
   result.status='READY_FOR_REVIEW';save();
  }catch(e){result.status='FAIL';result.error=e.message;save();throw e;}
  finally{if(peer)await peer.close();if(context)await protocol.call('Target.disposeBrowserContext',{browserContextId:context}).catch(()=>{});await protocol.close();}

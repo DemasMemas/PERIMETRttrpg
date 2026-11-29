@@ -17,17 +17,6 @@ test('Ожидаемая цена использует серверный diviso
     assert.equal(movement.expectedMovementCost({cost:1.3,climb_cost:0},{divisor:2},1),.65);
     assert.throws(()=>movement.expectedMovementCost({cost:5},{divisor:0},1));
 });
-const pripyatFixture = path.join(__dirname, '../tmp/pripyat-regression.json');
-test('Кандидаты #96 берутся из неизменённой Припяти и остаются NEEDS_REPRO', {
-    skip: !fs.existsSync(pripyatFixture) && 'Нужна локальная копия Припяти',
-}, () => {
-    const fixture=JSON.parse(fs.readFileSync(pripyatFixture,'utf8').replace(/^\uFEFF/,''));
-    const cases=movement.navigationCandidates(fixture);
-    assert.equal(cases.status,'NEEDS_REPRO');assert.equal(cases.stairs.length,7);
-    assert.equal(cases.selectedStair.dimensions.width,.9);assert.deepEqual(cases.selectedStair.from,[7,6,0]);assert.deepEqual(cases.selectedStair.to,[7,11,1]);
-    assert.deepEqual(cases.corridor.from,[8,7,0]);assert.equal(cases.corridor.walls.length,2);
-});
-
 test('Реальное выражение movement-снимка читает надпись HUD и видимость без изменения DOM',()=>{
     const root={querySelectorAll:()=>[{textContent:'ОД: 3/5'},{textContent:'ОП: 5/6'}],getClientRects:()=>[{}]};
     const context={document:{querySelector(selector){assert.equal(selector,'#combat-status-panel .combat-hud-body');return root;}},

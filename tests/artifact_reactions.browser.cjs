@@ -1,4 +1,4 @@
-// Реакции на горение и истечение срока через настоящий бой на копии Припяти.
+// Реакции на горение и истечение срока через настоящий бой на копии локации.
 const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path');
 const {loadFixture,waitForDocument}=require('./durable_reload.browser.cjs');
 module.exports=async({page,request,token,lobby,base,safeSession})=>{
@@ -15,8 +15,8 @@ module.exports=async({page,request,token,lobby,base,safeSession})=>{
     const first=await request(loc+'/spawn_character',{character_id:actor.id,tile_x:42,tile_y:48},token);
     const second=await request(loc+'/spawn_character',{character_id:dummy.id,tile_x:44,tile_y:48},token);
     const href=base+api+'/page?location='+location.id,epoch=await page.evaluate('performance.timeOrigin');
-    await page.call('Page.navigate',{url:href});await waitForDocument(page,{href,afterEpoch:epoch,label:'Артефакты на копии Припяти'});
-    await page.until(`window.currentLocationId===${location.id}&&document.getElementById('scene-loading-screen').classList.contains('is-hidden')`,'Припять готова');
+    await page.call('Page.navigate',{url:href});await waitForDocument(page,{href,afterEpoch:epoch,label:'Артефакты на копии локации'});
+    await page.until(`window.currentLocationId===${location.id}&&document.getElementById('scene-loading-screen').classList.contains('is-hidden')`,'Локация готова');
     await page.evaluate(`window.openCharacterSheet(${actor.id},'basic').then(()=>true)`);
     await request(loc+'/combat/start',{location_character_ids:[first.location_character_id,second.location_character_id],
         initiator_location_character_id:first.location_character_id,initiator_first:true},token);
@@ -98,13 +98,13 @@ module.exports=async({page,request,token,lobby,base,safeSession})=>{
     await request(api+'/time',{game_day:Math.floor(stormAbsolute/1440),game_time_minutes:stormAbsolute%1440},token,'PATCH');
     const stormPeriodic=await request('/lobbies/characters/'+dummy.id,null,token,'GET');
     assert.equal(stormAfter.data.health.current-stormPeriodic.data.health.current,50,'Периодические −50 ОЗ не вызывают электрической реакции');
-    fs.writeFileSync(path.join(safeSession.artifacts,'storm-stone.json'),JSON.stringify({scene:'Припять',realShot:true,
+    fs.writeFileSync(path.join(safeSession.artifacts,'storm-stone.json'),JSON.stringify({scene:'Локация',realShot:true,
         rawElectric:50,protectedElectric:40,poolOnly:true,networkVisible:true,periodicHealthCost:50,noPeriodicBacklash:true},null,2));
     console.log('Штормовой камень: реальный выстрел, 50 электрического/40 после защиты только в общий пул, обновление листа; −50 за10минут без ответного электричества.');
-    fs.writeFileSync(path.join(safeSession.artifacts,'artifact-reactions.json'),JSON.stringify({scene:'Припять',artifact:rule.name,
+    fs.writeFileSync(path.join(safeSession.artifacts,'artifact-reactions.json'),JSON.stringify({scene:'Локация',artifact:rule.name,
         damage:55,initialSeconds:active[0].remaining_seconds,nextSeconds:reactions(next.data)[0].remaining_seconds,
         persistedAfterSave:true,expired:true,networkVisible:true,shard:{roll:50,damage:hitResult.damage,backlash:40,poolOnly:true},skin:{before:7,afterRound:5}},null,2));
-    console.log('Артефакты: настоящее горение, временный штраф, сохранение, сетевое обновление и истечение по раундам проверены в Припяти.');
+    console.log('Артефакты: настоящее горение, временный штраф, сохранение, сетевое обновление и истечение по раундам проверены в локации.');
     console.log('Пылающий осколок: настоящее попадание, 50% на границе, 50 термического до защиты/40 после, только общий пул ОЗ.');
     await require('./artifact_penalties.browser.cjs')({page,request,token,loc,shooterId:actor.id,targetId:dummy.id,
         shooterLocationId:first.location_character_id,targetLocationId:second.location_character_id,rules,safeSession});

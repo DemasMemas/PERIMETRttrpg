@@ -46,6 +46,6 @@ module.exports=async({page,request,token,lobby,location,safeSession})=>{
     await screenshot('mutant-attack-close');
     for(const type of ['mousePressed','mouseReleased'])await page.call('Input.dispatchMouseEvent',{type,x:closeStyle.x,y:closeStyle.y,button:'left',buttons:type==='mousePressed'?1:0,clickCount:1});
     await page.until('!document.querySelector(".mutant-attack-close")','крестик закрыл окно атак');
-    fs.writeFileSync(path.join(safeSession.artifacts,'anomaly-boar.json'),JSON.stringify({scene:'копия Припяти',anomalyHasNoLabel:true,noCoverStatsOnAnomaly:true,boarVertexColors:true,twoInstancesShareGeometry:true,mutantAttackClose:closeStyle,first,second,pixels},null,2));
+    fs.writeFileSync(path.join(safeSession.artifacts,'anomaly-boar.json'),JSON.stringify({scene:'копия локации',anomalyHasNoLabel:true,noCoverStatsOnAnomaly:true,boarVertexColors:true,twoInstancesShareGeometry:true,mutantAttackClose:closeStyle,first,second,pixels},null,2));
     await require('./boar_render_performance.browser.cjs')({page,safeSession,boars});
 };

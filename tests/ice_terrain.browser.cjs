@@ -1,4 +1,4 @@
-// Проверка нового грунта на копии Припяти и глобальной карте в изолированной БД.
+// Проверка нового грунта на копии локации и глобальной карте в изолированной БД.
 const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path');
 module.exports=async({page,safeSession,request,token,lobby,location,actor})=>{
     const api=`/lobbies/${lobby.id}`,url=api+'/locations/'+location.id;
@@ -12,7 +12,7 @@ module.exports=async({page,safeSession,request,token,lobby,location,actor})=>{
         for(let i=0;i<60;i++){const data=await saved();if(check(data))return data;await pause(100);}
         throw Error('Изменение грунта не сохранилось');
     };
-    await page.until('L.getLocationTerrainMaterialDiagnostics()?.ready','материалы Припяти');
+    await page.until('L.getLocationTerrainMaterialDiagnostics()?.ready','материалы локации');
     const original=await saved();
     assert.equal(await page.evaluate(`document.querySelector('#loc-edit-terrain option[value=ice]')?.textContent`),'Лёд');
     await page.evaluate(`(()=>{const select=document.getElementById('loc-edit-terrain');select.value='ice';select.dispatchEvent(new Event('change',{bubbles:true}));L.setLocationEditMode(true);L.applyLocationBrush(43,48,{terrain:select.value},2);})()`);
@@ -31,7 +31,7 @@ module.exports=async({page,safeSession,request,token,lobby,location,actor})=>{
     assert.equal(localDiagnostics.shaderErrors,0);
     // Повторное открытие читает сохранённый грунт, а не прежние данные сцены.
     await page.evaluate(`exitLocation();enterLocation(${location.id})`);
-    await page.until(`window.currentLocationId===${location.id}&&document.getElementById('scene-loading-screen').classList.contains('is-hidden')&&L.getLocationTerrainMaterialDiagnostics()?.ready`,'повторное открытие Припяти');
+    await page.until(`window.currentLocationId===${location.id}&&document.getElementById('scene-loading-screen').classList.contains('is-hidden')&&L.getLocationTerrainMaterialDiagnostics()?.ready`,'повторное открытие локации');
     assert.equal((await saved()).tiles_data[48][43].terrain,'ice');
     await page.evaluate('exitLocation()');
     await page.until(`document.getElementById('location-container').style.display!=='block'&&document.getElementById('scene-loading-screen').classList.contains('is-hidden')&&sceneModule.chunksMap.has('0,0')`,'глобальная карта');
@@ -116,7 +116,7 @@ module.exports=async({page,safeSession,request,token,lobby,location,actor})=>{
     await page.until('Boolean(window.toggleEditMode&&window.isGM)','комната после перезагрузки');
     await page.evaluate(`(async()=>{window.sceneModule=await import('/static/js/lobby3d.js')})()`);
     await page.until(`sceneModule.chunksMap.get('0,0')?.tilesData[12][12].terrain==='ice'&&sceneModule.getWorldTerrainMaterialDiagnostics()?.ready`,'лёд после перезагрузки браузера');
-    const result={scene:'Копия Припяти',localSaved:true,localReopened:true,worldSaved:true,worldReloaded:true,walkable:true,localDiagnostics,worldDiagnostics,transparency,slopes,iceLayerCleanup:true};
+    const result={scene:'Копия локации',localSaved:true,localReopened:true,worldSaved:true,worldReloaded:true,walkable:true,localDiagnostics,worldDiagnostics,transparency,slopes,iceLayerCleanup:true};
     fs.writeFileSync(path.join(safeSession.artifacts,'ice.json'),JSON.stringify(result,null,2));
     console.log('Лёд: оба редактора, сохранение, повторное открытие, проходимость и GPU-отрисовка — проверено.');
 };

@@ -91,7 +91,7 @@ module.exports = async ({page, request, token, loc, shooterId, targetId, shooter
             'Снятие артефакта обновило открытые навыки '+name);
     }
     fs.writeFileSync(path.join(safeSession.artifacts, 'artifact-negative-protection.json'), JSON.stringify({
-        scene: 'Копия Припяти', artifact: skin.name, armorBefore: 50, armorAfter: hit.armor,
+        scene: 'Копия локации', artifact: skin.name, armorBefore: 50, armorAfter: hit.armor,
         armorPiercing: hit.armor_piercing, realShot: true, damage: hit.damage,
         poolAndChest: true, networkVisible: true,
         skillBonusesVisible: true, noPermanentBonusDuplication: true, liveUnequipRefresh: true,

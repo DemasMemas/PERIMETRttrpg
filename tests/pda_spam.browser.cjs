@@ -69,7 +69,7 @@ module.exports=async({page,request,token,lobby,loc,characterId,locationId,safeSe
     target=await get(receiver.id);assert.equal(target.data.inventory.pockets[0].pdaNetwork.proximity_sound,false);
     assert.equal(new Set(await page.evaluate('__spamSounds')).size,5);
     await request(loc+'/combat/end',{},token);
-    fs.writeFileSync(path.join(safeSession.artifacts,'pda-spam.json'),JSON.stringify({scene:'Припять',roles:'ГМ с двумя своими персонажами',
+    fs.writeFileSync(path.join(safeSession.artifacts,'pda-spam.json'),JSON.stringify({scene:'Локация',roles:'ГМ с двумя своими персонажами',
         installedViaCrafting:['pda-b17','pda-b8'],paidActionPoints:3,rounds:5,messages:5,actualSoundStarts:5,proximitySound:false,textSafe:true},null,2));
     fs.writeFileSync(path.join(safeSession.artifacts,'pda-spam.png'),Buffer.from((await page.call('Page.captureScreenshot',{format:'png'})).data,'base64'));
     console.log('Спам-атака: настоящая установка модификации,3ОД,5раундов/5сообщений/5звуков,отключённый детектор не приглушает атаку.');

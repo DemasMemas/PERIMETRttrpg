@@ -173,7 +173,7 @@ else:
         await request(`/lobbies/${lobby.id}/chunks/1/0/tile/0/10`, { objects: [{ type: 'house', x: -0.4, z: -0.4 }] }, token, 'PATCH');
         browser = (safeSession ? safeSession.spawn.bind(safeSession) : spawn)(process.env.BROWSER_EXECUTABLE || 'C:/Program Files/Google/Chrome/Application/chrome.exe', [
             '--headless=new', ...(safeSession ? [] : ['--no-sandbox', '--ignore-certificate-errors']), '--no-first-run',
-            ...((process.env.VTT_ROTATION_ONLY === '1' || process.env.VTT_SHEET_REPRO_ONLY === '1' || process.env.VTT_MEDICAL_RETRY_ONLY === '1' || process.env.VTT_DAMAGE_REVOKE_ONLY === '1' || process.env.VTT_MAGAZINE_ONLY === '1' || process.env.VTT_MOVEMENT_ONLY === '1' || process.env.VTT_PRIPYAT === '1' || process.env.VTT_UI_REGRESSION === '1' || process.env.VTT_UI_LAYOUT === '1' || process.env.VTT_LOC_SCULPT === '1' || process.env.VTT_LOC_LIGHT_CLEANUP === '1' || process.env.VTT_LOC_NUMERIC === '1' || process.env.VTT_LOC_HISTORY === '1' || process.env.VTT_LOC_BRUSH === '1' || process.env.VTT_LOC_CLIPBOARD === '1') ? ['--disable-background-timer-throttling', '--disable-renderer-backgrounding', '--disable-backgrounding-occluded-windows'] : []),
+            ...((process.env.VTT_ROTATION_ONLY === '1' || process.env.VTT_SHEET_REPRO_ONLY === '1' || process.env.VTT_MEDICAL_RETRY_ONLY === '1' || process.env.VTT_DAMAGE_REVOKE_ONLY === '1' || process.env.VTT_MAGAZINE_ONLY === '1' || process.env.VTT_MOVEMENT_ONLY === '1' || process.env.VTT_QUARTER === '1' || process.env.VTT_UI_REGRESSION === '1' || process.env.VTT_UI_LAYOUT === '1' || process.env.VTT_LOC_SCULPT === '1' || process.env.VTT_LOC_LIGHT_CLEANUP === '1' || process.env.VTT_LOC_NUMERIC === '1' || process.env.VTT_LOC_HISTORY === '1' || process.env.VTT_LOC_BRUSH === '1' || process.env.VTT_LOC_CLIPBOARD === '1') ? ['--disable-background-timer-throttling', '--disable-renderer-backgrounding', '--disable-backgrounding-occluded-windows'] : []),
             ...(process.env.VTT_PERF_UNCAPPED==='1'?['--disable-frame-rate-limit','--disable-gpu-vsync']:[]),
             ...(process.env.VTT_BROWSER_GPU==='1'?[]:['--use-angle=swiftshader','--enable-unsafe-swiftshader']), '--window-size=1440,900',
             '--remote-debugging-port=0', `--user-data-dir=${profile}`, 'about:blank',
@@ -189,10 +189,10 @@ else:
         await page.call('Page.enable');
         await page.call('Runtime.enable');
         await page.call('Log.enable');
-        if ((['traits','creation','artifacts'].includes(process.env.VTT_SAFE_SCENARIO) || process.env.VTT_GM_RELOCATION_ONLY === '1' || process.env.VTT_UI_REGRESSION === '1' || process.env.VTT_PRIPYAT === '1' || process.env.VTT_MOVEMENT_ONLY === '1') && !process.env.VTT_WATER_BASELINE_DIR) {
+        if ((['traits','creation','artifacts'].includes(process.env.VTT_SAFE_SCENARIO) || process.env.VTT_GM_RELOCATION_ONLY === '1' || process.env.VTT_UI_REGRESSION === '1' || process.env.VTT_QUARTER === '1' || process.env.VTT_MOVEMENT_ONLY === '1') && !process.env.VTT_WATER_BASELINE_DIR) {
             const modules = path.join(profile, 'regression-modules');
             fs.mkdirSync(modules,{recursive:true});
-            let source = process.env.VTT_PRIPYAT_LEGACY === '1'
+            let source = process.env.VTT_QUARTER_LEGACY === '1'
                 ? fs.readFileSync(path.join(root,'tmp/ui-regression-modules/locationScene.js'),'utf8').split(/\nexport \{(?:openCharacterAttackSelection, )?(?:showObjectContextMenu, )?showCombatActionMenu,/)[0]
                 : fs.readFileSync(path.join(root,'app/static/js/locationScene.js'),'utf8');
             if (safeSession && process.env.VTT_SAFE_SCENARIO === 'terrain') {
@@ -393,8 +393,8 @@ if(typeof renderFacingPreview==='function'){const original=renderFacingPreview;r
             await require('./skills.browser.cjs')({page,request,token,lobby,base,connect,debugPort,safeSession});
             return;
         }
-        if (process.env.VTT_PRIPYAT === '1' || process.env.VTT_MOVEMENT_ONLY === '1') {
-            await require('./pripyat_ui.browser.cjs')({page,request,token,lobby,base,connect,debugPort,safeSession});
+        if (process.env.VTT_QUARTER === '1' || process.env.VTT_MOVEMENT_ONLY === '1') {
+            await require('./quarter_ui.browser.cjs')({page,request,token,lobby,base,connect,debugPort,safeSession});
             return;
         }
         if (process.env.VTT_UI_REGRESSION === '1') {

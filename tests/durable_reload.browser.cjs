@@ -2,16 +2,16 @@
 const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path');
 const {createHash}=require('node:crypto');
 const {assertGpu}=require('./helpers/browser_isolation.cjs');
-const FIXTURE=path.resolve(__dirname,'../tmp/pripyat-regression.json');
+const FIXTURE=path.resolve(__dirname,'../tmp/quarter-regression.json');
 const CASES=Object.freeze(['narrative','attack','clear-jam','equip','general']);
 const PASSWORD='synthetic-durable-password';
 const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 const copy=value=>JSON.parse(JSON.stringify(value));
 function loadFixture(io=fs){
     const stat=io.lstatSync(FIXTURE);assert.ok(stat.isFile()&&!stat.isSymbolicLink());
-    assert.equal(io.realpathSync(FIXTURE),FIXTURE,'Фиксированная Припять без перенаправления');
+    assert.equal(io.realpathSync(FIXTURE),FIXTURE,'Фиксированная Локация без перенаправления');
     const bytes=io.readFileSync(FIXTURE),fixture=JSON.parse(bytes.toString('utf8'));
-    assert.ok(fixture.name?.includes('Припять')&&fixture.grid_width===72&&fixture.grid_height===72);
+    assert.ok(typeof fixture.name==='string'&&fixture.name.trim().length>0&&fixture.grid_width===72&&fixture.grid_height===72);
     assert.ok(Array.isArray(fixture.objects)&&fixture.objects.length>0);
     return{fixture,sha256:createHash('sha256').update(bytes).digest('hex')};
 }
@@ -149,7 +149,7 @@ module.exports=async({page,request,token,lobby,base,connect,debugPort,safeSessio
         let loc=await request(api+'/locations',{...fixture,objects:undefined,world_tile_x:8,world_tile_z:8},token);
         let locUrl=api+'/locations/'+loc.id,combatUrl=locUrl+'/combat',pageUrl=base+api+'/page?location='+loc.id;
         await request(locUrl+'/objects/batch',{objects:fixture.objects},token);
-        record('pripyat-mounted',{locationId:loc.id,objects:fixture.objects.length,sha256});
+        record('quarter-mounted',{locationId:loc.id,objects:fixture.objects.length,sha256});
         await request('/auth/register',{username:'durable-observer',email:'durable-observer@example.test',password:PASSWORD});
         const login=await request('/auth/login',{username:'durable-observer',password:PASSWORD});await request(api+'/join',{},login.access_token);
         const version=await(await fetch(`http://127.0.0.1:${debugPort}/json/version`)).json();
@@ -172,7 +172,7 @@ module.exports=async({page,request,token,lobby,base,connect,debugPort,safeSessio
         const getState=()=>request(combatUrl,null,token,'GET');
         const getSheet=id=>request('/lobbies/characters/'+id,null,token,'GET');
         const sceneReady=async()=>{
-            await page.until(`window.socket?.connected&&window.currentLocationId===${loc.id}&&window.locationControls&&document.getElementById('scene-loading-screen').classList.contains('is-hidden')`,'Припять и бой загружены');
+            await page.until(`window.socket?.connected&&window.currentLocationId===${loc.id}&&window.locationControls&&document.getElementById('scene-loading-screen').classList.contains('is-hidden')`,'Локация и бой загружены');
             const renderer=await page.evaluate(`(()=>{const c=document.querySelector('#location-canvas canvas'),gl=c&&(c.getContext('webgl2')||c.getContext('webgl')),ext=gl?.getExtension('WEBGL_debug_renderer_info');return ext?gl.getParameter(ext.UNMASKED_RENDERER_WEBGL):null})()`);assertGpu(renderer);return renderer;
         };
         const readHud=async(id)=>{

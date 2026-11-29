@@ -7,7 +7,7 @@ module.exports=async({page,request,token,lobby,base,connect,debugPort,safeSessio
     const protocol=await connect(version.webSocketDebuggerUrl);
     let peer,context,actorId;
     const results=[];
-    const save=()=>fs.writeFileSync(path.join(safeSession.artifacts,'jumps.json'),JSON.stringify({scene:'полная копия Припяти',twoClients:true,controlledD20:true,results},null,2));
+    const save=()=>fs.writeFileSync(path.join(safeSession.artifacts,'jumps.json'),JSON.stringify({scene:'полная копия локации',twoClients:true,controlledD20:true,results},null,2));
     const click=async(client,point,button='left')=>{
         await client.call('Page.bringToFront');
         await client.call('Input.dispatchMouseEvent',{type:'mouseMoved',...point});
@@ -48,7 +48,7 @@ module.exports=async({page,request,token,lobby,base,connect,debugPort,safeSessio
         await peer.until('typeof enterLocation==="function"&&window.socket?.connected','второй клиент готов');
         await peer.evaluate(`(async()=>{window.L=await import('/static/js/locationScene.js');window.T=await import('three');await enterLocation(${location.id})})()`);
         for(const client of [page,peer]){
-            await client.until(`(()=>{try{return Boolean(L.characterPose(${actor.id})&&window.locationControls)}catch{return false}})()`,'Припять загружена');
+            await client.until(`(()=>{try{return Boolean(L.characterPose(${actor.id})&&window.locationControls)}catch{return false}})()`,'Локация загружена');
             await client.evaluate(`window.jumpMoves=[];window.jumpFrames=[];window.jumpObjectUpdates=[];void socket.on('character_moved',e=>{if(e.jump){jumpMoves.push(e);const until=performance.now()+800;const frame=()=>{try{jumpFrames.push(L.characterSpatialPose(${actor.id}).renderHeight)}catch{}if(performance.now()<until)requestAnimationFrame(frame)};requestAnimationFrame(frame)}});void socket.on('location_object_updated',e=>jumpObjectUpdates.push(e))`);
         }
         await setup();
@@ -122,11 +122,11 @@ module.exports=async({page,request,token,lobby,base,connect,debugPort,safeSessio
         assert.equal(gap.jump.landing.level,0);assert.ok(gap.jump.fall);
         await settle(29.5,14,0);
         for(const client of [page,peer])await client.evaluate('L.setLocationViewLevel(0)');
-        fs.writeFileSync(path.join(safeSession.artifacts,'jump-pripyat-gap.png'),Buffer.from((await page.call('Page.captureScreenshot',{format:'png'})).data,'base64'));
-        results.push({case:'actual pripyat-1 opening',preview:preview.route,jump:gap.jump});save();
+        fs.writeFileSync(path.join(safeSession.artifacts,'jump-quarter-gap.png'),Buffer.from((await page.call('Page.captureScreenshot',{format:'png'})).data,'base64'));
+        results.push({case:'actual quarter-1 opening',preview:preview.route,jump:gap.jump});save();
         const evidence=await request(`/__testing_jump_rolls/${safeSession.runId}`,null,token,'GET');
         assert.deepEqual(evidence.pending,[]);assert.deepEqual(evidence.draws,[10,5,9,11,5]);
-        console.log('PASS: Припять, настоящие кнопки/предпросмотр, прыжок с места, выбор бега без метров, точная середина, край/reload/бесплатное оступание, падение в исходный проём, два клиента');
+        console.log('PASS: Локация, настоящие кнопки/предпросмотр, прыжок с места, выбор бега без метров, точная середина, край/reload/бесплатное оступание, падение в исходный проём, два клиента');
     }finally{
         peer?.close();if(context)await protocol.call('Target.disposeBrowserContext',{browserContextId:context.browserContextId});protocol.close();
     }

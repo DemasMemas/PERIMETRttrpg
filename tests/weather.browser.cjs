@@ -1,4 +1,4 @@
-// Погода на копии Припяти: GPU, два клиента, серверное скрытие и физические крыши.
+// Погода на копии локации: GPU, два клиента, серверное скрытие и физические крыши.
 const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path');
 const {loadFixture,waitForDocument}=require('./durable_reload.browser.cjs');
 module.exports=async({page,request,token,lobby,base,connect,debugPort,safeSession})=>{
@@ -18,7 +18,7 @@ module.exports=async({page,request,token,lobby,base,connect,debugPort,safeSessio
         await peer.evaluate(`localStorage.setItem('access_token',${JSON.stringify(observer.access_token)});localStorage.setItem('user_id',${JSON.stringify(String(observer.user_id))});true`);
         for(const client of [page,peer]){
             const href=base+api+'/page?location='+location.id,epoch=await client.evaluate('performance.timeOrigin');
-            await client.call('Page.navigate',{url:href});await waitForDocument(client,{href,afterEpoch:epoch,label:'Припять: погода'});
+            await client.call('Page.navigate',{url:href});await waitForDocument(client,{href,afterEpoch:epoch,label:'Локация: погода'});
             await client.until(`window.socket?.connected&&window.currentLocationId===${location.id}&&document.getElementById('scene-loading-screen').classList.contains('is-hidden')`,'Сцена готова');
         }
         const weatherChecks=[];

@@ -1,4 +1,4 @@
-// Обмен в настоящей Припяти; изменения относятся только к БД данного запуска.
+// Обмен в настоящей локации; изменения относятся только к БД данного запуска.
 const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path');
 const {loadFixture,waitForDocument}=require('./durable_reload.browser.cjs');
 module.exports=async({page,request,token,lobby,base,connect,debugPort,safeSession})=>{
@@ -17,7 +17,7 @@ module.exports=async({page,request,token,lobby,base,connect,debugPort,safeSessio
     const actor=await make('Отправитель',1000,[{id:'trade-bandage',name:'Бинт',category:'consumable',quantity:5,volume:.1,weight:.1}],41);
     const target=await make('Получатель',500,[{id:'trade-water',name:'Вода',category:'consumable',quantity:3,volume:2,weight:1}],42);
     const href=base+api+'/page?location='+location.id,epoch=await page.evaluate('performance.timeOrigin');
-    await page.call('Page.navigate',{url:href});await waitForDocument(page,{href,afterEpoch:epoch,label:'Припять: обмен'});
+    await page.call('Page.navigate',{url:href});await waitForDocument(page,{href,afterEpoch:epoch,label:'Локация: обмен'});
     await page.until(`window.socket?.connected&&window.currentLocationId===${location.id}&&document.getElementById('scene-loading-screen').classList.contains('is-hidden')`,'Сцена готова');
     const stationView=await page.evaluate(`(async()=>{const L=await import('/static/js/locationScene.js'),G=L.sceneGraphicsForTest();
         const root=G.roots.find(item=>item.userData.locationObjectId===${station.id});if(!root)return null;
@@ -314,7 +314,7 @@ module.exports=async({page,request,token,lobby,base,connect,debugPort,safeSessio
     assert.equal((await read(a.id)).data.health.combatMeta.weaponPrimaryHand,'left');
     const gripEpoch=await page.evaluate('performance.timeOrigin');
     await page.call('Page.navigate',{url:href});
-    await waitForDocument(page,{href,afterEpoch:gripEpoch,label:'Припять: повторный вход после выбора руки'});
+    await waitForDocument(page,{href,afterEpoch:gripEpoch,label:'Локация: повторный вход после выбора руки'});
     await page.until(`window.socket?.connected&&window.currentLocationId===${location.id}
         &&document.getElementById('scene-loading-screen').classList.contains('is-hidden')`,
         'Сцена вновь готова после выбора руки');
@@ -353,7 +353,7 @@ module.exports=async({page,request,token,lobby,base,connect,debugPort,safeSessio
     await page.evaluate(`window.closeCharacterSheet();true`);
     const armorEpoch=await page.evaluate('performance.timeOrigin');
     await page.call('Page.navigate',{url:href});
-    await waitForDocument(page,{href,afterEpoch:armorEpoch,label:'Припять: повторный вход с бронёй'});
+    await waitForDocument(page,{href,afterEpoch:armorEpoch,label:'Локация: повторный вход с бронёй'});
     await page.until(`window.socket?.connected&&window.currentLocationId===${location.id}
         &&document.getElementById('scene-loading-screen').classList.contains('is-hidden')`,
         'Сцена вновь готова с надетой бронёй');
@@ -460,7 +460,7 @@ module.exports=async({page,request,token,lobby,base,connect,debugPort,safeSessio
     await page.evaluate(`window.closeCharacterSheet();true`);
     const maskEpoch=await page.evaluate('performance.timeOrigin');
     await page.call('Page.navigate',{url:href});
-    await waitForDocument(page,{href,afterEpoch:maskEpoch,label:'Припять: шлем и противогаз после перезахода'});
+    await waitForDocument(page,{href,afterEpoch:maskEpoch,label:'Локация: шлем и противогаз после перезахода'});
     await page.until(`window.socket?.connected&&window.currentLocationId===${location.id}
         &&document.getElementById('scene-loading-screen').classList.contains('is-hidden')`,
         'Сцена вновь готова со шлемом и противогазом');

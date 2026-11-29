@@ -11,8 +11,8 @@ module.exports=async({page,request,token,lobby,base,connect,debugPort,safeSessio
         repair_enabled:true,modification_enabled:true,workbenches:['Станок Бронника','Станок Оружейника'],prices:{}},token,'PATCH');
     const npcPlacement=await request(loc+'/spawn_character',{character_id:npc.id,tile_x:46,tile_y:49},token);
     const href=base+api+'/page?location='+location.id,epoch=await page.evaluate('performance.timeOrigin');
-    await page.call('Page.navigate',{url:href});await waitForDocument(page,{href,afterEpoch:epoch,label:'Снаряжение на копии Припяти'});
-    await page.until(`window.currentLocationId===${location.id}&&window.locationControls&&document.getElementById('scene-loading-screen').classList.contains('is-hidden')`,'Припять готова');
+    await page.call('Page.navigate',{url:href});await waitForDocument(page,{href,afterEpoch:epoch,label:'Снаряжение на копии локации'});
+    await page.until(`window.currentLocationId===${location.id}&&window.locationControls&&document.getElementById('scene-loading-screen').classList.contains('is-hidden')`,'Локация готова');
     const offered=await request(api+'/templates',null,token,'GET');
     if(process.env.VTT_SAFE_SCENARIO==='nvg'){
         await require('./first_person_nvg.browser.cjs')({page,request,token,lobby,offered,loc,npc,safeSession});

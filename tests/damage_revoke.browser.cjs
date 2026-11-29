@@ -3,7 +3,7 @@
 const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path');
 const {createHash}=require('node:crypto');
 const {assertGpu}=require('./helpers/browser_isolation.cjs');
-const FIXTURE=path.resolve(__dirname,'../tmp/pripyat-regression.json');
+const FIXTURE=path.resolve(__dirname,'../tmp/quarter-regression.json');
 const WINDOW_MS=1800,PASSWORD='synthetic-damage-password';
 const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 function projectHealth(data){return{id:Number(data?._character_id),revision:Number(data?._revision),hp:Number(data?.health?.current),max:Number(data?.health?.max)};}
@@ -13,10 +13,10 @@ function zoneKey(value){
 }
 function loadFixture(io=fs){
     const stat=io.lstatSync(FIXTURE);
-    assert.ok(stat.isFile()&&!stat.isSymbolicLink(),'Нужен обычный сохранённый JSON Припяти');
+    assert.ok(stat.isFile()&&!stat.isSymbolicLink(),'Нужен обычный сохранённый JSON локации');
     assert.equal(io.realpathSync(FIXTURE),FIXTURE,'Перенаправленный JSON не допускается');
     const bytes=io.readFileSync(FIXTURE),fixture=JSON.parse(bytes.toString('utf8'));
-    assert.ok(fixture.name?.includes('Припять')&&fixture.grid_width===72&&fixture.grid_height===72);
+    assert.ok(typeof fixture.name==='string'&&fixture.name.trim().length>0&&fixture.grid_width===72&&fixture.grid_height===72);
     assert.ok(Array.isArray(fixture.objects)&&fixture.objects.length>0);
     return{fixture,sha256:createHash('sha256').update(bytes).digest('hex')};
 }
@@ -109,7 +109,7 @@ module.exports=async({page,request,token,lobby,base,connect,debugPort,safeSessio
         const location=await request(api+'/locations',{...fixture,objects:undefined,world_tile_x:8,world_tile_z:8},token);
         const locationUrl=api+'/locations/'+location.id;
         await request(locationUrl+'/objects/batch',{objects:fixture.objects},token);
-        record('pripyat-mounted',{fixture:'tmp/pripyat-regression.json',sha256,name:fixture.name,locationId:location.id,objects:fixture.objects.length});
+        record('quarter-mounted',{fixture:'tmp/quarter-regression.json',sha256,name:fixture.name,locationId:location.id,objects:fixture.objects.length});
         const makePlayer=async name=>{
             await request('/auth/register',{username:name,email:name+'@example.test',password:PASSWORD});
             const login=await request('/auth/login',{username:name,password:PASSWORD});
@@ -155,7 +155,7 @@ module.exports=async({page,request,token,lobby,base,connect,debugPort,safeSessio
             await client.call('Page.navigate',{url:base+api+'/page'});
             await client.until(`typeof openCharacterSheet==='function'&&typeof enterLocation==='function'&&window.isGM===false&&window.socket?.connected&&Number(localStorage.getItem('user_id'))===${login.user_id}`,'Обычный игрок подключён');
             await client.evaluate(`(async()=>{await enterLocation(${location.id})})()`);
-            await client.until(`window.locationControls&&document.getElementById('scene-loading-screen').classList.contains('is-hidden')`,'Припять загружена');
+            await client.until(`window.locationControls&&document.getElementById('scene-loading-screen').classList.contains('is-hidden')`,'Локация загружена');
             const renderer=await client.evaluate(`(()=>{const c=document.querySelector('#location-canvas canvas'),gl=c&&(c.getContext('webgl2')||c.getContext('webgl')),ext=gl?.getExtension('WEBGL_debug_renderer_info');return ext?gl.getParameter(ext.UNMASKED_RENDERER_WEBGL):null})()`);
             assertGpu(renderer);
             await client.evaluate(`(${collector.toString()})(${victim.id},${projectHealth.toString()},${zoneKey.toString()})`);

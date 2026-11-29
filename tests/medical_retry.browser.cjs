@@ -54,7 +54,7 @@ module.exports=async({page,request,token,lobby,base,connect,debugPort,safeSessio
         const location=await request(api+'/locations',{...fixture,objects:undefined,world_tile_x:8,world_tile_z:8},token);
         const loc=api+'/locations/'+location.id,combat=loc+'/combat',id='medical-retry-browser-01';
         await request(loc+'/objects/batch',{objects:fixture.objects},token);
-        record('fixture',{path:'tmp/pripyat-regression.json',sha256,objects:fixture.objects.length,locationId:location.id});
+        record('fixture',{path:'tmp/quarter-regression.json',sha256,objects:fixture.objects.length,locationId:location.id});
         const controls=await database('initial');assert.equal(controls.receipt_count,0);
         const template=await request(api+'/templates',{name:'Тестовая ампула',description:'Ампула. +5 ХП.',category:'consumable',weight:.1,volume:.1,
             attributes:{consumable:controls.profile,uses:1}},token);

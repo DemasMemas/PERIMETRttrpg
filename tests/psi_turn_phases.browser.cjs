@@ -18,7 +18,7 @@ module.exports = async ({page,request,token,lobby,base,connect,debugPort,safeSes
         await peer.until('typeof enterLocation==="function"&&window.socket?.connected','второй клиент готов');
         await peer.evaluate(`(async()=>{window.L=await import('/static/js/locationScene.js');await enterLocation(${location.id})})()`);
         const subscribe=async client=>{
-            await client.until('window.locationControls&&window.socket?.connected','Припять загружена');
+            await client.until('window.locationControls&&window.socket?.connected','Локация загружена');
             const ack=await client.evaluate(`new Promise((resolve,reject)=>{const timer=setTimeout(()=>reject(Error('Нет подписки')),10000);socket.emit('join_character',{character_id:${actor.id},token:localStorage.getItem('access_token')},ack=>{clearTimeout(timer);resolve(ack?.ok===true)})})`);
             assert.equal(ack,true);
             await client.evaluate(`window.psiStates=[];window.psiSheets=[];void socket.on('combat_state_updated',s=>psiStates.push(s));void socket.on('character_data_updated',e=>{if(e.character_id===${actor.id})psiSheets.push(e.updates.data)})`);
@@ -84,12 +84,12 @@ module.exports = async ({page,request,token,lobby,base,connect,debugPort,safeSes
         const sources = await require('./combat_sources.browser.cjs')({page,peer,request,token,lobby,
             url,actor,actorId,npc,npcId,player,setActor});
         fs.writeFileSync(path.join(safeSession.artifacts,'psi-phases.json'),JSON.stringify({
-            scene:'копия Припяти',twoClients:true,start:started.psy_turn_start,reset:finished.psy_crisis,
+            scene:'копия локации',twoClients:true,start:started.psy_turn_start,reset:finished.psy_crisis,
             afterReset:afterReset.data.health,reloaded:restored,helmet:protectedStart.psy_turn_start,
             sources,lethal:{psyState:lethal.data.health.psyState,ammo:lethal.data.weapons[0].ammo,
                 dead:lethal.data.health.effects.some(e=>e.type==='death')},
         },null,2));
-        console.log('PASS: Припять, два клиента, атака в начале хода, сброс с Болью в конце, reload, защита ушей и смертельный выстрел');
+        console.log('PASS: Локация, два клиента, атака в начале хода, сброс с Болью в конце, reload, защита ушей и смертельный выстрел');
     } finally {
         peer?.close();
         if(context) await protocol.call('Target.disposeBrowserContext',{browserContextId:context.browserContextId});

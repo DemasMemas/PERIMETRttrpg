@@ -27,7 +27,7 @@ module.exports = async ({ page, request, token, lobby, offered, loc, base, conne
         const href = await page.evaluate('location.href');
         const epoch = await peer.evaluate('performance.timeOrigin');
         await peer.call('Page.navigate', { url: href });
-        await waitForDocument(peer, { href, afterEpoch: epoch, label: 'Припять глазами игрока' });
+        await waitForDocument(peer, { href, afterEpoch: epoch, label: 'Локация глазами игрока' });
         await peer.until('window.locationControls && window.socket?.connected && window.isGM===false', 'Подключён обычный игрок');
         await playPlayerPath({ page: peer, request, token: login.access_token, gmToken: token,
             userId: login.user_id, lobby, offered, loc, safeSession, npcActorId });
@@ -163,7 +163,7 @@ async function playPlayerPath({ page, request, token, gmToken, userId, lobby, of
     const href = await page.evaluate('location.href'), epoch = await page.evaluate('performance.timeOrigin');
     await page.call('Page.reload', { ignoreCache: true });
     await waitForDocument(page, { href, afterEpoch: epoch, label: 'Инвентарь после перезагрузки' });
-    await page.until('window.locationControls && window.socket?.connected', 'Припять загружена');
+    await page.until('window.locationControls && window.socket?.connected', 'Локация загружена');
     await open('inventory');
     assert.ok((await sheet()).inventory.backpack.some(item => item.id === instance.id));
 

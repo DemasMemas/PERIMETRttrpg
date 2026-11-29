@@ -147,7 +147,7 @@ module.exports = async ({page, request, token, api, loc}) => {
         filter('recipe-filter-6', 6), filter('recipe-filter-7', 7)]);
     await page.until(`(async()=>{const L=await import('/static/js/locationScene.js');
         const roots=L.sceneGraphicsForTest().roots;
-        return roots.some(r=>r.userData.locationObjectId===${aera.id})})()`, 'Аэрационная установка появилась в Припяти');
+        return roots.some(r=>r.userData.locationObjectId===${aera.id})})()`, 'Аэрационная установка появилась в локации');
     await page.evaluate(`(async()=>{const L=await import('/static/js/locationScene.js');
         window.currentLocationCharacterId=${actor.id};L.showObjectContextMenu(650,350,${JSON.stringify(aera)});return true})()`);
     await page.until("[...document.querySelectorAll('button')].some(b=>b.textContent==='Очистка воды')",

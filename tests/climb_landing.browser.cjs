@@ -4,7 +4,7 @@ module.exports=async({page,peer,request,token,lobby,location,actor,player,safeSe
     const url='/lobbies/'+lobby.id+'/locations/'+location.id,sheetUrl='/lobbies/characters/'+actor.id;
     const detail=await request(url,null,token,'GET');
     const wall=detail.objects.find(object=>object.type==='wall'&&object.tile_x===57&&object.tile_y===10&&object.properties?.visual_asset==='inner_wall');
-    assert.ok(wall,'настоящая сломанная внутренняя перегородка Припяти');
+    assert.ok(wall,'настоящая сломанная внутренняя перегородка локации');
     const pose=async(x,y)=>{
         for(const client of [page,peer])await client.until('(()=>{const p=L.characterPose('+actor.id+'),s=L.characterSpatialPose('+actor.id+');return p&&p.x==='+x+'&&p.y==='+y+'&&!s.animating})()','одинаковая конечная клетка у двух клиентов');
     };
@@ -71,5 +71,5 @@ module.exports=async({page,peer,request,token,lobby,location,actor,player,safeSe
     await page.until('document.querySelector(\'[name="features.specialTraits.0.effect"]\')','описание особой черты');
     assert.equal(await page.evaluate('document.querySelector(\'[name="features.specialTraits.0.effect"]\').value'),clean);
     await page.evaluate('window.closeCharacterSheet()');
-    fs.writeFileSync(path.join(safeSession.artifacts,'climb-partition-facing.json'),JSON.stringify({scene:'копия Припяти',wall:{id:wall.id,x:57,y:10},direct:direct.path.at(-1),adjacent:adjacent.path.at(-1),allThreeBlocked:true,noPaymentOnRejection:true,twoClients:true,ruleTextWrapRemoved:true},null,2));
+    fs.writeFileSync(path.join(safeSession.artifacts,'climb-partition-facing.json'),JSON.stringify({scene:'копия локации',wall:{id:wall.id,x:57,y:10},direct:direct.path.at(-1),adjacent:adjacent.path.at(-1),allThreeBlocked:true,noPaymentOnRejection:true,twoClients:true,ruleTextWrapRemoved:true},null,2));
 };

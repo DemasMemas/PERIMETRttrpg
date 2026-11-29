@@ -1,15 +1,13 @@
 {
-  "source": "pripyat-regression.json / SHIFT03-NAV-GEOMETRY",
   "grid_width": 72,
   "grid_height": 72,
   "objects": [
     {
-      "sourceIndex": 2,
       "type": "wall",
       "tile_x": 10,
       "tile_y": 5,
       "properties": {
-        "building_id": "pripyat-0",
+        "building_id": "building-a",
         "dimensions": {
           "width": 8,
           "depth": 0.1999999999999993,
@@ -23,12 +21,11 @@
       }
     },
     {
-      "sourceIndex": 3,
       "type": "door",
       "tile_x": 7,
       "tile_y": 5,
       "properties": {
-        "building_id": "pripyat-0",
+        "building_id": "building-a",
         "dimensions": {
           "width": 1,
           "depth": 0.18,
@@ -43,12 +40,11 @@
       }
     },
     {
-      "sourceIndex": 4,
       "type": "wall",
       "tile_x": 6,
       "tile_y": 6,
       "properties": {
-        "building_id": "pripyat-0",
+        "building_id": "building-a",
         "dimensions": {
           "width": 2,
           "depth": 0.2,

@@ -7,8 +7,8 @@ from app.models import User
 
 
 def test_registration_login_and_profile_round_trip(client, auth_headers):
-    credentials = {"username": "stalker", "password": "secret-123"}
-    registration = client.post("/auth/register", json={**credentials, "email": "stalker@example.com"})
+    credentials = {"username": "explorer", "password": "secret-123"}
+    registration = client.post("/auth/register", json={**credentials, "email": "explorer@example.com"})
     assert registration.status_code == 201
     login = client.post("/auth/login", json=credentials)
     assert login.status_code == 200
@@ -20,8 +20,8 @@ def test_registration_login_and_profile_round_trip(client, auth_headers):
     assert response.status_code == 200
     assert response.get_json() == {
         "id": user["id"],
-        "username": "stalker",
-        "email": "stalker@example.com",
+        "username": "explorer",
+        "email": "explorer@example.com",
     }
 
 

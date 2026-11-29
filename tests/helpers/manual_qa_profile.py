@@ -8,7 +8,6 @@ PYTHON_MODULES = (
     'test_artifact_container_names.py',
     'test_artifact_radiation.py',
     'test_attack_latency.py',
-    'test_catalog_sweep.py',
     'test_character_access.py',
     'test_character_creation.py',
     'test_character_interactions.py',

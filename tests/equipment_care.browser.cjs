@@ -1,4 +1,4 @@
-// Действия обычного игрока в том же изолированном браузере и копии Припяти.
+// Действия обычного игрока в том же изолированном браузере и копии локации.
 const assert=require('node:assert/strict');
 module.exports=async({peer,request,recipient,token,api,read,devices,nvg,helmet})=>{
     await peer.evaluate('window.closeCharacterSheet?.();true');

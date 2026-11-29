@@ -16386,7 +16386,7 @@ window.openCreateVestTemplateModal = async function(template = null) {
                 <label><input type="checkbox" id="vest-template-modular"> Можно менять подсумки после выдачи</label>
                 <div class="form-group">
                     <label>Название</label>
-                    <input type="text" id="vest-template-name" class="form-control" placeholder="Например: Разгрузка сталкера">
+                    <input type="text" id="vest-template-name" class="form-control" placeholder="Например: Полевая разгрузка">
                 </div>
                 <div class="form-group">
                     <label>Объём креплений для подсумков, л</label>

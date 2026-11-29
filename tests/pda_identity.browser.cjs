@@ -62,7 +62,7 @@ module.exports=async({page,request,token,lobby,loc,locationId,characterId,safeSe
     assert.equal(final.messages.find(m=>m.text==='Проверка подмены имени').sender,visibleName);
     assert.equal(final.messages.find(m=>m.text==='Проверка настоящего имени').sender,'spam-origin');
     assert.equal((await get()).data.inventory.pockets[pdaIndex].pdaNetwork.account_id,accountBefore);
-    fs.writeFileSync(path.join(safeSession.artifacts,'pda-identity.json'),JSON.stringify({scene:'Припять',installedViaCrafting:'pda-b21',
+    fs.writeFileSync(path.join(safeSession.artifacts,'pda-identity.json'),JSON.stringify({scene:'Локация',installedViaCrafting:'pda-b21',
         existingLoginAsAlias:true,passwordNotRequested:true,realAccountUnchanged:true,paidActionPoints:3,historyAfterReset:true,formAligned:true,contactUsesRealId:true,contactKeepsObservedName:true},null,2));
     console.log('Замена данных: настоящая установка b21, существующий логин без пароля,3ОД, неизменный аккаунт, история после сброса; форма выровнена.');
 };

@@ -67,8 +67,8 @@ def test_invalid_names_leave_no_state(identity_game,name):
 
 
 def test_unicode_name_and_html_are_literal_text(identity_game):
-    case=identity_game;change(case,'  <b>Сталкер 🐾</b>  ');send(case,'unicode-alias')
-    assert read(case,'target')['messages'][-1]['sender']=='<b>Сталкер 🐾</b>'
+    case=identity_game;change(case,'  <b>Путник 🐾</b>  ');send(case,'unicode-alias')
+    assert read(case,'target')['messages'][-1]['sender']=='<b>Путник 🐾</b>'
 
 
 def test_missing_mod_foreign_access_and_stale_revision(identity_game):

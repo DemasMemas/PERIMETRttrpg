@@ -1,4 +1,4 @@
-// Специальная модификация существующего пользовательского забрала, обычная сцена Припяти.
+// Специальная модификация существующего пользовательского забрала, обычная сцена локации.
 const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path');
 module.exports=async({page,request,token,lobby,offered,loc,safeSession})=>{
     assert.equal(process.env.VTT_SAFE_SCENARIO,'catalog');assert.ok(safeSession.verified);
@@ -66,7 +66,7 @@ module.exports=async({page,request,token,lobby,offered,loc,safeSession})=>{
     assert.equal(status.lights.find(l=>l.id===light.id).binding.mount,'head');
     fs.writeFileSync(path.join(safeSession.artifacts,'visor-mount.png'),Buffer.from((await page.call('Page.captureScreenshot',{format:'png'})).data,'base64'));
     await selectHelmet();
-    console.log('Забрало: платная установка g18, ПНВ занял единственное место, снят с сохранением ID, затем установлен и включён фонарик. Припять/GPU.');
+    console.log('Забрало: платная установка g18, ПНВ занял единственное место, снят с сохранением ID, затем установлен и включён фонарик. Локация/GPU.');
     const service=async(details,id)=>{
         const owner=await request('/lobbies/characters/'+actor.id,null,token,'GET');
         const master=await request('/lobbies/characters/'+npc.id,null,token,'GET');

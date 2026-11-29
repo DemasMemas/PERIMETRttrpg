@@ -1,4 +1,4 @@
-// Called by the read-only Pripyat harness with VTT_PERF_VERIFY=1.
+// Called by the read-only Quarter harness with VTT_PERF_VERIFY=1.
 const assert = require('node:assert/strict');
 module.exports = async page => {
     const result = await page.evaluate(`(async()=>{
@@ -19,7 +19,7 @@ module.exports = async page => {
                 let bad=0,total=0,max=0;
                 for(let i=0;i<actual.length;i++){const d=Math.abs(expected[i]-actual[i]);total+=d;max=Math.max(max,d);if(d>4)bad++}
                 visual.push({level,badChannels:bad,meanDifference:total/actual.length,max});
-                if(bad/actual.length>.005)throw Error('Saved Pripyat pixel mismatch: '+JSON.stringify(visual));
+                if(bad/actual.length>.005)throw Error('Saved Quarter pixel mismatch: '+JSON.stringify(visual));
             }
         }finally{L.setLocationViewLevel(0);actualRenderer.setRenderTarget(savedTarget);actualTarget.dispose();}
         const scene=new T.Scene(),roots=[],checks=[];

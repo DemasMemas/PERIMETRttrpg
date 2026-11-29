@@ -1,4 +1,4 @@
-// Три последовательных платных улучшения и реальная аномалия на Припяти.
+// Три последовательных платных улучшения и реальная аномалия на локации.
 const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path');
 module.exports=async({page,request,token,lobby,loc,locationId,safeSession})=>{
     await page.evaluate('window.closeCharacterSheet();true');
@@ -42,7 +42,7 @@ module.exports=async({page,request,token,lobby,loc,locationId,safeSession})=>{
     const unprotectedHit=await exposure();assert.ok(unprotectedHit.damage>0);
     assert.ok(unprotectedHit.data.health.effects.some(e=>e.type==='anomaly_electric_penalty'));
     await page.until("document.getElementById('character-sheet-modal')?.innerText.includes('Электрошок')",'Без работающего наполнителя эффект появился в листе');
-    fs.writeFileSync(path.join(safeSession.artifacts,'air-filler.json'),JSON.stringify({scene:'Припять',installedViaNpc:['armor-d5','armor-d6','armor-d7'],
+    fs.writeFileSync(path.join(safeSession.artifacts,'air-filler.json'),JSON.stringify({scene:'Локация',installedViaNpc:['armor-d5','armor-d6','armor-d7'],
         anomaly:'Аккумулятор',protectedDamage:protectedHit.damage,protectedExtraEffect:false,disabledArmorDamage:unprotectedHit.damage,disabledArmorExtraEffect:true},null,2));
     console.log('Воздушный наполнитель: 3 последовательные установки у бронника, урон проходит, электроэффект отменён; отключение брони возвращает эффект.');
 };

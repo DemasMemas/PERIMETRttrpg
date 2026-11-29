@@ -22,7 +22,7 @@ module.exports=async({page,request,token,lobby,location,actor,base,connect,debug
         await waitForDocument(peer,{href:base,label:'Отдельный игрок обмена'});
         await peer.evaluate(`localStorage.setItem('access_token',${JSON.stringify(player.access_token)});localStorage.setItem('user_id',${JSON.stringify(String(player.user_id))});true`);
         const href=base+api+'/page?location='+location.id,epoch=await peer.evaluate('performance.timeOrigin');
-        await peer.call('Page.navigate',{url:href});await waitForDocument(peer,{href,afterEpoch:epoch,label:'Игрок на копии Припяти'});
+        await peer.call('Page.navigate',{url:href});await waitForDocument(peer,{href,afterEpoch:epoch,label:'Игрок на копии локации'});
         await peer.until(`window.socket?.connected&&window.isGM===false&&window.currentLocationId===${location.id}&&document.getElementById('scene-loading-screen').classList.contains('is-hidden')`,'Обычный игрок подключён');
         await peer.evaluate(`window.__peerTradeEvents=[];socket.on('character_data_updated',event=>window.__peerTradeEvents.push(event));true`);
         await peer.evaluate(`window.openCharacterSheet(${recipient.id},'inventory').then(()=>true)`);

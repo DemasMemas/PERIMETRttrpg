@@ -1,4 +1,4 @@
-// Физические заряды в копии Припяти и решение ГМа на глобальной карте.
+// Физические заряды в копии локации и решение ГМа на глобальной карте.
 const assert=require('node:assert/strict');
 const {loadFixture,waitForDocument}=require('./durable_reload.browser.cjs');
 module.exports=async({page,request,token,lobby,base,safeSession})=>{
@@ -16,8 +16,8 @@ module.exports=async({page,request,token,lobby,base,safeSession})=>{
     ],backpack:[]},health:{current:700,max:700,effects:[]}}},token);
     await request(loc+'/spawn_character',{character_id:actor.id,tile_x:41,tile_y:48},token);
     const href=base+api+'/page?location='+location.id,epoch=await page.evaluate('performance.timeOrigin');
-    await page.call('Page.navigate',{url:href});await waitForDocument(page,{href,afterEpoch:epoch,label:'Контроллеры в Припяти'});
-    await page.until(`window.currentLocationId===${location.id}&&document.getElementById('scene-loading-screen').classList.contains('is-hidden')`,'Припять готова');
+    await page.call('Page.navigate',{url:href});await waitForDocument(page,{href,afterEpoch:epoch,label:'Контроллеры в локации'});
+    await page.until(`window.currentLocationId===${location.id}&&document.getElementById('scene-loading-screen').classList.contains('is-hidden')`,'Локация готова');
     await page.evaluate(`window.currentLocationCharacterId=${actor.id};window.openCharacterSheet(${actor.id},'inventory').then(()=>true)`);
     const use=async id=>{
         await page.until(`Boolean([...document.querySelectorAll('[data-widget-identity]')].find(e=>JSON.parse(e.dataset.widgetIdentity).id==='${id}'))`,'Предмет в инвентаре');
@@ -49,7 +49,7 @@ module.exports=async({page,request,token,lobby,base,safeSession})=>{
     fresh=await request('/lobbies/characters/'+actor.id,null,token,'GET');
     const remaining=await request('/lobbies/characters/'+actor.id+'/controllers?item_path='+encodeURIComponent(JSON.stringify(['inventory','pockets',0]))+'&item_id=physical-pda&location_id='+location.id,null,token,'GET');assert.equal(remaining.charges.length,0);
     await page.evaluate("document.querySelector('[data-pda-close]').click();window.closeCharacterSheet();true");
-    console.log('Припять: привязка и установка через инвентарь, КПК в руке, подрыв перенесённой гранаты и реальное сетевое событие проверены.');
+    console.log('Локация: привязка и установка через инвентарь, КПК в руке, подрыв перенесённой гранаты и реальное сетевое событие проверены.');
 
     const carrier=await request(api+'/characters',{name:'Носитель таймера',data:{inventory:{pockets:[
         {id:'world-timer',name:'Таймер',category:'device',quantity:1,templateId:timer.id+1000000,attributes:timer.attributes},

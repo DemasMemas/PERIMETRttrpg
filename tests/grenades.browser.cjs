@@ -1,4 +1,4 @@
-// Настоящий бросок и личные реакции двух клиентов на неизменённой копии Припяти.
+// Настоящий бросок и личные реакции двух клиентов на неизменённой копии локации.
 const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path');
 const {waitForDocument}=require('./durable_reload.browser.cjs');
 module.exports=async({page,request,token,lobby,base,connect,debugPort,safeSession,location,actor,player})=>{
@@ -27,7 +27,7 @@ module.exports=async({page,request,token,lobby,base,connect,debugPort,safeSessio
     const enter=async client=>{
         await client.until('Boolean(window.enterLocation)&&window.socket?.connected','комната готова');
         await client.evaluate(`(async()=>{window.L=await import('/static/js/locationScene.js');window.T=await import('three');await window.enterLocation(${location.id})})()`);
-        await client.until('window.locationControls&&document.getElementById("scene-loading-screen").classList.contains("is-hidden")','Припять загружена');
+        await client.until('window.locationControls&&document.getElementById("scene-loading-screen").classList.contains("is-hidden")','Локация загружена');
         await client.evaluate(`L.setLocationEditMode(false);locationControls.enableDamping=false;locationControls.target.set(41.5,1,49.5);locationControls.object.position.set(47,12,59);locationControls.update();window.grenadeEvents=[];window.grenadeSheets=[];void socket.on('combat_explosion',e=>grenadeEvents.push(e));void socket.on('character_data_updated',e=>grenadeSheets.push(e))`);
     };
     try{
@@ -201,7 +201,7 @@ module.exports=async({page,request,token,lobby,base,connect,debugPort,safeSessio
         assert.ok((await request(`/lobbies/characters/${outsider.id}`,null,token,'GET')).data.health.current<700);
         await require('./noise.browser.cjs')({page,peer,request,token,lobby,url,actor,victim,actorId,victimId,safeSession,enter});
         fs.writeFileSync(path.join(safeSession.artifacts,'grenades.png'),Buffer.from((await page.call('Page.captureScreenshot',{format:'png'})).data,'base64'));
-        fs.writeFileSync(path.join(safeSession.artifacts,'grenades.json'),JSON.stringify({scene:'копия Припяти',twoClients:true,ownerReactedAndEscaped:true,victimReactedBeforeDamage:true,heldResourcesRestored:true,reloadDidNotRepeatDamage:true,nativeConcussionRecovery:true,gmExcludedShortFuseTarget:true,gmIncludedInstantTarget:true,chatOpensAtEnd:true,victimHealth:saved.data.health.current},null,2));
+        fs.writeFileSync(path.join(safeSession.artifacts,'grenades.json'),JSON.stringify({scene:'копия локации',twoClients:true,ownerReactedAndEscaped:true,victimReactedBeforeDamage:true,heldResourcesRestored:true,reloadDidNotRepeatDamage:true,nativeConcussionRecovery:true,gmExcludedShortFuseTarget:true,gmIncludedInstantTarget:true,chatOpensAtEnd:true,victimHealth:saved.data.health.current},null,2));
         completed=true;console.log('Гранаты: настоящий бросок, две личные реакции, выход из радиуса, ОД/ОП, сетевой урон и reload — проверено.');
     }finally{
         if(!completed){

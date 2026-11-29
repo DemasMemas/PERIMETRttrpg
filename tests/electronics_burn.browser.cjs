@@ -37,7 +37,7 @@ module.exports=async({page,request,token,lobby,loc,locationId,safeSession})=>{
     assert.deepEqual(controls,{battery:false,on:true,stow:false});
     await page.evaluate("[...document.querySelectorAll('.portable-light-row')].find(r=>r.dataset.lightId==='burn-hand').scrollIntoView({block:'center'});true");
     fs.writeFileSync(path.join(safeSession.artifacts,'electronics-burn.png'),Buffer.from((await page.call('Page.captureScreenshot',{format:'png'})).data,'base64'));
-    fs.writeFileSync(path.join(safeSession.artifacts,'electronics-burn.json'),JSON.stringify({scene:'Припять',anomaly:'Аккумулятор',rawDamage:250,
+    fs.writeFileSync(path.join(safeSession.artifacts,'electronics-burn.json'),JSON.stringify({scene:'Локация',anomaly:'Аккумулятор',rawDamage:250,
         burnedDevices:6,pdaBroken:true,improvedSurvived:true,activeLightOff:true,visibleReason:true},null,2));
     console.log('Электроника: реальный вход/конец хода в Аккумуляторе250, шесть приборов и КПК сгорели; улучшенный фонарь цел, причина видна.');
 };

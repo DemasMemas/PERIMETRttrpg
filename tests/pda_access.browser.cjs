@@ -88,5 +88,5 @@ module.exports=async({page,peer,request,token,playerToken,actor,player,lobby,loc
     await page.evaluate("[...document.querySelectorAll('.pda-access button')].find(b=>b.textContent==='Контратака · 3 ОД').click();true");
     await peer.until("document.querySelector('[data-pda-status]')?.textContent==='НЕИСПРАВЕН'",'Контратака физически сожгла атакующий КПК и обновила его экран');
     await wipe();
-    console.log('Взлом КПК: два клиента Припяти, действительная установка утилит, 30 минут игрового времени, чужие заметки и радиопередача, оповещение защиты и необратимый отзыв после потери связи; 1920×1080.');
+    console.log('Взлом КПК: два клиента локации, действительная установка утилит, 30 минут игрового времени, чужие заметки и радиопередача, оповещение защиты и необратимый отзыв после потери связи; 1920×1080.');
 };

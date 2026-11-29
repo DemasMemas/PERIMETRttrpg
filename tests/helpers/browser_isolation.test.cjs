@@ -2,11 +2,11 @@ const {test}=require('node:test'),assert=require('node:assert/strict'),path=requ
 const guard=require('./browser_isolation.cjs');
 const {main}=require('./run_isolated_browser.cjs');
 const runId='12345678-1234-1234-1234-123456789abc';
-const valid=()=>({PYTHON_DOTENV_DISABLED:'1',VTT_SAFE_RUN_ID:runId,VTT_SAFE_SCENARIO:'pripyat',VTT_BROWSER_GPU:'1',VTT_SAFE_DB_MODE:'memory',VTT_SAFE_DB_CONFIRMATION:'--confirm-memory-browser',VTT_PRIPYAT:'1'});
+const valid=()=>({PYTHON_DOTENV_DISABLED:'1',VTT_SAFE_RUN_ID:runId,VTT_SAFE_SCENARIO:'quarter',VTT_BROWSER_GPU:'1',VTT_SAFE_DB_MODE:'memory',VTT_SAFE_DB_CONFIRMATION:'--confirm-memory-browser',VTT_QUARTER:'1'});
 
 test('Погода и станки проверяются только на собственной файловой БД с GPU',()=>{
   for(const scenario of ['weather','stations','covers','traps','electronics','improvised','catalog','locks','equipment','lights','sideview','artifacts','effects','building-shell','editor-history','fog-water','water-final']){
-    const env={...valid(),VTT_SAFE_SCENARIO:scenario,VTT_MOVEMENT_ONLY:'1'};delete env.VTT_PRIPYAT;
+    const env={...valid(),VTT_SAFE_SCENARIO:scenario,VTT_MOVEMENT_ONLY:'1'};delete env.VTT_QUARTER;
     assert.throws(()=>guard.validateEnvironment(env));
     guard.validateEnvironment({...env,VTT_SAFE_DB_MODE:'owned-file',VTT_SAFE_DB_CONFIRMATION:'--confirm-isolated-browser'});
     assert.throws(()=>require('./run_isolated_browser.cjs').parseBrowserArgs(['--confirm-memory-browser',scenario]));
@@ -20,14 +20,14 @@ test('Окружение не читает DB/API/авторизацию или 
     assert.equal(env.PATH,'system');assert.equal(env.PYTHON_DOTENV_DISABLED,'1');
     assert.equal(env.DATABASE_URL,undefined);assert.equal(env.OPENAI_API_KEY,undefined);assert.equal(env.VTT_NAVIGATION_SOURCE,undefined);
 });
-test('Допуск только текущей Припяти/GPU; legacy и внешние пути отвергаются',()=>{
+test('Допуск только текущей локации/GPU; legacy и внешние пути отвергаются',()=>{
     guard.validateEnvironment(valid());
-    for(const [key,value]of Object.entries({VTT_NAVIGATION_SOURCE:'x',VTT_NETWORK_NORMAL:'1',VTT_PRIPYAT_LEGACY:'1',VTT_PRIPYAT_BASELINE:'1',VTT_BROWSER_PROFILE:'x',VTT_PRIPYAT_FIXTURE:'x',VTT_UNKNOWN:'1',BROWSER_EXECUTABLE:'x'})){
+    for(const [key,value]of Object.entries({VTT_NAVIGATION_SOURCE:'x',VTT_NETWORK_NORMAL:'1',VTT_QUARTER_LEGACY:'1',VTT_QUARTER_BASELINE:'1',VTT_BROWSER_PROFILE:'x',VTT_QUARTER_FIXTURE:'x',VTT_UNKNOWN:'1',BROWSER_EXECUTABLE:'x'})){
         assert.throws(()=>guard.validateEnvironment({...valid(),[key]:value}));
     }
     for(const key of ['VTT_SAFE_RUN_ID','VTT_SAFE_SCENARIO','VTT_BROWSER_GPU','PYTHON_DOTENV_DISABLED'])assert.throws(()=>guard.validateEnvironment({...valid(),[key]:'0'}));
     assert.throws(()=>guard.validateEnvironment({...valid(),VTT_SAFE_SCENARIO:'ui'}));
-    for(const args of [[],['--confirm-memory-browser','ui'],['--confirm-memory-browser','pripyat','--profile=x'],['pripyat']])assert.throws(()=>main(args));
+    for(const args of [[],['--confirm-memory-browser','ui'],['--confirm-memory-browser','quarter','--profile=x'],['quarter']])assert.throws(()=>main(args));
 });
 test('HTTP200 недостаточен: обязательна собственная identity',()=>{
     const identity={run_id:runId,purpose:'test',database:'memory',testing:true,threading:true};
@@ -149,10 +149,10 @@ test('Interception включён до новой HTTP-навигации, по�
 
 
 test('Widgets разрешён только фиксированным переключателем без смешивания сценариев',()=>{
-    assert.deepEqual(guard.BROWSER_SCENARIOS,{pripyat:'VTT_PRIPYAT',widgets:'VTT_WIDGETS_ONLY',skills:'VTT_SKILLS_ONLY',creation:'VTT_SKILLS_ONLY',weapons:'VTT_SKILLS_ONLY',traits:'VTT_SKILLS_ONLY',movement:'VTT_MOVEMENT_ONLY',magazine:'VTT_MAGAZINE_ONLY','damage-revoke':'VTT_DAMAGE_REVOKE_ONLY','durable-reload':'VTT_DURABLE_RELOAD_ONLY','medical-retry':'VTT_MEDICAL_RETRY_ONLY',trade:'VTT_MOVEMENT_ONLY',weather:'VTT_MOVEMENT_ONLY','health-audit':'VTT_MOVEMENT_ONLY','morning-answers':'VTT_MOVEMENT_ONLY',stations:'VTT_MOVEMENT_ONLY',covers:'VTT_MOVEMENT_ONLY',traps:'VTT_MOVEMENT_ONLY',electronics:'VTT_MOVEMENT_ONLY',improvised:'VTT_MOVEMENT_ONLY',catalog:'VTT_MOVEMENT_ONLY',locks:'VTT_MOVEMENT_ONLY',equipment:'VTT_MOVEMENT_ONLY',lights:'VTT_MOVEMENT_ONLY',nvg:'VTT_MOVEMENT_ONLY',sideview:'VTT_MOVEMENT_ONLY',artifacts:'VTT_MOVEMENT_ONLY',effects:'VTT_MOVEMENT_ONLY',controllers:'VTT_MOVEMENT_ONLY','fire-rate':'VTT_MOVEMENT_ONLY','sheet-repro':'VTT_SHEET_REPRO_ONLY',rotation:'VTT_ROTATION_ONLY',surface:'VTT_MOVEMENT_ONLY',height:'VTT_MOVEMENT_ONLY','gm-relocation':'VTT_GM_RELOCATION_ONLY',terrain:'VTT_MOVEMENT_ONLY',walls:'VTT_MOVEMENT_ONLY',psi:'VTT_MOVEMENT_ONLY',climb:'VTT_MOVEMENT_ONLY',jump:'VTT_MOVEMENT_ONLY',graphics:'VTT_MOVEMENT_ONLY','anomaly-boar':'VTT_MOVEMENT_ONLY',ice:'VTT_MOVEMENT_ONLY',slippery:'VTT_MOVEMENT_ONLY',grenades:'VTT_MOVEMENT_ONLY','world-loading':'VTT_MOVEMENT_ONLY','building-shell':'VTT_MOVEMENT_ONLY','editor-history':'VTT_MOVEMENT_ONLY','fog-water':'VTT_MOVEMENT_ONLY','water-final':'VTT_MOVEMENT_ONLY'});
-    const widgets={...valid(),VTT_SAFE_SCENARIO:'widgets',VTT_WIDGETS_ONLY:'1'};delete widgets.VTT_PRIPYAT;
+    assert.deepEqual(guard.BROWSER_SCENARIOS,{quarter:'VTT_QUARTER',widgets:'VTT_WIDGETS_ONLY',skills:'VTT_SKILLS_ONLY',creation:'VTT_SKILLS_ONLY',weapons:'VTT_SKILLS_ONLY',traits:'VTT_SKILLS_ONLY',movement:'VTT_MOVEMENT_ONLY',magazine:'VTT_MAGAZINE_ONLY','damage-revoke':'VTT_DAMAGE_REVOKE_ONLY','durable-reload':'VTT_DURABLE_RELOAD_ONLY','medical-retry':'VTT_MEDICAL_RETRY_ONLY',trade:'VTT_MOVEMENT_ONLY',weather:'VTT_MOVEMENT_ONLY','health-audit':'VTT_MOVEMENT_ONLY','morning-answers':'VTT_MOVEMENT_ONLY',stations:'VTT_MOVEMENT_ONLY',covers:'VTT_MOVEMENT_ONLY',traps:'VTT_MOVEMENT_ONLY',electronics:'VTT_MOVEMENT_ONLY',improvised:'VTT_MOVEMENT_ONLY',catalog:'VTT_MOVEMENT_ONLY',locks:'VTT_MOVEMENT_ONLY',equipment:'VTT_MOVEMENT_ONLY',lights:'VTT_MOVEMENT_ONLY',nvg:'VTT_MOVEMENT_ONLY',sideview:'VTT_MOVEMENT_ONLY',artifacts:'VTT_MOVEMENT_ONLY',effects:'VTT_MOVEMENT_ONLY',controllers:'VTT_MOVEMENT_ONLY','fire-rate':'VTT_MOVEMENT_ONLY','sheet-repro':'VTT_SHEET_REPRO_ONLY',rotation:'VTT_ROTATION_ONLY',surface:'VTT_MOVEMENT_ONLY',height:'VTT_MOVEMENT_ONLY','gm-relocation':'VTT_GM_RELOCATION_ONLY',terrain:'VTT_MOVEMENT_ONLY',walls:'VTT_MOVEMENT_ONLY',psi:'VTT_MOVEMENT_ONLY',climb:'VTT_MOVEMENT_ONLY',jump:'VTT_MOVEMENT_ONLY',graphics:'VTT_MOVEMENT_ONLY','anomaly-boar':'VTT_MOVEMENT_ONLY',ice:'VTT_MOVEMENT_ONLY',slippery:'VTT_MOVEMENT_ONLY',grenades:'VTT_MOVEMENT_ONLY','world-loading':'VTT_MOVEMENT_ONLY','building-shell':'VTT_MOVEMENT_ONLY','editor-history':'VTT_MOVEMENT_ONLY','fog-water':'VTT_MOVEMENT_ONLY','water-final':'VTT_MOVEMENT_ONLY'});
+    const widgets={...valid(),VTT_SAFE_SCENARIO:'widgets',VTT_WIDGETS_ONLY:'1'};delete widgets.VTT_QUARTER;
     guard.validateEnvironment(widgets);
-    for(const extra of [{VTT_PRIPYAT:'1'},{VTT_WIDGETS_FOCUSED:'1'},{VTT_BROWSER_VENDOR_DIR:'x'},{VTT_WIDGETS_ONLY:'0'}])assert.throws(()=>guard.validateEnvironment({...widgets,...extra}));
+    for(const extra of [{VTT_QUARTER:'1'},{VTT_WIDGETS_FOCUSED:'1'},{VTT_BROWSER_VENDOR_DIR:'x'},{VTT_WIDGETS_ONLY:'0'}])assert.throws(()=>guard.validateEnvironment({...widgets,...extra}));
     assert.throws(()=>guard.validateEnvironment({...widgets,VTT_SAFE_SCENARIO:'widgets-other'}));
 });
 
@@ -163,7 +163,7 @@ test('Skills — отдельный owned-file сценарий без смеш�
     assert.throws(()=>parseBrowserArgs(['--confirm-isolated-browser','skills','--db=foreign']));
     const env={...valid(),VTT_SAFE_SCENARIO:'skills',VTT_SKILLS_ONLY:'1',
         VTT_SAFE_DB_MODE:'owned-file',VTT_SAFE_DB_CONFIRMATION:'--confirm-isolated-browser'};
-    delete env.VTT_PRIPYAT;
+    delete env.VTT_QUARTER;
     guard.validateEnvironment(env);
     assert.throws(()=>guard.validateEnvironment({...env,VTT_WIDGETS_ONLY:'1'}));
 });
@@ -173,7 +173,7 @@ for(const scenario of ['creation','weapons','traits'])test(`${scenario}: тол�
     assert.equal(parseBrowserArgs(['--confirm-isolated-browser',scenario]).mode,'owned-file');
     assert.throws(()=>parseBrowserArgs(['--confirm-memory-browser',scenario]));
     const env={...valid(),VTT_SAFE_SCENARIO:scenario,VTT_SKILLS_ONLY:'1',VTT_SAFE_DB_MODE:'owned-file',VTT_SAFE_DB_CONFIRMATION:'--confirm-isolated-browser'};
-    delete env.VTT_PRIPYAT;
+    delete env.VTT_QUARTER;
     guard.validateEnvironment(env);
     assert.throws(()=>guard.validateEnvironment({...env,VTT_SAFE_DB_MODE:'memory',VTT_SAFE_DB_CONFIRMATION:'--confirm-memory-browser'}));
     assert.throws(()=>guard.validateEnvironment({...env,VTT_WIDGETS_ONLY:'1'}));
@@ -186,7 +186,7 @@ for(const scenario of ['walls','psi','climb','jump','graphics','ice','slippery',
     assert.throws(()=>parseBrowserArgs(['--confirm-isolated-browser',scenario,'--fixture=foreign']));
     const env={...valid(),VTT_SAFE_SCENARIO:scenario,VTT_MOVEMENT_ONLY:'1',
         VTT_SAFE_DB_MODE:'owned-file',VTT_SAFE_DB_CONFIRMATION:'--confirm-isolated-browser'};
-    delete env.VTT_PRIPYAT;
+    delete env.VTT_QUARTER;
     guard.validateEnvironment(env);
     assert.throws(()=>guard.validateEnvironment({...env,VTT_WIDGETS_ONLY:'1'}));
 });
@@ -195,7 +195,7 @@ for(const scenario of ['walls','psi','climb','jump','graphics','ice','slippery',
 test('File и memory подтверждаются разными честными флагами',()=>{
     const {parseBrowserArgs}=require('./run_isolated_browser.cjs');
     assert.equal(parseBrowserArgs(['--confirm-isolated-browser','widgets']).mode,'owned-file');
-    assert.equal(parseBrowserArgs(['--confirm-memory-browser','pripyat']).mode,'memory');
+    assert.equal(parseBrowserArgs(['--confirm-memory-browser','quarter']).mode,'memory');
     const file={...valid(),VTT_SAFE_DB_MODE:'owned-file',VTT_SAFE_DB_CONFIRMATION:'--confirm-isolated-browser'};
     guard.validateEnvironment(file);
     assert.throws(()=>guard.validateEnvironment({...file,VTT_SAFE_DB_CONFIRMATION:'--confirm-memory-browser'}));
@@ -254,7 +254,7 @@ test('Movement — фиксированный owned-file сценарий без
     const {parseBrowserArgs}=require('./run_isolated_browser.cjs');
     assert.equal(parseBrowserArgs(['--confirm-isolated-browser','movement']).mode,'owned-file');
     assert.throws(()=>parseBrowserArgs(['--confirm-memory-browser','movement']));
-    const env={...valid(),VTT_SAFE_SCENARIO:'movement',VTT_MOVEMENT_ONLY:'1',VTT_SAFE_DB_MODE:'owned-file',VTT_SAFE_DB_CONFIRMATION:'--confirm-isolated-browser'};delete env.VTT_PRIPYAT;
+    const env={...valid(),VTT_SAFE_SCENARIO:'movement',VTT_MOVEMENT_ONLY:'1',VTT_SAFE_DB_MODE:'owned-file',VTT_SAFE_DB_CONFIRMATION:'--confirm-isolated-browser'};delete env.VTT_QUARTER;
     guard.validateEnvironment(env);
     assert.throws(()=>guard.validateEnvironment({...env,VTT_SAFE_DB_MODE:'memory',VTT_SAFE_DB_CONFIRMATION:'--confirm-memory-browser'}));
     assert.throws(()=>guard.validateEnvironment({...env,VTT_NAVIGATION_SOURCE:'x'}));
@@ -265,7 +265,7 @@ test('Magazine допускается только отдельным fixed owne
     const {parseBrowserArgs}=require('./run_isolated_browser.cjs');
     assert.equal(parseBrowserArgs(['--confirm-isolated-browser','magazine']).mode,'owned-file');
     assert.throws(()=>parseBrowserArgs(['--confirm-memory-browser','magazine']));
-    const env={...valid(),VTT_SAFE_SCENARIO:'magazine',VTT_MAGAZINE_ONLY:'1',VTT_SAFE_DB_MODE:'owned-file',VTT_SAFE_DB_CONFIRMATION:'--confirm-isolated-browser'};delete env.VTT_PRIPYAT;
+    const env={...valid(),VTT_SAFE_SCENARIO:'magazine',VTT_MAGAZINE_ONLY:'1',VTT_SAFE_DB_MODE:'owned-file',VTT_SAFE_DB_CONFIRMATION:'--confirm-isolated-browser'};delete env.VTT_QUARTER;
     guard.validateEnvironment(env);
     for(const extra of [{VTT_WIDGETS_ONLY:'1'},{VTT_MOVEMENT_ONLY:'1'},
         {VTT_SAFE_DB_MODE:'memory',VTT_SAFE_DB_CONFIRMATION:'--confirm-memory-browser'},
@@ -279,16 +279,16 @@ test('Damage-revoke — только fixed owned-file, без смешивани
     assert.equal(parseBrowserArgs(['--confirm-isolated-browser','damage-revoke']).mode,'owned-file');
     for(const args of [['--confirm-memory-browser','damage-revoke'],['--confirm-isolated-browser','damage-revoke','extra'],
         ['--confirm-isolated-browser','damage-revoke-other'],['--confirm-isolated-browser','damage-revoke','--db=foreign']])assert.throws(()=>parseBrowserArgs(args));
-    const env={...valid(),VTT_SAFE_SCENARIO:'damage-revoke',VTT_DAMAGE_REVOKE_ONLY:'1',VTT_SAFE_DB_MODE:'owned-file',VTT_SAFE_DB_CONFIRMATION:'--confirm-isolated-browser'};delete env.VTT_PRIPYAT;
+    const env={...valid(),VTT_SAFE_SCENARIO:'damage-revoke',VTT_DAMAGE_REVOKE_ONLY:'1',VTT_SAFE_DB_MODE:'owned-file',VTT_SAFE_DB_CONFIRMATION:'--confirm-isolated-browser'};delete env.VTT_QUARTER;
     guard.validateEnvironment(env);
-    for(const extra of [{VTT_PRIPYAT:'1'},{VTT_WIDGETS_ONLY:'1'},{VTT_MOVEMENT_ONLY:'1'},{VTT_MAGAZINE_ONLY:'1'},
+    for(const extra of [{VTT_QUARTER:'1'},{VTT_WIDGETS_ONLY:'1'},{VTT_MOVEMENT_ONLY:'1'},{VTT_MAGAZINE_ONLY:'1'},
         {VTT_SAFE_DB_MODE:'memory',VTT_SAFE_DB_CONFIRMATION:'--confirm-memory-browser'},
         {VTT_BROWSER_VENDOR_DIR:'x'},{VTT_DAMAGE_REVOKE_ONLY:'0'},{VTT_DAMAGE_FIXTURE:'x'},{VTT_DB_PATH:'x'}])assert.throws(()=>guard.validateEnvironment({...env,...extra}));
 });
 
-test('Damage-revoke читает только фиксированный обычный JSON Припяти; проверка на fake IO',()=>{
+test('Damage-revoke читает только фиксированный обычный JSON локации; проверка на fake IO',()=>{
     const scenario=require('../damage_revoke.browser.cjs');
-    const fixture={name:'Припять — заросший квартал',grid_width:72,grid_height:72,objects:[{id:1}]};
+    const fixture={name:'Жилой квартал',grid_width:72,grid_height:72,objects:[{id:1}]};
     const io={lstatSync:file=>{assert.equal(file,scenario.FIXTURE);return{isFile:()=>true,isSymbolicLink:()=>false};},
         realpathSync:file=>file,readFileSync:file=>{assert.equal(file,scenario.FIXTURE);return Buffer.from(JSON.stringify(fixture));}};
     assert.deepEqual(scenario.loadFixture(io).fixture,fixture);assert.match(scenario.loadFixture(io).sha256,/^[a-f0-9]{64}$/);
@@ -358,9 +358,9 @@ test('Durable-reload — только точный owned-file gate без сме
     assert.equal(parseBrowserArgs(['--confirm-isolated-browser','durable-reload']).scenario,'durable-reload');
     for(const args of [['--confirm-memory-browser','durable-reload'],['--confirm-isolated-browser','durable-reload','extra'],
         ['--confirm-isolated-browser','durable-reload-other'],['--confirm-isolated-browser','durable-reload','--sql=x']])assert.throws(()=>parseBrowserArgs(args));
-    const env={...valid(),VTT_SAFE_SCENARIO:'durable-reload',VTT_DURABLE_RELOAD_ONLY:'1',VTT_SAFE_DB_MODE:'owned-file',VTT_SAFE_DB_CONFIRMATION:'--confirm-isolated-browser'};delete env.VTT_PRIPYAT;
+    const env={...valid(),VTT_SAFE_SCENARIO:'durable-reload',VTT_DURABLE_RELOAD_ONLY:'1',VTT_SAFE_DB_MODE:'owned-file',VTT_SAFE_DB_CONFIRMATION:'--confirm-isolated-browser'};delete env.VTT_QUARTER;
     guard.validateEnvironment(env);
-    for(const flag of ['VTT_PRIPYAT','VTT_WIDGETS_ONLY','VTT_MOVEMENT_ONLY','VTT_MAGAZINE_ONLY','VTT_DAMAGE_REVOKE_ONLY'])assert.throws(()=>guard.validateEnvironment({...env,[flag]:'1'}));
+    for(const flag of ['VTT_QUARTER','VTT_WIDGETS_ONLY','VTT_MOVEMENT_ONLY','VTT_MAGAZINE_ONLY','VTT_DAMAGE_REVOKE_ONLY'])assert.throws(()=>guard.validateEnvironment({...env,[flag]:'1'}));
     for(const extra of [{VTT_SAFE_DB_MODE:'memory',VTT_SAFE_DB_CONFIRMATION:'--confirm-memory-browser'},{VTT_DURABLE_RELOAD_ONLY:'0'},
         {VTT_DURABLE_FIXTURE:'x'},{VTT_DB_PATH:'x'},{VTT_BROWSER_VENDOR_DIR:'x'}])assert.throws(()=>guard.validateEnvironment({...env,...extra}));
 });
@@ -368,7 +368,7 @@ test('Durable-reload — только точный owned-file gate без сме
 test('Durable-reload: fixture фиксирован, импорт helper не запускает приложение; fake IO',()=>{
     const scenario=require('../durable_reload.browser.cjs');
     assert.deepEqual(scenario.CASES,['narrative','attack','clear-jam','equip','general']);
-    const fixture={name:'Припять — заросший квартал',grid_width:72,grid_height:72,objects:[{}]};
+    const fixture={name:'Жилой квартал',grid_width:72,grid_height:72,objects:[{}]};
     const io={lstatSync:file=>{assert.equal(file,scenario.FIXTURE);return{isFile:()=>true,isSymbolicLink:()=>false};},
         realpathSync:file=>file,readFileSync:()=>Buffer.from(JSON.stringify(fixture))};
     assert.deepEqual(scenario.loadFixture(io).fixture,fixture);assert.match(scenario.loadFixture(io).sha256,/^[a-f0-9]{64}$/);
