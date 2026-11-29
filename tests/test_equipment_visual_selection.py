@@ -1,13 +1,13 @@
 """Выбор существующей внешности не подменяет игровые свойства предмета."""
 import pytest
-from app.services.character_appearance import equipment_visual, allowed_equipment_models, public_character_appearance
+from app.services.character_appearance import equipment_visual, public_character_appearance
 from app.services.template_validation import validate_attributes
 from app.services.helmet_compatibility import is_respirator
 from app.services.vest_equipment import pouch_model, vest_visuals
 
 
 @pytest.mark.parametrize('category,slot,model',[
-    ('armor','armor',next(iter(allowed_equipment_models('armor',{})))) ,
+    ('armor','armor','armor_guardian'),
     ('helmet','helmet','helmet_udarnik'),('gas_mask','gasMask','gasmask_gp7'),
     ('backpack','backpack','backpack_bfrr'),('glasses','glasses','glasses_deglass'),
     ('gloves','gloves','gloves_leather'),('headphones','headphones','headphones_gssh'),
